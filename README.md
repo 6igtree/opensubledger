@@ -141,6 +141,8 @@ OpenSubledger does not process card credentials, hold funds, calculate tax, or r
 
 ## Development and contributions
 
+The [acceptance tests](docs/acceptance.md) cover retries, concurrent recognition, historical replay, closing and recovery after a worker exits immediately after a database commit. The guide lists the assumptions behind each check.
+
 Use Go 1.26 or later. Run `go test -race ./...` and `go vet ./...`. Set `OPENSUBLEDGER_TEST_URL` to a disposable PostgreSQL database to include integration tests. After building the Docker image, run `scripts/test-temporal.sh` to test recovery in an isolated Compose project.
 
 Use public information, independently developed code, and synthetic scenarios. Keep employer and customer data out of contributions.
