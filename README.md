@@ -41,7 +41,21 @@ docker compose run --rm core show demo primary dispatch e1
 docker compose run --rm core replay demo primary dispatch e1
 ```
 
-To lock December in the demo book, run `docker compose run --rm core close demo primary 2026-12`. This prevents further postings to that month. Reopening is currently unsupported. Follow the workflow in the [Temporal UI](http://127.0.0.1:8233/). Stop the services with `docker compose down`. Named volumes retain data.
+### Review and close December
+
+Run `docker compose run --rm core close demo primary 2026-12` to request a review. Copy the returned `run_id` into the commands below in place of RUN_ID. Wait for the worker to prepare the review. Check the monthly debit and credit totals, open items and source records before approving.
+
+```sh
+docker compose run --rm core review RUN_ID
+docker compose run --rm core balances demo primary 2026-12
+docker compose run --rm core journal demo primary 2026-12
+docker compose run --rm core approve RUN_ID reviewer1
+docker compose run --rm core review RUN_ID
+```
+
+Use `reject RUN_ID reviewer1` to send the request back. Submission is asynchronous. Only `CLOSED` confirms the lock. A change during review yields `STALE` and requires a new request. Reviewer IDs are self-reported in this demo. The checks cover internal journal coverage and balance. Upstream completeness and access controls remain pending.
+
+Reopening is currently unsupported. Follow the workflow in the [Temporal UI](http://127.0.0.1:8233/). Stop the services with `docker compose down`. Named volumes retain data.
 
 Use synthetic data only. The local development services use development credentials and unauthenticated review interfaces.
 
@@ -101,7 +115,7 @@ Go evaluates rules and writes journals in PostgreSQL transactions. A dedicated T
 | Immediately after MVP | Merchant settlement, refunds across periods, recovery through subsequent payouts |
 | Planned extensions | Billing, documents, ERP connectors, accountant review, parallel books and controls |
 
-The goal is to let accountants and auditors follow a journal entry back to its evidence and forward to the ERP posting, even after aggregation. Approval workflows, ERP posting, Connect RPC and the React admin interface remain planned.
+The goal is to let accountants and auditors follow a journal entry back to its evidence and forward to the ERP posting, even after aggregation. Reviewer authorization, ERP posting, Connect RPC and the React admin interface remain planned.
 
 OpenSubledger does not process card credentials, hold funds, calculate tax, or replace a general ledger. Accounting policies and audit features cannot guarantee compliance.
 

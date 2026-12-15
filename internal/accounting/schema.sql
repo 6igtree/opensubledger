@@ -155,3 +155,16 @@ CREATE TABLE IF NOT EXISTS accounting_snapshots (
 );
 CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE ON accounting_snapshots
 FOR EACH ROW EXECUTE FUNCTION osl_immutable();
+
+CREATE TABLE IF NOT EXISTS close_reviews (
+ run_id text PRIMARY KEY, entity text NOT NULL, book text NOT NULL, period date NOT NULL,
+ summary jsonb NOT NULL, requested_at timestamptz NOT NULL DEFAULT now(),
+ FOREIGN KEY(entity,book) REFERENCES accounting_books
+);
+CREATE TABLE IF NOT EXISTS close_decisions (
+ run_id text PRIMARY KEY REFERENCES close_reviews, reviewer text NOT NULL CHECK(btrim(reviewer)<>''),
+ outcome text NOT NULL CHECK(outcome IN ('CLOSED','REJECTED','STALE')),
+ decided_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE ON close_reviews FOR EACH ROW EXECUTE FUNCTION osl_immutable();
+CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE ON close_decisions FOR EACH ROW EXECUTE FUNCTION osl_immutable();

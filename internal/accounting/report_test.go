@@ -59,7 +59,7 @@ func TestMonthEnd(t *testing.T) {
 		must(err)
 		return r
 	}
-	closeMonth := func(month string) { must(Close(ctx, c, p.Entity, p.Book, month)) }
+	closeMonth := func(month string) { must(closeForTest(ctx, c, p.Entity, p.Book, month)) }
 	delivery := read("delivery")
 	post(delivery)
 	closeMonth("2026-12")

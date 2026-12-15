@@ -24,7 +24,9 @@ opensubledger batch EVENTS.jsonl
 opensubledger trace ENTITY BOOK TRANSACTION_ID
 opensubledger show|replay ENTITY BOOK SOURCE EVENT_ID
 opensubledger balances|journal ENTITY BOOK YYYY-MM
-opensubledger close ENTITY BOOK YYYY-MM [--async]`
+opensubledger close ENTITY BOOK YYYY-MM [--async]
+opensubledger review RUN_ID
+opensubledger approve|reject RUN_ID REVIEWER`
 
 func readEvent(path string) (accounting.Event, error) {
 	data, err := os.ReadFile(path)
@@ -91,27 +93,18 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 			return err
 		}
 	case op == "close" && (len(args) == 4 || len(args) == 5 && args[4] == "--async"):
-		if address := os.Getenv("TEMPORAL_ADDRESS"); address != "" {
-			p := closing.Period{Entity: args[1], Book: args[2], Month: args[3]}
-			c, err := client.DialContext(ctx, client.Options{HostPort: address, Logger: temporallog.NewStructuredLogger(slog.Default())})
-			if err != nil {
-				return err
-			}
-			defer c.Close()
-			run, err := closing.Start(ctx, c, p)
-			if err != nil {
-				return err
-			}
-			if len(args) == 4 {
-				if err := run.Get(ctx, nil); err != nil {
-					return err
-				}
-			}
-			return out.Encode(map[string]any{"workflow_id": run.GetID(), "run_id": run.GetRunID(), "waited": len(args) == 4})
+		p := closing.Period{Entity: args[1], Book: args[2], Month: args[3]}
+		client, err := temporalClient(ctx)
+		if err != nil {
+			return err
 		}
-		if len(args) == 5 {
-			return fmt.Errorf("--async requires TEMPORAL_ADDRESS")
+		defer client.Close()
+		execution, err := closing.Start(ctx, client, p)
+		if err != nil {
+			return err
 		}
+		return out.Encode(map[string]string{"workflow_id": execution.GetID(), "run_id": execution.GetRunID()})
+	case op == "review" && len(args) == 2, (op == "approve" || op == "reject") && len(args) == 3:
 	case (op == "balances" || op == "journal" || op == "trace") && len(args) == 4, op == "init" && len(args) == 1, (op == "show" || op == "replay") && len(args) == 5:
 	default:
 		return fmt.Errorf("usage: %s", usage)
@@ -151,8 +144,36 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 			return err
 		}
 		return out.Encode(report)
-	case "close":
-		return accounting.Close(ctx, c, args[1], args[2], args[3])
+	case "review", "approve", "reject":
+		var p closing.Period
+		var summary accounting.Review
+		var state, reviewer string
+		err = c.QueryRow(ctx, `SELECT entity,book,to_char(period,'YYYY-MM'),summary,coalesce(outcome,'PENDING'),coalesce(reviewer,'')
+ FROM close_reviews LEFT JOIN close_decisions USING(run_id) WHERE run_id=$1`, args[1]).Scan(&p.Entity, &p.Book, &p.Month, &summary, &state, &reviewer)
+		if err == pgx.ErrNoRows {
+			return fmt.Errorf("review unavailable: check workflow status and run ID")
+		}
+		if err != nil {
+			return err
+		}
+		if op == "review" {
+			return out.Encode(map[string]any{"period": p, "run_id": args[1], "summary": summary, "decision": state, "reviewer": reviewer})
+		}
+		if state != "PENDING" {
+			return fmt.Errorf("already decided: %s", state)
+		}
+		if !accounting.ValidReviewer(args[2]) {
+			return fmt.Errorf("invalid reviewer ID")
+		}
+		tc, err := temporalClient(ctx)
+		if err != nil {
+			return err
+		}
+		defer tc.Close()
+		if err = tc.SignalWorkflow(ctx, p.ID(), args[1], closing.Signal, closing.Decision{Action: op, Reviewer: args[2]}); err != nil {
+			return err
+		}
+		return out.Encode(map[string]string{"submitted": op, "run_id": args[1]})
 	case "replay":
 		result, err = accounting.Replay(ctx, c, accounting.Event{Entity: args[1], Book: args[2], Source: args[3], ID: args[4]})
 	case "show":
@@ -171,4 +192,12 @@ func main() {
 	if err := run(context.Background(), os.Args[1:], os.Stdout); err != nil {
 		log.Fatal(err)
 	}
+}
+
+func temporalClient(ctx context.Context) (client.Client, error) {
+	address := os.Getenv("TEMPORAL_ADDRESS")
+	if address == "" {
+		return nil, fmt.Errorf("monthly close requires TEMPORAL_ADDRESS")
+	}
+	return client.DialContext(ctx, client.Options{HostPort: address, Logger: temporallog.NewStructuredLogger(slog.Default())})
 }

@@ -3,8 +3,10 @@ package closing
 import (
 	"context"
 	"errors"
+	"github.com/6igtree/opensubledger/internal/accounting"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/temporal"
@@ -27,19 +29,26 @@ func TestMonthlyClose(t *testing.T) {
 			env := suite.NewTestWorkflowEnvironment()
 			p := Period{"demo", "main", tc.month}
 			var attempts atomic.Int32
-			env.RegisterActivityWithOptions(func(_ context.Context, got Period) error {
-				if got != p {
-					return temporal.NewNonRetryableApplicationError("wrong input", "InvalidPeriod", nil)
+			env.RegisterActivityWithOptions(func(_ context.Context, got accounting.Request) (bool, error) {
+				if got.Month != p.Month || got.Book != p.Book || got.Entity != p.Entity || got.RunID == "" {
+					return false, temporal.NewNonRetryableApplicationError("wrong input", "InvalidPeriod", nil)
 				}
 				n := attempts.Add(1)
 				if tc.name == "unknown book" {
-					return temporal.NewNonRetryableApplicationError("missing", "UnknownBook", nil)
+					return false, temporal.NewNonRetryableApplicationError("missing", "UnknownBook", nil)
 				}
 				if tc.success && n == tc.attempts {
-					return nil
+					return false, nil
 				}
-				return errors.New("temporarily unavailable")
+				return false, errors.New("temporarily unavailable")
 			}, activity.RegisterOptions{Name: ActivityName})
+			env.RegisterActivityWithOptions(func(_ context.Context, r accounting.Request, d Decision) (string, error) {
+				if d.Action != "approve" || d.Reviewer != "alice" {
+					return "", errors.New("unexpected decision")
+				}
+				return "CLOSED", nil
+			}, activity.RegisterOptions{Name: DecisionName})
+			env.RegisterDelayedCallback(func() { env.SignalWorkflow(Signal, Decision{Reviewer: "alice", Action: "approve"}) }, time.Minute)
 			env.ExecuteWorkflow(MonthlyClose, p)
 			if !env.IsWorkflowCompleted() || (env.GetWorkflowError() == nil) != tc.success || attempts.Load() != tc.attempts {
 				t.Fatalf("attempts=%d error=%v", attempts.Load(), env.GetWorkflowError())

@@ -2,7 +2,7 @@
 
 This example uses the generic accounting core. It tracks a receivable and a payable from December through a partial collection and full supplier payment in January. The amounts are illustrative, in JPY, with tax omitted.
 
-Run against a development database. Use the same build for the CLI and worker. Run `core init` again after updating to install the views, validation triggers, and snapshot table. It does not reset posted entries.
+After each `close` command, pause and follow the [review and approval steps](../../README.md#review-and-close-december) with the returned run ID and the example operations book. Wait for CLOSED before continuing. Run against a development database. Use the same build for the CLI and worker. Run `core init` again after updating to install the views, validation triggers, and snapshot table. It does not reset posted entries.
 
 ```sh
 docker compose up -d --build

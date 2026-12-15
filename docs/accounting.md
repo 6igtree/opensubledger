@@ -34,12 +34,17 @@ Go 1.26 以上の環境では `docker compose run --rm core` の部分を `go ru
 
 ## 月次締めと Temporal
 
-Compose では `core close` が Workflow を開始し、完了まで待ちます。先に受付結果だけを受け取るには末尾に `--async` を付けます。返された workflow_id と run_id を [Temporal UI](http://127.0.0.1:8233/) で確認できます。受付時点では締め未確定です。
+更新時は旧Workerの締め依頼を完了させてから、CLIとWorkerを同じ版に更新し、`core init` を再実行してください。新しいキューは opensubledger-closing-v2 です。単体CLIでも締めの申請と判断には TEMPORAL_ADDRESS が必要です。
 
-- Workflow は MonthlyClose、キューは opensubledger-closing。履歴に渡す入力は法人ID・帳簿ID・会計月だけです。実行中の同一依頼は同じ Run に合流します。完了後の再依頼は新しい Run でDBを再確認し、同一月を重複登録しません。
-- Activity は PostgreSQL の帳簿行をロックして締めを記録します。接続失敗などは最大8回試行します。存在しない帳簿は再試行しません。Workflow の期限は15分です。タイムアウトや通信断だけでDBの結果を判断せず、復旧後は同じキーで再実行してください。
+1. `close demo primary 2026-12` は受付後すぐに run_id を返します。旧オプション --async も使えます。同じ月の実行中の申請は同じRunに合流します。締め済みなら新しいレビューは作りません。確定状況は balances の closed で確認できます。
+2. Worker が当月の貸借合計と月末までの各 POST イベントに仕訳があることを確認します。未消込残高は繰越可能です。発行元との照合や個々のルールの再評価は別作業です。
+3. 返されたIDで `docker compose run --rm core review RUN_ID` を実行します。準備中は取得できません。イベント件数は月末までの累計、金額は当月分です。journal と balances で明細を確認します。
+4. `docker compose run --rm core approve RUN_ID reviewer1` で承認、または `docker compose run --rm core reject RUN_ID reviewer1` で差し戻します。承認者IDは自己申告です。最初の有効な判断を採用し、受付後は review で結果を確認します。
+5. 承認時に帳簿をロックし、件数・金額・残高と仕訳CSVのハッシュを再確認します。CLOSED のときだけ期間ロック・スナップショットと判断を同時に保存します。STALE（変更あり）と REJECTED（差し戻し）は未確定で終了するので、内容を確認して再申請します。
+
+PENDING はDBに判断がない状態です。Workflowの期限は7日です。期限切れや障害時にも PENDING が残る場合があるため、[Temporal UI](http://127.0.0.1:8233/) で実行状態を確認してください。実行終了後は新しいRunで再申請できます。
+
 - UI のポートは OSL_TEMPORAL_UI_PORT で変更できます。Temporal の gRPC は Compose 内部だけで公開します。開発サーバーは認証なしのため本番利用不可です。
-- Go CLI 単体では TEMPORAL_ADDRESS を設定した場合のみ Temporal を使います。Worker は同じアドレスと OPENSUBLEDGER_DATABASE_URL を設定して `go run ./cmd/worker` で起動できます。アドレス未設定の同期 close は従来どおり直接DBへ接続します。Temporal 接続失敗時に自動で直接実行へ切り替えることはありません。
 - `docker compose build app` の後に `scripts/test-temporal.sh` で、別の一時環境を使い、Worker 停止時の受付、Temporal 再起動、復旧後の件数を検証できます。
 
 ## 設定契約
@@ -62,6 +67,6 @@ Compose では `core close` が Workflow を開始し、完了まで待ちます
 
 ## 現段階の境界
 
-単一DBの開発用CLIです。登録は即時適用で、承認・権限分離・テナント隔離は未実装です。入力は型付き構造体へ変換して保存し、YAMLやJSONの元バイト列は保存しません。再現には現在の評価器を使うため、実行コード自体の旧版再現は未対応です。
+単一DBの開発用CLIです。ルール登録は即時適用で、承認者の認証・権限分離・テナント隔離は未実装です。入力は型付き構造体へ変換して保存し、YAMLやJSONの元バイト列は保存しません。再現には現在の評価器を使うため、実行コード自体の旧版再現は未対応です。
 
 汎用コアの journal_entries は仕訳ごとに明細配列を持ちます。旧配送デモの logistics_closes、消込処理、CSV、閲覧画面とは独立しています。同じ取引の両方の結果を合算しないでください。既存データの自動移行はありません。

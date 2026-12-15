@@ -1,13 +1,11 @@
 package accounting
 
 import (
-	"bytes"
 	"context"
 	_ "embed"
 	"errors"
 	"fmt"
 	"reflect"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -65,33 +63,6 @@ func ValidatePeriod(entity, book, month string) error {
 		return fmt.Errorf("expected entity, book and YYYY-MM")
 	}
 	return nil
-}
-
-func Close(ctx context.Context, c *pgx.Conn, entity, book, month string) error {
-	if err := ValidatePeriod(entity, book, month); err != nil {
-		return err
-	}
-	date, _ := time.Parse("2006-01", month)
-	return pgx.BeginFunc(ctx, c, func(tx pgx.Tx) error {
-		if err := lock(ctx, tx, entity, book); err != nil {
-			return err
-		}
-		tag, err := tx.Exec(ctx, "INSERT INTO accounting_closes(entity,book,period) VALUES($1,$2,$3) ON CONFLICT DO NOTHING", entity, book, date)
-		if err != nil || tag.RowsAffected() == 0 {
-			return err
-		}
-		report, err := compute(ctx, tx, entity, book, date)
-		if err != nil {
-			return err
-		}
-		report.Closed = true
-		var csv bytes.Buffer
-		if err := writeJournal(ctx, tx, entity, book, date, &csv); err != nil {
-			return err
-		}
-		_, err = tx.Exec(ctx, "INSERT INTO accounting_snapshots(entity,book,period,report,journal_csv) VALUES($1,$2,$3,$4,$5)", entity, book, date, report, csv.Bytes())
-		return err
-	})
 }
 
 func load(ctx context.Context, tx pgx.Tx, e Event) (Result, error) {

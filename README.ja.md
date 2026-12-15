@@ -25,7 +25,7 @@ docker compose run --rm core preview examples/accounting/policy.yaml examples/ac
 
 ### Temporal で月次締めを実行する
 
-Compose 起動時に Temporal 開発サーバーと締め専用 Worker が立ち上がります。会計コアの `close` は月次ロックを Workflow に依頼し、Worker が PostgreSQL に記録します。[初期設定と実行手順](docs/accounting.md) · [Temporal UI](http://127.0.0.1:8233/)
+Compose 起動時に Temporal 開発サーバーと締め専用 Worker が立ち上がります。会計コアの `close` で締めを申請します。`review RUN_ID` で照合結果を確認し、`approve RUN_ID reviewer1` で承認します。Worker が再照合し、変更がなければ締めを確定します。[初期設定と実行手順](docs/accounting.md) · [Temporal UI](http://127.0.0.1:8233/)
 
 前述の preview や仕訳登録は直接実行します。配送専用デモの締め処理には Temporal を使用していません。
 
@@ -96,7 +96,7 @@ go run ./cmd/demo 2027-02
 
 `go test ./...` で両シナリオのテストを、`go vet ./...` で静的検査を実行できます。
 
-PostgreSQLモードでは1帳簿の締め取込を直列化し、月ごとに業務イベント・残高・ルール版・仕訳と残高のCSVを保存します。締め済み月はCLIから更新できません。ファイルモードは毎回入力を再計算します。再締め、承認・権限分離、既存アプリへの組み込み、実送金、請求書発行、ERP転記は未実装です。
+PostgreSQLモードでは1帳簿の締め取込を直列化し、月ごとに業務イベント・残高・ルール版・仕訳と残高のCSVを保存します。締め済み月はCLIから更新できません。ファイルモードは毎回入力を再計算します。再締め、承認者の認証・権限分離、既存アプリへの組み込み、実送金、請求書発行、ERP転記は未実装です。
 
 DB統合テストは専用のPostgreSQL接続先を `OPENSUBLEDGER_TEST_URL` に設定して `go test -race -count=1 ./...` を実行します。テストごとに一時スキーマを作成し終了時に削除します。未設定時はDBテストをスキップします。金額の生成テストは `go test ./internal/logistics -fuzz=FuzzReduction -fuzztime=10s` です。
 

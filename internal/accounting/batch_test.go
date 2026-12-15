@@ -79,7 +79,7 @@ func TestPaymentIndependence(t *testing.T) {
 	if err == nil {
 		t.Fatal("journal on NO_POSTING event")
 	}
-	must(Close(ctx, c, p.Entity, p.Book, "2026-12"))
+	must(closeForTest(ctx, c, p.Entity, p.Book, "2026-12"))
 	p.Version = 2
 	p.EffectiveFrom = "2027-01-01"
 	p.Rules[1].Reason = "new"

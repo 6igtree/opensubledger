@@ -110,7 +110,7 @@ func TestBook(t *testing.T) {
 	p.EffectiveFrom = "2027-01-01"
 	p.Rules[0].Postings[1].Account = "commission"
 	must(Apply(ctx, c, p))
-	must(Close(ctx, c, "demo", "primary", "2026-12"))
+	must(closeForTest(ctx, c, "demo", "primary", "2026-12"))
 	check(Post(ctx, c, e))
 	check(Replay(ctx, c, e))
 	if _, err := Post(ctx, c, event(t, "consulting")); err == nil {
