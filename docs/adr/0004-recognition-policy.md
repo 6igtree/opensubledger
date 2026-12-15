@@ -1,6 +1,6 @@
 # 0004 認識対象の重複を防ぎ、訂正を追記する
 
-2026-12-16 採用。[0003](0003-accounting-events.md) の会計イベントと判断の境界を具体化する。Phase 1 で Registry、item・scope 方式、保留までを実装した。訂正の強制参照と分割認識は Phase 2。
+2026-12-16 採用。[0003](0003-accounting-events.md) の会計イベントと判断の境界を具体化する。Phase 1 で Registry、item・scope 方式、保留までを実装した。訂正・取消・再認識は [0005](0005-recognition-series.md)、会計日と締めの停止条件は [0006](0006-accounting-dates-and-periods.md)、帳簿ごとの処理状態は [0008](0008-per-book-processing.md) で定める。
 
 ## 誰が何を決めるか
 
@@ -17,8 +17,9 @@
 
 ```yaml
 recognition:
-  - {purpose: sales, coverage: item, namespace: fulfillment}
-  - {purpose: campaign_rebate, coverage: scope, namespace: campaign_awards, dimensions: [beneficiary, campaign_id], period: month}
+  - {purpose: sales, name: 売上認識, coverage: item, namespace: deliveries}
+  - {purpose: subcontracting, name: 外注費認識, coverage: item, namespace: deliveries}
+  - {purpose: campaign_rebate, name: キャンペーン還元金, coverage: scope, namespace: campaign_awards, dimensions: [beneficiary, campaign_id], period: month}
 ```
 
 方式はデータの送り方と独立している。item 方式でも対象明細キーが全件そろえば複数件を一括認識できる。scope 方式は排他的に区切れる範囲を一括認識する。同じ目的で個別計上と範囲計上を併用する設定は初期仕様では拒否する。
@@ -30,21 +31,38 @@ recognition:
 
 対象期間は集計元の事実に固定する。例えば12月分の還元金を1月に調整しても対象は12月のまま。会計日、受信日、バッチID、ポリシー版を変えても別の対象にはならない。月の境界は指定タイムゾーンで月初以上・翌月初未満とする。scope 方式で保証できるのは契約した範囲の一意性まで。上流で別の範囲に同じ明細を混入させた誤りには、上流との照合が必要になる。
 
-既存の目的に対する方式、名前空間、粒度、軸の変更は通常の版更新で許可しない（登録時に拒否する）。切替が必要なら新しい目的を定義し、新旧範囲の非重複を確認して承認する。
+既存の目的に対する方式、名前空間、粒度、軸の変更は通常の版更新で許可しない（登録時に拒否する）。
+
+## 認識目的の識別子（Phase 2）
+
+`purpose` は会計上の不変識別子、`name` は変更できる表示名とする。現行は目的の削除と別名での追加を検査していないため、目的を改名すると同じ対象を再び認識できる。Phase 2 で次のとおり管理する。
+
+- 一度方針に現れた目的IDは、後の版で削除・再利用できない。省略した版は登録を拒否する。
+- 利用を終える目的は `status: retired` とする。廃止後は新しい認識を作らないが、Registry・認識履歴・訂正の対象としては残る。
+- 同じ namespace やイベント種別を扱う目的の追加は禁止しない。配送完了から売上（sales）と外注費（subcontracting）を認識するのは正当である。代わりに、方針の登録時に「同じ namespace・同じイベント種別を扱う、既存または廃止済みの目的」を潜在的な重複として列挙する。登録には、その一覧を確認した承認を記録する（承認の仕組みは Phase 4 の設定承認と共通化し、それまでは登録コマンドの明示的な確認フラグとする）。
+- 目的の引き継ぎ（例：sales の対象を revenue_v2 で認識し直す）は設定値では行わない。移行元・移行先・対象範囲・承認者を持つ移行操作として記録し、移行先の認識は移行元の Registry と重複検査を共有する。設定に `supersedes` を書くだけで一意性の範囲は変わらない。移行操作の実装は需要が確認できてからとし、Phase 2 では廃止と警告までを行う。
+
+## namespace の位置づけ
+
+namespace は、その目的の認識キーがどの識別子体系に属するかを表す。値は利用者が定義し、コアに業務固有の値を持たない。法人・帳簿・目的ごとに一つに固定するため、Registry の主キーに含めない。
+
+キーの接頭辞は発行元システムではなく、経済事象の識別子体系に基づいて決める。同じ配送を配送管理と請求の両方から受け取る場合も、両者が同じキー（例：`delivery:1001`）を送る。異なるシステム間のIDの対応付けは上流またはアダプターの責務とする。
+
+Registry が保証するのは、正しく対応付けられた識別子の一意性までである。異なるIDで表された同一の経済事象を自動で判定することはできない。この種の重複は、上流との照合（[0006](0006-accounting-dates-and-periods.md) の締め条件と Phase 3 の Control Totals）で検出する。
 
 ## 判定と永続化
 
 1. 受信結果を保存し、再送には既存の処理結果を返す。別IDで届いた同一事象には帳簿ごとの認識キーと対象集合の両方を検査する。
 2. 既認識が1〜5、新しい集合が4〜8なら、4と5の衝突を記録して全体を HELD にする。6〜8の金額は推定しない。未計上の6〜8の対象キーも消費しない。逆順の到着でも重複した明細を二度認識しない。
 3. 同時受付ではDB一意制約を最終判定とする。対象キーを安定順で確保し、会計判断・認識・仕訳・関連する未消込項目を同じトランザクションで確定する。競合時は確保を全件戻し、保留理由と衝突元を永続化する。事前照会だけで確定しない。
-4. 初回認識の対象キーは取消後も残す。訂正・取消・再認識は原認識IDと独立した操作IDにひも付け、操作を一度だけ適用する。原認識をロックして残額と承認対象版を再検査する。100,000円の当初認識に−20,000円を追記した残額は80,000円。全額取消は残り80,000円を反転する。取消後の再送で初回認識を復活させない。
+4. 初回認識の対象キーは取消後も残す。訂正・取消・再認識は [0005](0005-recognition-series.md) の認識系列として扱う。
 5. 分割認識は元の対象を一度確保し、予定ID・回次で重複を防ぐ。予定の金額・期日・根拠・実行結果をDBに保存し、予定総額と実行済み累計を照合する。
 
 ## 処理状態と判断結果
 
-処理状態は RECEIVED、VALIDATING、EVALUATING、WAITING_DEPENDENCY、PENDING_APPROVAL、HELD、COMPLETED、FAILED。HELD は部分重複や締め済み期間など、人の確認が必要な状態。判断結果は RECOGNIZE、NO_POSTING_REQUIRED、DEFER、REJECT。判断前は未設定とする。技術障害で REJECT を生成しない。現行の同期処理が永続化するのは COMPLETED と HELD、判断は RECOGNIZE と NO_POSTING_REQUIRED のみ。入力・設定の誤りは記録せず受付全体を拒否する。DEFER、REJECT、待機・承認の状態は、それを使う機能と同時に Phase 2 以降で追加する。
+処理状態は RECEIVED、VALIDATING、EVALUATING、WAITING_DEPENDENCY、PENDING_APPROVAL、HELD、COMPLETED、FAILED。HELD は部分重複や締め済み期間など、人の確認が必要な状態。判断結果は RECOGNIZE、NO_POSTING_REQUIRED、DEFER、REJECT。判断前は未設定とする。技術障害で REJECT を生成しない。現行の同期処理が永続化するのは COMPLETED と HELD、判断は RECOGNIZE と NO_POSTING_REQUIRED のみ。帳簿固有の設定・評価エラーも受付全体を拒否している。Phase 2 で帳簿ごとの FAILED を保存し（[0008](0008-per-book-processing.md)）、共通スキーマ違反だけを受付全体の拒否とする。DEFER、REJECT、待機・承認の状態は、それを使う機能と同時に追加する。
 
-DEFER は将来の認識を決めた判断であり、予定の永続化までを完了条件とする。締め前と確定直前に対象期間の未処理・保留・未承認・未解決の失敗・期日到来済み未実行予定を確認する。正常な未回収債権や将来期の予定は締めを妨げない。締め後の遅着は元の対象期間を残して保留する。
+DEFER は将来の認識を決めた判断であり、予定の永続化までを完了条件とする。締めの停止条件は [0006](0006-accounting-dates-and-periods.md) で定める。
 
 ## 受入シナリオ
 

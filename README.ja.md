@@ -108,3 +108,4 @@ DB統合テストは専用のPostgreSQL接続先を `OPENSUBLEDGER_TEST_URL` に
 - [ロードマップと受入条件](ROADMAP.md)
 - [アーキテクチャ案](ARCHITECTURE.md)
 - [最初の2シナリオの実装順](docs/adr/0002-logistics.md)
+- 設計判断（ADR）：[会計イベント](docs/adr/0003-accounting-events.md) · [認識ポリシー](docs/adr/0004-recognition-policy.md) · [認識系列](docs/adr/0005-recognition-series.md) · [会計日と締め](docs/adr/0006-accounting-dates-and-periods.md) · [DB権限](docs/adr/0007-database-privileges.md) · [帳簿ごとの処理](docs/adr/0008-per-book-processing.md)

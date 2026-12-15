@@ -2,7 +2,7 @@
 
 2026-12-16 採用。目標仕様を定める。実装済みの範囲は [設計書](../../ARCHITECTURE.md) に記す。
 
-[0004](0004-recognition-policy.md) で認識方式と訂正の扱いを具体化した。
+[0004](0004-recognition-policy.md) で認識方式、[0005](0005-recognition-series.md) で訂正の系列、[0006](0006-accounting-dates-and-periods.md) で会計日と締めの停止条件、[0007](0007-database-privileges.md) で DB の権限、[0008](0008-per-book-processing.md) で帳簿ごとの処理を具体化した。
 
 ## 決定
 
