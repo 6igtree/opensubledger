@@ -13,6 +13,8 @@ OpenSubledger is a self-hosted subledger project for turning business events int
 
 **Project status: early developer preview.** The badges describe the project's stack and current maturity. Implemented features include YAML accounting policies, JPY journal posting to PostgreSQL, open-item allocations, transaction tracing, and month locking through Temporal. Review the [roadmap](ROADMAP.md) for planned work. The project is not ready for production.
 
+**Design principle** — Keep the core independent of the business model. Account for when, how much and why each entry was recorded. The [seven principles](VISION.md) and [accounting event model](DOMAIN.md) describe the intended design. The [implementation review](ARCHITECTURE.md) tracks current coverage in Japanese.
+
 ## Why OpenSubledger?
 
 A delivery can earn revenue in December, appear on an invoice in January, and be paid in February. A marketplace can refund a customer after paying the merchant. Each step changes what the business owes or is owed. Finance teams need to explain those changes even after a period closes.

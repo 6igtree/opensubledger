@@ -1,6 +1,6 @@
 # OpenSubledger
 
-[English](README.md) · [設計](ARCHITECTURE.md) · [ロードマップ](ROADMAP.md)
+[English](README.md) · [設計原則](VISION.md) · [用語](DOMAIN.md) · [設計と実装状況](ARCHITECTURE.md) · [ロードマップ](ROADMAP.md)
 
 The accounting infrastructure between your product and your ERP.
 
