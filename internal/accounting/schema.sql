@@ -57,11 +57,51 @@ END $$;
 CREATE OR REPLACE FUNCTION osl_immutable() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN RAISE EXCEPTION '% is append-only', TG_TABLE_NAME; END $$;
 
+-- NULL identifies legacy decisions without a frozen journal plan.
+ALTER TABLE accounting_events ADD COLUMN IF NOT EXISTS expected_entries jsonb
+ CHECK(jsonb_typeof(expected_entries)='array');
+CREATE INDEX IF NOT EXISTS accounting_events_period_idx ON accounting_events(entity,book,accounting_date);
+
+CREATE TABLE IF NOT EXISTS held_events (
+ entity text NOT NULL, book text NOT NULL, source text NOT NULL, event_id text NOT NULL,
+ accounting_date date NOT NULL, payload jsonb NOT NULL, received_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ closed_through date NOT NULL,
+ PRIMARY KEY(entity,book,source,event_id),
+ FOREIGN KEY(entity,book,closed_through) REFERENCES accounting_closes
+);
+CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE ON held_events FOR EACH ROW EXECUTE FUNCTION osl_immutable();
+
+-- The first close establishes the start. Never absorb an earlier open month.
+CREATE OR REPLACE FUNCTION osl_can_close(ent text,bk text,target date) RETURNS boolean LANGUAGE sql AS $$
+ WITH history AS (
+  SELECT min(period) first_month,max(period) last_month,count(*) n FROM accounting_closes
+  WHERE entity=ent AND book=bk
+ )
+ SELECT NOT EXISTS(SELECT FROM accounting_events WHERE entity=ent AND book=bk
+                   AND accounting_date<coalesce(first_month,target))
+ AND (n=0 OR (target=last_month+interval '1 month'
+      AND n=12*(extract(year FROM target)-extract(year FROM first_month))
+             +extract(month FROM target)-extract(month FROM first_month)))
+ FROM history
+$$;
+CREATE OR REPLACE FUNCTION osl_close_order() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ PERFORM 1 FROM accounting_books WHERE entity=NEW.entity AND book=NEW.book FOR UPDATE;
+ IF NOT osl_can_close(NEW.entity,NEW.book,NEW.period) THEN
+  RAISE EXCEPTION 'non-contiguous close %',NEW.period;
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER close_order BEFORE INSERT ON accounting_closes FOR EACH ROW EXECUTE FUNCTION osl_close_order();
+
 CREATE OR REPLACE FUNCTION osl_open_period() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE d date;
 BEGIN
  PERFORM 1 FROM accounting_books WHERE entity=NEW.entity AND book=NEW.book FOR UPDATE;
  IF TG_TABLE_NAME='accounting_events' THEN
+  IF EXISTS(SELECT FROM held_events WHERE (entity,book,source,event_id)=(NEW.entity,NEW.book,NEW.source,NEW.event_id)) THEN
+   RAISE EXCEPTION 'event already held';
+  END IF;
   IF NOT ((NEW.action='POST' AND NEW.decision_rule='' AND NEW.reason='')
       OR (NEW.action='NO_POSTING' AND NEW.decision_rule<>'' AND btrim(NEW.reason)<>'')) THEN
     RAISE EXCEPTION 'invalid accounting decision';
@@ -72,7 +112,7 @@ BEGIN
    WHERE entity=NEW.entity AND book=NEW.book AND source=NEW.source AND event_id=NEW.event_id AND action='POST';
  END IF;
  IF EXISTS(SELECT 1 FROM accounting_closes WHERE entity=NEW.entity AND book=NEW.book
-           AND period=date_trunc('month',d)::date) THEN RAISE EXCEPTION 'closed period %',d; END IF;
+           AND period>=date_trunc('month',d)::date) THEN RAISE EXCEPTION 'closed period %',d; END IF;
  RETURN NEW;
 END $$;
 CREATE OR REPLACE TRIGGER check_journal BEFORE INSERT ON journal_entries FOR EACH ROW EXECUTE FUNCTION osl_check_journal();

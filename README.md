@@ -57,6 +57,8 @@ docker compose run --rm core review RUN_ID
 
 Use `reject RUN_ID reviewer1` to send the request back. Submission is asynchronous. Only `CLOSED` confirms the lock. A change during review yields `STALE` and requires a new request. Reviewer IDs are self-reported in this demo. The checks cover internal journal coverage and balance. Upstream completeness and access controls remain pending.
 
+Close consecutive months starting no later than the earliest recorded event. The worker checks each month's journals against the entries expected at posting time. New arrivals dated through the last close return `HELD` without changing balances. Inspect them with `docker compose run --rm core held demo primary 2026-12`. Upgrade the CLI and worker together and rerun `core init` before use. See the [upgrade notes](docs/accounting.md).
+
 Reopening is currently unsupported. Follow the workflow in the [Temporal UI](http://127.0.0.1:8233/). Stop the services with `docker compose down`. Named volumes retain data.
 
 Use synthetic data only. The local development services use development credentials and unauthenticated review interfaces.

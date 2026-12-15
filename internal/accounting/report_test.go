@@ -62,6 +62,11 @@ func TestMonthEnd(t *testing.T) {
 	closeMonth := func(month string) { must(closeForTest(ctx, c, p.Entity, p.Book, month)) }
 	delivery := read("delivery")
 	post(delivery)
+	early := read("receipt")
+	early.Date = "2026-11-30"
+	if _, err := Post(ctx, c, early); err == nil {
+		t.Fatal("allocated before recognition")
+	}
 	closeMonth("2026-12")
 	dec := report("2026-12")
 	if !dec.Closed || len(dec.Items) != 2 || dec.Items[0].Remaining != 15000 || dec.Items[1].Remaining != 20000 {
@@ -73,7 +78,7 @@ func TestMonthEnd(t *testing.T) {
 	for _, change := range []func(*Event){
 		func(e *Event) { e.Attributes["customer"] = "other" },
 		func(e *Event) { e.Allocations[0].Purpose = "outsourcing" },
-		func(e *Event) { e.Date = "2026-11-30" },
+
 		func(e *Event) {
 			e.Allocations = []Allocation{{"order:1", "service", 11000}, {"missing", "service", 1000}}
 		},

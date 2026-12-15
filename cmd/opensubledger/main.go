@@ -18,6 +18,7 @@ import (
 
 const usage = `opensubledger init
 opensubledger parties apply DIRECTORY.yaml
+opensubledger held ENTITY BOOK YYYY-MM
 opensubledger party-balances ENTITY BOOK YYYY-MM
 opensubledger party-code ENTITY PARTY ROLE SYSTEM
 opensubledger rules validate|apply POLICY.yaml
@@ -109,7 +110,7 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 		return out.Encode(map[string]string{"workflow_id": execution.GetID(), "run_id": execution.GetRunID()})
 	case op == "review" && len(args) == 2, (op == "approve" || op == "reject") && len(args) == 3:
 	case op == "parties" && len(args) == 3 && args[1] == "apply", op == "party-code" && len(args) == 5:
-	case (op == "party-balances" || op == "balances" || op == "journal" || op == "trace") && len(args) == 4, op == "init" && len(args) == 1, (op == "show" || op == "replay") && len(args) == 5:
+	case (op == "held" || op == "party-balances" || op == "balances" || op == "journal" || op == "trace") && len(args) == 4, op == "init" && len(args) == 1, (op == "show" || op == "replay") && len(args) == 5:
 	default:
 		return fmt.Errorf("usage: %s", usage)
 	}
@@ -137,6 +138,12 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 			return fmt.Errorf("counterparty mapping unavailable: %w", err)
 		}
 		return out.Encode(map[string]string{"code": code})
+	case "held":
+		r, err := accounting.Held(ctx, c, args[1], args[2], args[3])
+		if err != nil {
+			return err
+		}
+		return out.Encode(r)
 	case "party-balances":
 		r, err := accounting.PartyBalances(ctx, c, args[1], args[2], args[3])
 		if err != nil {

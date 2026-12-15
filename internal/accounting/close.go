@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -29,15 +30,61 @@ type candidate struct {
 	csv    bytes.Buffer
 }
 
-// Check coverage through month end, including prior periods contributing to balances.
-// Append-only event counts also detect late decisions without journal lines.
+var ErrPeriodOrder = errors.New("close months in sequence from the first activity, check for gaps in existing closes")
+
+// Re-evaluate only decisions written before expected_entries existed.
+func checkLegacy(ctx context.Context, tx pgx.Tx, entity, book string, date time.Time) error {
+	rows, err := tx.Query(ctx, `SELECT e.payload,e.version,e.action,e.decision_rule,e.reason,p.definition,
+ coalesce(jsonb_agg(jsonb_build_object('rule',j.rule_id,'purpose',j.purpose,'postings',j.postings)
+ ORDER BY j.ordinal) FILTER (WHERE j.ordinal IS NOT NULL),'[]'::jsonb),
+ coalesce(min(j.ordinal)=0 AND max(j.ordinal)=count(j.ordinal)-1,true)
+ FROM accounting_events e JOIN accounting_policies p USING(entity,book,version)
+ LEFT JOIN journal_entries j ON (j.entity,j.book,j.source,j.event_id)=(e.entity,e.book,e.source,e.event_id)
+ WHERE e.entity=$1 AND e.book=$2 AND e.accounting_date >= $3 AND e.accounting_date < $4 AND e.expected_entries IS NULL
+ GROUP BY e.entity,e.book,e.source,e.event_id,p.entity,p.book,p.version`, entity, book, date, date.AddDate(0, 1, 0))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var actual Result
+		var p Policy
+		var contiguous bool
+		if err = rows.Scan(&actual.Event, &actual.Version, &actual.Action, &actual.DecisionRule, &actual.Reason, &p, &actual.Entries, &contiguous); err != nil {
+			return err
+		}
+		want, err := p.Evaluate(actual.Event)
+		if err != nil || !contiguous || !reflect.DeepEqual(want, actual) {
+			return ErrReconcile
+		}
+	}
+	return rows.Err()
+}
+
+// Prior months are sealed. Compare this month's complete ordered journal plans
+// with actual postings, including all dimensions and allocations.
 func reconcile(ctx context.Context, tx pgx.Tx, entity, book string, date time.Time) (*candidate, error) {
 	x := new(candidate)
+	var allowed bool
+	if err := tx.QueryRow(ctx, "SELECT osl_can_close($1,$2,$3)", entity, book, date).Scan(&allowed); err != nil {
+		return nil, err
+	}
+	if !allowed {
+		return nil, ErrPeriodOrder
+	}
+	if err := checkLegacy(ctx, tx, entity, book, date); err != nil {
+		return nil, err
+	}
 	var missing bool
 	err := tx.QueryRow(ctx, `SELECT count(*),count(*) FILTER(WHERE action='NO_POSTING'),
- EXISTS(SELECT FROM accounting_events e WHERE entity=$1 AND book=$2 AND accounting_date<$3 AND action='POST'
- AND NOT EXISTS(SELECT FROM journal_entries j WHERE (j.entity,j.book,j.source,j.event_id)=(e.entity,e.book,e.source,e.event_id)))
- FROM accounting_events WHERE entity=$1 AND book=$2 AND accounting_date<$3`, entity, book, date.AddDate(0, 1, 0)).Scan(&x.Events, &x.NoPosting, &missing)
+ EXISTS(SELECT FROM accounting_events e WHERE e.entity=$1 AND e.book=$2 AND e.accounting_date >= $3
+ AND e.accounting_date < $4 AND e.expected_entries IS NOT NULL AND (
+ (e.action='POST') <> (jsonb_array_length(e.expected_entries)>0)
+ OR (SELECT count(*) <> jsonb_array_length(e.expected_entries)
+ OR bool_or(j.ordinal<0 OR e.expected_entries->j.ordinal IS DISTINCT FROM
+ jsonb_build_object('rule',j.rule_id,'purpose',j.purpose,'postings',j.postings))
+ FROM journal_entries j WHERE (j.entity,j.book,j.source,j.event_id)=(e.entity,e.book,e.source,e.event_id))))
+ FROM accounting_events WHERE entity=$1 AND book=$2 AND accounting_date<$4`, entity, book, date, date.AddDate(0, 1, 0)).Scan(&x.Events, &x.NoPosting, &missing)
 	if err != nil {
 		return nil, err
 	}
@@ -121,10 +168,10 @@ func (r Request) Decide(ctx context.Context, c *pgx.Conn, reviewer string, appro
 			outcome = "STALE"
 			if !closed {
 				x, err := reconcile(ctx, tx, r.Entity, r.Book, date)
-				if err != nil {
+				if err != nil && !errors.Is(err, ErrPeriodOrder) {
 					return err
 				}
-				if x.Review == prev {
+				if err == nil && x.Review == prev {
 					outcome = "CLOSED"
 					_, err = tx.Exec(ctx, "INSERT INTO accounting_closes(entity,book,period) VALUES($1,$2,$3)", r.Entity, r.Book, date)
 					if err != nil {

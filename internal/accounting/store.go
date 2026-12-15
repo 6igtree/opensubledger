@@ -98,7 +98,7 @@ func Post(ctx context.Context, c *pgx.Conn, e Event) (Result, error) {
 }
 
 // postLocked runs under the book lock held by PostBatch.
-func postLocked(ctx context.Context, tx pgx.Tx, e Event) (Result, error) {
+func postLocked(ctx context.Context, tx pgx.Tx, e Event, cutoff *string) (Result, error) {
 	old, err := load(ctx, tx, e)
 	if err == nil {
 		if !reflect.DeepEqual(old.Event, e) {
@@ -109,6 +109,9 @@ func postLocked(ctx context.Context, tx pgx.Tx, e Event) (Result, error) {
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return Result{}, err
 	}
+	if cutoff != nil && e.Date[:7] <= *cutoff {
+		return hold(ctx, tx, e, *cutoff)
+	}
 	var p Policy
 	err = tx.QueryRow(ctx, `SELECT definition FROM accounting_policies WHERE entity=$1 AND book=$2 AND effective_from <= $3::text::date ORDER BY effective_from DESC LIMIT 1`, e.Entity, e.Book, e.Date).Scan(&p)
 	if err != nil {
@@ -118,7 +121,7 @@ func postLocked(ctx context.Context, tx pgx.Tx, e Event) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO accounting_events(entity,book,source,event_id,subject,accounting_date,version,payload,action,decision_rule,reason) VALUES($1,$2,$3,$4,$5,$6::text::date,$7,$8,$9,$10,$11)`, e.Entity, e.Book, e.Source, e.ID, e.Subject, e.Date, p.Version, e, result.Action, result.DecisionRule, result.Reason)
+	_, err = tx.Exec(ctx, `INSERT INTO accounting_events(entity,book,source,event_id,subject,accounting_date,version,payload,action,decision_rule,reason,expected_entries) VALUES($1,$2,$3,$4,$5,$6::text::date,$7,$8,$9,$10,$11,$12)`, e.Entity, e.Book, e.Source, e.ID, e.Subject, e.Date, p.Version, e, result.Action, result.DecisionRule, result.Reason, result.Entries)
 	if err != nil {
 		return Result{}, err
 	}

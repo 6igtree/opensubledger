@@ -50,11 +50,16 @@ func PostBatch(ctx context.Context, c *pgx.Conn, events []Event) ([]Result, erro
 		if err := lock(ctx, tx, first.Entity, first.Book); err != nil {
 			return fmt.Errorf("lock book (apply a policy first): %w", err)
 		}
+		var cutoff *string
+		err := tx.QueryRow(ctx, `SELECT to_char(max(period),'YYYY-MM') FROM accounting_closes WHERE entity=$1 AND book=$2`, first.Entity, first.Book).Scan(&cutoff)
+		if err != nil {
+			return err
+		}
 		for len(pending) > 0 {
 			next := make([]int, 0)
 			for _, i := range pending {
 				e := events[i]
-				if len(events) > 1 && len(e.Allocations) > 0 {
+				if (cutoff == nil || e.Date[:7] > *cutoff) && len(events) > 1 && len(e.Allocations) > 0 {
 					var missing bool
 					err := tx.QueryRow(ctx, `SELECT EXISTS (
  SELECT FROM jsonb_array_elements($3::jsonb) a WHERE NOT EXISTS (
@@ -68,7 +73,7 @@ func PostBatch(ctx context.Context, c *pgx.Conn, events []Event) ([]Result, erro
 						continue
 					}
 				}
-				result, err := postLocked(ctx, tx, e)
+				result, err := postLocked(ctx, tx, e, cutoff)
 				if err != nil {
 					return fmt.Errorf("%s/%s: %w", e.Source, e.ID, err)
 				}

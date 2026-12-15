@@ -113,7 +113,7 @@ func TestBook(t *testing.T) {
 	must(closeForTest(ctx, c, "demo", "primary", "2026-12"))
 	check(Post(ctx, c, e))
 	check(Replay(ctx, c, e))
-	if _, err := Post(ctx, c, event(t, "consulting")); err == nil {
+	if got, err := Post(ctx, c, event(t, "consulting")); err != nil || got.Action != ActionHeld || len(got.Entries) != 0 {
 		t.Fatal("posted to closed month")
 	}
 	e.ID = "next"

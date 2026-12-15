@@ -1,5 +1,12 @@
 # ロードマップ
 
+## 開発優先順位
+
+- **P0** [期間順序・遡及計上防止・遅着保留・期待仕訳照合の回帰試験](docs/acceptance.md)を実装。既存の締め結果の修復は対象外。
+- **P1** Accounting Event Schema v1、Decision と Recognition、Policy と Registry、Money 型、仕訳明細の正規化、訂正・取消・再認識。上流照合に必要な対象範囲と証拠の契約も設計する。
+- **P2** 独立した Control Totals の照合、Journal Aggregation、配送MVP統合、正式ダッシュボード。
+- **P3** ERP Connector、OpenPayment 連携、会計基準別ルールパック、請求書・支払通知書。
+
 ## 会計イベント設計の検証項目（リリース時期未定）
 
 [7原則](VISION.md) と [会計イベントの受入条件](docs/adr/0003-accounting-events.md) に沿って進める。
