@@ -1,0 +1,13 @@
+{"id":"a","type":"delivery.completed","date":"2026-12-10","delivery":"d1","shipper":"s","carrier":"c","fare":20000}
+{"id":"b","type":"delivery.completed","date":"2026-12-11","delivery":"d2","shipper":"s","carrier":"c","cost":3000}
+{"id":"c","type":"cost.finalized","date":"2026-12-15","delivery":"d1","carrier":"c","reference":"cost1","amount":15000}
+{"id":"d","type":"fare.finalized","date":"2026-12-16","delivery":"d2","shipper":"s","reference":"fare2","amount":5000}
+{"id":"dec","type":"period.closed","date":"2026-12-31"}
+{"id":"e","type":"invoice.issued","date":"2027-01-05","shipper":"s","reference":"inv1","amount":25000,"allocations":[{"delivery":"d1","amount":20000},{"delivery":"d2","amount":5000}]}
+{"id":"f","type":"bank.received","date":"2027-01-10","shipper":"s","reference":"b1","amount":23000,"allocations":[{"delivery":"d1","amount":19000},{"delivery":"d2","amount":4000}]}
+{"id":"g","type":"fare.reduced","date":"2027-01-15","shipper":"s","delivery":"d1","reference":"adj1","amount":2000}
+{"id":"h","type":"bank.paid","date":"2027-01-20","carrier":"c","reference":"b2","amount":18000,"allocations":[{"delivery":"d1","amount":15000},{"delivery":"d2","amount":3000}]}
+{"id":"jan","type":"period.closed","date":"2027-01-31"}
+{"id":"i","type":"bank.refunded","date":"2027-02-02","shipper":"s","delivery":"d1","reference":"b3","amount":1000}
+{"id":"j","type":"bank.received","date":"2027-02-03","shipper":"s","delivery":"d2","reference":"b4","amount":1000}
+{"id":"feb","type":"period.closed","date":"2027-02-28"}

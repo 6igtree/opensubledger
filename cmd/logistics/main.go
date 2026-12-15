@@ -14,8 +14,14 @@ import (
 )
 
 func run(args []string, w io.Writer) error {
+	if len(args) == 1 && args[0] == "serve" {
+		return serve()
+	}
+	if (len(args) == 1 && args[0] == "init") || (len(args) == 2 && (args[0] == "import" || args[0] == "journal" || args[0] == "balances")) {
+		return database(args, w)
+	}
 	if len(args) != 3 || (args[0] != "journal" && args[0] != "balances") {
-		return fmt.Errorf("usage: logistics journal|balances YYYY-MM events.jsonl")
+		return fmt.Errorf("usage: logistics serve | init | import events.jsonl | journal|balances YYYY-MM [events.jsonl]")
 	}
 	f, err := os.Open(args[2])
 	if err != nil {
@@ -29,15 +35,19 @@ func run(args []string, w io.Writer) error {
 	if args[0] == "journal" {
 		return ledger.WriteCSV(w, snapshot.Entries)
 	}
-	ids := make([]string, 0, len(snapshot.Items))
-	for id := range snapshot.Items {
+	return writeBalances(w, snapshot.Items)
+}
+
+func writeBalances(w io.Writer, items map[string]logistics.Item) error {
+	ids := make([]string, 0, len(items))
+	for id := range items {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
-	rows := [][]string{{"delivery", "shipper", "carrier", "invoice", "receivable_jpy", "payable_jpy"}}
+	rows := [][]string{{"delivery", "shipper", "carrier", "invoice", "receivable_jpy", "payable_jpy", "refund_due_jpy"}}
 	for _, id := range ids {
-		i := snapshot.Items[id]
-		rows = append(rows, []string{id, i.Shipper, i.Carrier, i.Invoice, strconv.FormatInt(i.Receivable, 10), strconv.FormatInt(i.Payable, 10)})
+		i := items[id]
+		rows = append(rows, []string{id, i.Shipper, i.Carrier, i.Invoice, strconv.FormatInt(i.Receivable, 10), strconv.FormatInt(i.Payable, 10), strconv.FormatInt(i.RefundDue, 10)})
 	}
 	return csv.NewWriter(w).WriteAll(rows)
 }

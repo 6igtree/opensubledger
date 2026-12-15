@@ -27,7 +27,11 @@ UTF-8 の JSON Lines 形式で1行1イベントを記録します。共通の必
 
 | type | 追加項目 | 処理 |
 |---|---|---|
-| delivery.completed | delivery, shipper, carrier, fare, cost | 確定運賃・外注費を同時に計上 |
+| delivery.completed | delivery, shipper, carrier, fare, cost | 運賃・外注費は個別に省略可。省略分は確定まで保留 |
+| fare.finalized | delivery, shipper, reference, amount | 未確定運賃を一度だけ計上 |
+| cost.finalized | delivery, carrier, reference, amount | 未確定外注費を一度だけ計上 |
+| fare.reduced | delivery, shipper, reference, amount | 当月に運賃を減額。未収残高を超える分は返金債務 |
+| bank.refunded | delivery, shipper, reference, amount | 返金債務を消込 |
 | invoice.issued | delivery, shipper, reference, amount | 1配送につき運賃全額の請求書1件を紐付け |
 | bank.received | delivery, shipper, reference, amount | 売掛金を消込。分割入金可 |
 | bank.paid | delivery, carrier, reference, amount | 未払金を消込。分割支払可 |
@@ -37,4 +41,14 @@ UTF-8 の JSON Lines 形式で1行1イベントを記録します。共通の必
 
 同じID・同じ内容の再送は無視します。IDの内容変更、配送の二重認識、取引先違い、過剰消込、締め済み月への新規追記はエラーです。全行を検証してから出力するため、後続月の入力不備でも処理を停止します。
 
-**締めの制約**　実行ごとにファイル全体をメモリ上で再生します。元ファイルを書き換えると結果も変わります。DBによる期間ロック、締め版の永続化、改ざん検知は未実装です。
+## 合算請求と締め後訂正
+
+[combined.jsonl](combined.jsonl) は、12月に2件の配送の運賃と外注費を異なる日に確定し、1月に25,000円を一括請求する例です。請求・入金・支払には delivery の代わりに allocations を指定できます。各要素に delivery と amount を持たせ、合計をイベントの amount と一致させます。異なる取引先の混在、同じ配送への重複配賦、残高超過は拒否します。
+
+1月に d1 の運賃を2,000円減額します。19,000円入金済みのため、未収1,000円を減らし、差額1,000円を返金債務に計上します。外注費と12月の仕訳は変更しません。ここでは翌月調整が承認済みと仮定します。
+
+## 制約
+
+月ごとに月末締めが必須です。未確定の運賃・外注費が残ると締めは失敗します。各行は64 KiB未満、IDは英数字で始まる英数字と . _ : - の128文字以内です。入力順で処理するため、訂正・入出金は業務上の発生順に並べてください。
+
+DBでは import 1回を単一トランザクションで処理します。月末ごとに全履歴を含む状態を保存する小規模検証用の構造です。大規模処理、複数帳簿、ルール版の移行は未対応です。入力に含まれない取引の検知には別途発行元の件数・合計との照合が必要です。

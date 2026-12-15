@@ -1,0 +1,130 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+const example = "../../examples/logistics/combined.jsonl"
+
+func TestReports(t *testing.T) {
+	for _, tc := range []struct{ month, want string }{
+		{"2026-12", "d1,s,c,,20000,15000,0\nd2,s,c,,5000,3000,0\n"},
+		{"2027-01", "d1,s,c,inv1,0,0,1000\nd2,s,c,inv1,1000,0,0\n"},
+		{"2027-02", "d1,s,c,inv1,0,0,0\nd2,s,c,inv1,0,0,0\n"},
+	} {
+		var b bytes.Buffer
+		if err := run([]string{"balances", tc.month, example}, &b); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasSuffix(b.String(), tc.want) {
+			t.Fatal(b.String())
+		}
+	}
+	var b bytes.Buffer
+	if err := run([]string{"journal", "2027-01", example}, &b); err != nil {
+		t.Fatal(err)
+	}
+	want := `date,event,subject,party,reference,debit,credit,amount_jpy
+2027-01-10,f,d1,s,b1,bank,accounts_receivable,19000
+2027-01-10,f,d2,s,b1,bank,accounts_receivable,4000
+2027-01-15,g,d1,s,adj1,delivery_revenue,accounts_receivable,1000
+2027-01-15,g,d1,s,adj1,delivery_revenue,refund_due,1000
+2027-01-20,h,d1,c,b2,accounts_payable,bank,15000
+2027-01-20,h,d2,c,b2,accounts_payable,bank,3000
+`
+	if b.String() != want {
+		t.Fatal(b.String())
+	}
+}
+
+func TestPostgres(t *testing.T) {
+	url := os.Getenv("OPENSUBLEDGER_TEST_URL")
+	if url == "" {
+		t.Skip("set OPENSUBLEDGER_TEST_URL for PostgreSQL")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	name := fmt.Sprintf("osl_test_%d", time.Now().UnixNano())
+	connect := func() *pgx.Conn {
+		c, err := pgx.Connect(ctx, url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Exec(ctx, "SET search_path TO "+name); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	c := connect()
+	defer c.Close(ctx)
+	if _, err := c.Exec(ctx, "CREATE SCHEMA "+name); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Exec(context.Background(), "DROP SCHEMA "+name+" CASCADE")
+	if _, err := c.Exec(ctx, schema); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(example)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(raw), "\n")
+	dec := strings.Join(lines[:5], "\n")
+	later := strings.Join(lines[5:], "\n")
+	count := func(want int) {
+		var n int
+		if err := c.QueryRow(ctx, "SELECT count(*) FROM logistics_closes").Scan(&n); err != nil || n != want {
+			t.Fatalf("count %d want %d: %v", n, want, err)
+		}
+	}
+	if err := save(ctx, c, strings.NewReader(dec+"\n{}")); err == nil {
+		t.Fatal("accepted bad trailing event")
+	}
+	count(0)
+	c2 := connect()
+	defer c2.Close(ctx)
+	errs := make(chan error, 2)
+	for _, conn := range []*pgx.Conn{c, c2} {
+		go func() { errs <- save(ctx, conn, strings.NewReader(dec)) }()
+	}
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	count(1)
+	if err := save(ctx, c2, strings.NewReader(strings.Replace(dec, "20000", "21000", 1))); err == nil {
+		t.Fatal("changed closed input")
+	}
+	if err := save(ctx, c2, strings.NewReader(later)); err != nil {
+		t.Fatal(err)
+	}
+	if err := save(ctx, c, bytes.NewReader(raw)); err != nil {
+		t.Fatal(err)
+	}
+	count(3)
+	reader := connect()
+	defer reader.Close(ctx)
+	for _, month := range []string{"2026-12", "2027-01", "2027-02"} {
+		for _, kind := range []string{"journal", "balances"} {
+			var got, want bytes.Buffer
+			if err := readClose(ctx, reader, kind, month, &got); err != nil {
+				t.Fatal(err)
+			}
+			if err := run([]string{kind, month, example}, &want); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got.Bytes(), want.Bytes()) {
+				t.Fatalf("%s %s differs", month, kind)
+			}
+		}
+	}
+}

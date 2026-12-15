@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>月次確認 · OpenSubledger</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f9;color:#172937;font:15px/1.6 system-ui,sans-serif}
+header,main{padding:0 max(5vw,calc(50vw - 560px))}header{background:#112e40;color:white;line-height:68px;font-size:19px;letter-spacing:-.5px}
+header span{float:right;color:#abe4da;font-size:13px} main{margin:38px auto 80px}
+h1{font-size:26px;margin-bottom:6px}h2{font-size:18px;margin:0}p{color:#586879;margin:4px 0 20px}
+nav{display:flex;gap:6px;flex-wrap:wrap}a{color:#05665d;font-weight:600;text-decoration:none}nav a{border-radius:6px;padding:7px 15px;background:white}
+a[aria-current],nav a:hover{background:#086a62;color:white}section{background:white;border:1px solid #dae3ea;border-radius:12px;margin-top:24px;overflow:auto}
+div{display:flex;justify-content:space-between;align-items:center;padding:19px 20px}table{width:100%;border-collapse:collapse;text-align:left;white-space:nowrap;font-variant-numeric:tabular-nums;font-size:14px}
+td,th{padding:12px 16px;border-top:1px solid #e5ebee}th{background:#f7f9fb;font-size:13px;color:#526978}
+tr:hover{background:#f4fbf9}.balances :is(td,th):nth-child(n+5),tr :last-child{text-align:right}code{display:block;overflow:auto;background:#132d3e;color:white;padding:16px;border-radius:8px}
+</style>
+<header><strong>OpenSubledger</strong><span>開発用 · 読み取り専用</span></header>
+<main>
+<h1>月次確認</h1>
+{{if .Period}}
+<p>締め済みの会計月を選択してください。金額は日本円です。適用ルール {{.Rule}}</p>
+<nav>{{range .Months}}<a href="?month={{.}}" {{if eq . $.Period}}aria-current="page"{{end}}>{{.}}</a>{{end}}</nav>
+<section><div><h2>配送別の月末残高</h2><a href="?month={{.Period}}&amp;csv=balances">CSV ↓</a></div>
+<table class="balances"><thead><tr><th>配送</th><th>荷主</th><th>外注先</th><th>請求書</th><th>売掛金</th><th>未払金</th><th>返金債務</th></tr></thead>
+{{template "rows" .Balances}}</table></section>
+<section><div><h2>当月の仕訳</h2><a href="?month={{.Period}}&amp;csv=journal">CSV ↓</a></div>
+<table><thead><tr><th>会計日</th><th>イベント</th><th>配送</th><th>取引先</th><th>外部参照</th><th>借方</th><th>貸方</th><th>金額</th></tr></thead>
+{{template "rows" .Journal}}</table></section>
+{{else}}
+<p>締め済みの月がありません。プロジェクトのルートでサンプルを取り込み、ページを再読み込みしてください。</p>
+<code>docker compose run --rm app import examples/logistics/combined.jsonl</code>
+{{end}}</main>
+{{define "rows"}}<tbody>{{range .}}<tr>{{range .}}<td>{{if .}}{{.}}{{else}}—{{end}}</td>{{end}}</tr>{{end}}</tbody>{{end}}
+</html>

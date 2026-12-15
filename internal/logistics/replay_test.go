@@ -77,3 +77,26 @@ func TestRejected(t *testing.T) {
 		})
 	}
 }
+
+func TestInvalidAllocations(t *testing.T) {
+	raw, err := os.ReadFile("../../examples/logistics/combined.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ from, to, reason string }{
+		{`"amount":25000`, `"amount":25001`, "unallocated"},
+		{`"amount":23000`, `"amount":22999`, "invalid allocation"},
+		{`"delivery":"d2","amount":4000`, `"delivery":"d1","amount":4000`, "invalid allocation"},
+		{`"reference":"b3","amount":1000`, `"reference":"b3","amount":1001`, "excessive refund"},
+		{`"reference":"adj1","amount":2000`, `"reference":"adj1","amount":20001`, "excessive reduction"},
+		{`"fare":20000`, `"fare":0`, "invalid fare"},
+		{`"cost":3000`, `"cost":-1`, "invalid cost"},
+		{`"cost":3000`, `"cost":null`, "unconfirmed amount"},
+		{`"fare":20000`, `"fare":20000,"cost":15000`, "cost already recognized"},
+	} {
+		data := strings.Replace(string(raw), tc.from, tc.to, 1)
+		if _, err := Replay(strings.NewReader(data), "2026-12"); err == nil || !strings.Contains(err.Error(), tc.reason) {
+			t.Errorf("%s: got %v, want %s", tc.to, err, tc.reason)
+		}
+	}
+}
