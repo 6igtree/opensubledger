@@ -58,7 +58,8 @@ CREATE INDEX event_references_target_idx ON event_references(entity,ref_type,ref
 -- Processing attempts per book, separate from the accounting decision and
 -- appended, never rewritten. HELD needs a person and FAILED a fix and an
 -- explicit retry; neither produces a decision. Only a FAILED attempt may be
--- followed by another. policy_version is the version tried.
+-- followed by another. policy_version is the version tried. A retry's
+-- operation ID and requested version are its input, kept for idempotency.
 CREATE TABLE event_processing (
  entity text NOT NULL, source text NOT NULL, event_id text NOT NULL, book text NOT NULL,
  attempt integer NOT NULL CHECK (attempt>=1),
@@ -67,6 +68,8 @@ CREATE TABLE event_processing (
  failure jsonb CHECK ((status='FAILED') = (failure IS NOT NULL)),
  accounting_date date NOT NULL, policy_version bigint NOT NULL,
  operation_id text CHECK ((attempt=1) = (operation_id IS NULL)),
+ -- The version the retry named, if any: part of the operation's input.
+ requested_version bigint CHECK (requested_version IS NULL OR requested_version>0 AND operation_id IS NOT NULL),
  processed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  PRIMARY KEY (entity,source,event_id,book,attempt),
  UNIQUE (entity,operation_id),

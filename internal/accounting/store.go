@@ -216,19 +216,26 @@ func load(ctx context.Context, tx pgx.Tx, entity, source, id string) (Submission
 	if err != nil {
 		return Submission{}, err
 	}
+	s.Books, err = bookResults(ctx, tx, "osl_processing p", "", entity, source, id)
+	return s, err
+}
+
+// bookResults reads processing attempts with their decisions. from is the
+// current-state view or the attempt table, narrowed by extra conditions.
+func bookResults(ctx context.Context, tx pgx.Tx, from, where string, args ...any) ([]BookResult, error) {
 	rows, err := tx.Query(ctx, `SELECT p.book,p.status,p.attempt,to_char(p.accounting_date,'YYYY-MM-DD'),p.policy_version,p.hold,p.failure,
  d.outcome,coalesce(d.policy_version,0),coalesce(d.evaluator,''),coalesce(d.rule_id,''),coalesce(d.reason,''),
  (SELECT coalesce(jsonb_agg(osl_recognition_json(r.id) ORDER BY r.ordinal),'[]') FROM accounting_recognitions r
-  WHERE (r.entity,r.book,r.source,r.event_id)=(p.entity,p.book,p.source,p.event_id)),
+  WHERE d.outcome IS NOT NULL AND (r.entity,r.book,r.source,r.event_id)=(p.entity,p.book,p.source,p.event_id)),
  (SELECT coalesce(jsonb_agg(jsonb_strip_nulls(jsonb_build_object('attempt',x.attempt,'status',x.status,'policy_version',x.policy_version,
    'failure',x.failure,'operation_id',x.operation_id,'processed_at',x.processed_at)) ORDER BY x.attempt),'[]')
   FROM event_processing x WHERE (x.entity,x.source,x.event_id,x.book)=(p.entity,p.source,p.event_id,p.book) AND x.attempt<p.attempt)
- FROM osl_processing p LEFT JOIN accounting_decisions d USING (entity,book,source,event_id)
- WHERE p.entity=$1 AND p.source=$2 AND p.event_id=$3 ORDER BY p.book`, entity, source, id)
+ FROM `+from+` LEFT JOIN accounting_decisions d ON (d.entity,d.book,d.source,d.event_id,d.attempt)=(p.entity,p.book,p.source,p.event_id,p.attempt)
+ WHERE p.entity=$1 AND p.source=$2 AND p.event_id=$3 `+where+` ORDER BY p.book`, args...)
 	if err != nil {
-		return Submission{}, err
+		return nil, err
 	}
-	s.Books, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (BookResult, error) {
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (BookResult, error) {
 		var b BookResult
 		var outcome *string
 		var d Decision
@@ -243,7 +250,6 @@ func load(ctx context.Context, tx pgx.Tx, entity, source, id string) (Submission
 		}
 		return b, err
 	})
-	return s, err
 }
 
 // Lookup returns a received event with every book's status and decision.
@@ -433,7 +439,7 @@ func receive(ctx context.Context, tx pgx.Tx, books []book, e Event, raw json.Raw
 		}
 	}
 	for _, t := range targets {
-		if err := decide(ctx, tx, t.book, t.policy, t.date, e, 1, ""); err != nil {
+		if err := decide(ctx, tx, t.book, t.policy, t.date, e, attempt{number: 1}); err != nil {
 			return Submission{}, fmt.Errorf("book %s: %w", t.book, err)
 		}
 	}
@@ -442,17 +448,18 @@ func receive(ctx context.Context, tx pgx.Tx, books []book, e Event, raw json.Raw
 
 // attempt is one processing attempt of an event in a book.
 type attempt struct {
-	book    string
-	date    string
-	version int
-	number  int
-	op      string
+	book      string
+	date      string
+	version   int
+	number    int
+	op        string
+	requested int
 }
 
 func (a attempt) insert(ctx context.Context, tx pgx.Tx, e Event, status string, hold *Hold, failure *Failure) error {
-	_, err := tx.Exec(ctx, `INSERT INTO event_processing(entity,source,event_id,book,attempt,status,hold,failure,accounting_date,policy_version,operation_id)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::text::date,$10,NULLIF($11,''))`,
-		e.Entity, e.Source, e.ID, a.book, a.number, status, hold, failure, a.date, a.version, a.op)
+	_, err := tx.Exec(ctx, `INSERT INTO event_processing(entity,source,event_id,book,attempt,status,hold,failure,accounting_date,policy_version,operation_id,requested_version)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::text::date,$10,NULLIF($11,''),NULLIF($12,0))`,
+		e.Entity, e.Source, e.ID, a.book, a.number, status, hold, failure, a.date, a.version, a.op, a.requested)
 	return err
 }
 
@@ -488,8 +495,8 @@ func bookFailure(ctx context.Context, err error) *Failure {
 // hold the event for the book. Evaluation and recording failures are kept
 // as FAILED for this book only: the book's changes are rolled back to a
 // savepoint, and its commit-time checks run before the next book starts.
-func decide(ctx context.Context, tx pgx.Tx, bk string, p Policy, date string, e Event, number int, op string) error {
-	a := attempt{book: bk, date: date, version: p.Version, number: number, op: op}
+func decide(ctx context.Context, tx pgx.Tx, bk string, p Policy, date string, e Event, a attempt) error {
+	a.book, a.date, a.version = bk, date, p.Version
 	var closed *string
 	if err := tx.QueryRow(ctx, "SELECT to_char(osl_closed_through($1,$2),'YYYY-MM')", e.Entity, bk).Scan(&closed); err != nil {
 		return err
@@ -609,66 +616,89 @@ func record(ctx context.Context, tx pgx.Tx, a attempt, p Policy, d Decision, e E
 
 var (
 	ErrNotRetryable  = errors.New("only a book whose latest attempt FAILED can be retried")
-	ErrOperationUsed = errors.New("operation ID already used for another retry")
+	ErrOperationUsed = errors.New("operation ID already used with a different input")
 	ErrVersionChange = errors.New("the policy version in force differs from the failed attempt: pass the version to confirm it")
 )
 
+// RetryResult is the attempt one retry operation recorded. Replaying the
+// operation returns the same attempt, even after later attempts; Lookup
+// returns the event's current state.
+type RetryResult struct {
+	OperationID      string     `json:"operation_id"`
+	Replayed         bool       `json:"replayed"`
+	Source           string     `json:"source"`
+	EventID          string     `json:"event_id"`
+	RequestedVersion int        `json:"requested_version,omitempty"`
+	Result           BookResult `json:"result"`
+}
+
 // Retry processes a FAILED event again in one book, after its policy or
-// master data was fixed. Other books are not touched. The operation ID makes
-// the retry idempotent: repeating it returns the stored result. version 0
-// accepts only the version the failed attempt tried; any other version in
-// force must be named, so a retry never switches versions silently.
-func Retry(ctx context.Context, db DB, entity, bk, source, id, op string, version int) (Submission, error) {
+// master data was fixed. Other books are not touched.
+//
+// The operation ID, with the book, event and requested version, is the
+// operation's input. Sending the same ID and input again returns what the
+// operation recorded; the same ID with any other input is refused. A refused
+// or failed request records nothing, leaving the ID unused.
+//
+// version 0 accepts only the version the failed attempt tried; any other
+// version in force must be named, so a retry never switches silently.
+func Retry(ctx context.Context, db DB, entity, bk, source, id, op string, version int) (RetryResult, error) {
 	if !token.MatchString(op) {
-		return Submission{}, errors.New("invalid operation ID")
+		return RetryResult{}, errors.New("invalid operation ID")
 	}
-	var out Submission
+	out := RetryResult{OperationID: op, Source: source, EventID: id, RequestedVersion: version}
 	err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
 		if err := lock(ctx, tx, entity, bk); err != nil {
 			return err
 		}
-		var done [3]string
-		err := tx.QueryRow(ctx, "SELECT book,source,event_id FROM event_processing WHERE entity=$1 AND operation_id=$2", entity, op).Scan(&done[0], &done[1], &done[2])
+		var done RetryResult
+		var doneBook string
+		var number int
+		err := tx.QueryRow(ctx, "SELECT book,source,event_id,coalesce(requested_version,0),attempt FROM event_processing WHERE entity=$1 AND operation_id=$2",
+			entity, op).Scan(&doneBook, &done.Source, &done.EventID, &done.RequestedVersion, &number)
 		if err == nil {
-			if done != [3]string{bk, source, id} {
+			if doneBook != bk || done.Source != source || done.EventID != id || done.RequestedVersion != version {
 				return ErrOperationUsed
 			}
-			out, err = load(ctx, tx, entity, source, id)
+			out.Replayed = true
+		} else if !errors.Is(err, pgx.ErrNoRows) {
 			return err
-		}
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return err
-		}
-		var status string
-		var number, tried int
-		var e Event
-		err = tx.QueryRow(ctx, `SELECT p.status,p.attempt,p.policy_version,e.payload FROM osl_processing p JOIN accounting_events e USING (entity,source,event_id)
+		} else {
+			var status string
+			var tried int
+			var e Event
+			err = tx.QueryRow(ctx, `SELECT p.status,p.attempt,p.policy_version,e.payload FROM osl_processing p JOIN accounting_events e USING (entity,source,event_id)
  WHERE p.entity=$1 AND p.book=$2 AND p.source=$3 AND p.event_id=$4`, entity, bk, source, id).Scan(&status, &number, &tried, &e)
-		if err != nil {
-			return err
+			if err != nil {
+				return err
+			}
+			if status != StatusFailed {
+				return ErrNotRetryable
+			}
+			books, err := loadBooks(ctx, tx, entity)
+			if err != nil {
+				return err
+			}
+			i := slices.IndexFunc(books, func(b book) bool { return b.name == bk })
+			p, date, ok, err := books[i].effective(e)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return fmt.Errorf("policy version %d does not handle %s on %s", p.Version, e.Type, date)
+			}
+			if version == 0 && p.Version != tried || version != 0 && version != p.Version {
+				return fmt.Errorf("%w: tried v%d, in force v%d", ErrVersionChange, tried, p.Version)
+			}
+			number++
+			if err := decide(ctx, tx, bk, p, date, e, attempt{number: number, op: op, requested: version}); err != nil {
+				return err
+			}
 		}
-		if status != StatusFailed {
-			return ErrNotRetryable
+		results, err := bookResults(ctx, tx, "event_processing p", "AND p.book=$4 AND p.attempt=$5", entity, source, id, bk, number)
+		if err == nil {
+			out.Result = results[0]
 		}
-		books, err := loadBooks(ctx, tx, entity)
-		if err != nil {
-			return err
-		}
-		i := slices.IndexFunc(books, func(b book) bool { return b.name == bk })
-		p, date, ok, err := books[i].effective(e)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return fmt.Errorf("policy version %d does not handle %s on %s", p.Version, e.Type, date)
-		}
-		if version == 0 && p.Version != tried || version != 0 && version != p.Version {
-			return fmt.Errorf("%w: tried v%d, in force v%d", ErrVersionChange, tried, p.Version)
-		}
-		if err := decide(ctx, tx, bk, p, date, e, number+1, op); err != nil {
-			return err
-		}
-		out, err = load(ctx, tx, entity, source, id)
 		return err
 	})
 	return out, err

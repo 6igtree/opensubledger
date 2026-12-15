@@ -36,9 +36,9 @@ func TestPerBookProcessing(t *testing.T) {
 	before := *a
 
 	// A retry before the fix fails again and is kept as a new attempt.
-	s, err = Retry(ctx, c, e.Entity, "secondary", e.Source, e.ID, "unfixed", 0)
-	if b := s.Book("secondary"); err != nil || b.Status != StatusFailed || b.Attempt != 2 {
-		t.Fatal(s, err)
+	unfixed, err := Retry(ctx, c, e.Entity, "secondary", e.Source, e.ID, "unfixed", 0)
+	if b := unfixed.Result; err != nil || unfixed.Replayed || b.Status != StatusFailed || b.Attempt != 2 {
+		t.Fatal(unfixed, err)
 	}
 	// FAILED attempts do not block a corrected version.
 	fixed := policy(t)
@@ -47,15 +47,35 @@ func TestPerBookProcessing(t *testing.T) {
 	if _, err := Retry(ctx, c, e.Entity, "secondary", e.Source, e.ID, "fixed", 0); !errors.Is(err, ErrVersionChange) {
 		t.Fatal("switched policy version silently", err)
 	}
-	for range 2 {
-		s, err = Retry(ctx, c, e.Entity, "secondary", e.Source, e.ID, "fixed-v2", 2)
-		b := s.Book("secondary")
-		if err != nil || b.Status != StatusCompleted || b.Attempt != 3 || len(b.Earlier) != 2 || b.Decision.PolicyVersion != 2 {
-			t.Fatal(s, err)
+	var first RetryResult
+	for n := range 2 {
+		r, err := Retry(ctx, c, e.Entity, "secondary", e.Source, e.ID, "fixed-v2", 2)
+		b := r.Result
+		if err != nil || r.Replayed != (n == 1) || b.Status != StatusCompleted || b.Attempt != 3 || len(b.Earlier) != 2 || b.Decision.PolicyVersion != 2 {
+			t.Fatal(r, err)
+		}
+		if n == 0 {
+			first = r
+		} else if r.Replayed = false; !reflect.DeepEqual(r, first) {
+			t.Fatal("replay differs from the operation's result", r, first)
 		}
 	}
-	if !reflect.DeepEqual(*s.Book("primary"), before) {
+	// Replaying an earlier operation returns what it recorded, not the
+	// event's current state.
+	again, err := Retry(ctx, c, e.Entity, "secondary", e.Source, e.ID, "unfixed", 0)
+	if again.Replayed = false; err != nil || !reflect.DeepEqual(again, unfixed) {
+		t.Fatal("replayed the latest state", again, unfixed, err)
+	}
+	s, err = Lookup(ctx, c, e.Entity, e.Source, e.ID)
+	must(err)
+	if s.Book("secondary").Status != StatusCompleted || !reflect.DeepEqual(*s.Book("primary"), before) {
 		t.Fatal("retry changed another book", s.Book("primary"), before)
+	}
+	// The same operation ID with any other input is refused.
+	for _, v := range []int{0, 1} {
+		if _, err := Retry(ctx, c, e.Entity, "secondary", e.Source, e.ID, "fixed-v2", v); !errors.Is(err, ErrOperationUsed) {
+			t.Fatal("accepted a different version under a used operation ID", v, err)
+		}
 	}
 	if _, err := Retry(ctx, c, e.Entity, "primary", e.Source, e.ID, "again", 0); !errors.Is(err, ErrNotRetryable) {
 		t.Fatal("retried a completed decision", err)

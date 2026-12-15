@@ -138,9 +138,9 @@ func TestAcceptanceCaptureBeforeSale(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		s, err = Retry(ctx, c, capture.Entity, p.Book, capture.Source, capture.ID, "capture-after-sale", 0)
-		if b := only(t, s); err != nil || b.Status != StatusCompleted || b.Attempt != 2 || len(b.Earlier) != 1 {
-			t.Fatal(s, err)
+		r, err := Retry(ctx, c, capture.Entity, p.Book, capture.Source, capture.ID, "capture-after-sale", 0)
+		if b := r.Result; err != nil || b.Status != StatusCompleted || b.Attempt != 2 || len(b.Earlier) != 1 {
+			t.Fatal(r, err)
 		}
 	}
 	assertCounts(t, ctx, c, 2, 2)

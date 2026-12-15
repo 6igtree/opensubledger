@@ -72,7 +72,8 @@ PENDING はDBに判断がない状態です。Workflowの期限は7日です。�
 失敗の原因（方針・取引先マスタ・消込先の未着など）を直したら、`retry ENTITY BOOK SOURCE EVENT_ID OPERATION_ID [POLICY_VERSION]` でその帳簿だけを再処理します。
 
 - 処理記録は試行番号付きで追記され、`show` の `earlier_attempts` に過去の試行が残ります。
-- 同じ OPERATION_ID の再実行は保存済みの結果を返します。別のイベントに同じIDは使えません。
+- 操作の入力は OPERATION_ID・帳簿・イベント・POLICY_VERSION の組です。同じ入力の再実行は、その操作が作った試行を記録どおりに返します（`replayed: true`）。後から別の再試行で状態が進んでいても変わりません。最新の状態は `show` で確認します。
+- 同じ OPERATION_ID で入力が違う要求は拒否します。拒否された要求は何も記録しないので、そのIDは未使用のままです。
 - 再処理できるのは最新の試行が FAILED の帳簿だけです。確定済みの判断は変わりません。
 - 会計日に有効な版が失敗時と異なる場合は、POLICY_VERSION にその版を指定しない限り拒否します。
 

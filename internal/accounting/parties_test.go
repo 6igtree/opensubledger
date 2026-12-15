@@ -39,8 +39,10 @@ func TestPartyLedger(t *testing.T) {
 	s, err := post(ctx, c, delivery)
 	failed(s, err, "posted unregistered party")
 	must(ImportParties(ctx, c, bytes.Replace(data, []byte("entity: example"), []byte("entity: other"), 1)))
-	s, err = Retry(ctx, c, delivery.Entity, p.Book, delivery.Source, delivery.ID, "after-other-entity", 0)
-	failed(s, err, "cross-entity party")
+	retried, err := Retry(ctx, c, delivery.Entity, p.Book, delivery.Source, delivery.ID, "after-other-entity", 0)
+	if err != nil || retried.Result.Status != StatusFailed {
+		t.Fatal("cross-entity party", retried, err)
+	}
 	must(ImportParties(ctx, c, data))
 	must(ImportParties(ctx, c, data))
 	for _, change := range [][2]string{{"00101", "other"}, {"青空商事", "other"}, {"00702", "00701"}} {
@@ -56,9 +58,9 @@ func TestPartyLedger(t *testing.T) {
 	failed(s, err, "supplier used as customer")
 	// The master data is fixed: the original event now posts on retry.
 	delivery = original
-	s, err = Retry(ctx, c, delivery.Entity, p.Book, delivery.Source, delivery.ID, "after-directory", 0)
-	if err != nil || only(t, s).Status != StatusCompleted || len(only(t, s).Earlier) != 2 {
-		t.Fatal(s, err)
+	retried, err = Retry(ctx, c, delivery.Entity, p.Book, delivery.Source, delivery.ID, "after-directory", 0)
+	if err != nil || retried.Result.Status != StatusCompleted || len(retried.Result.Earlier) != 2 {
+		t.Fatal(retried, err)
 	}
 	must(closeForTest(ctx, c, p.Entity, p.Book, "2026-12"))
 	for _, file := range []string{"receipt.json", "payment.json"} {
