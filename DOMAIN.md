@@ -4,8 +4,11 @@
 |---|---|---|
 | 取引（Transaction） | 関連する活動を利用者がまとめて追う単位 | 任意の `transaction_id`。独立した取引マスタはない |
 | 業務イベント（Business Event） | 上流で発生した個々の事実 | `Event`。受信キーは法人・帳簿・発行元・イベントID |
-| 会計イベント（Accounting Event） | 帳簿ごとに認識・振替・消込・訂正を判断する経済事象 | 現在は入力と判断を `accounting_events` に同居。認識キーは法人・帳簿・`subject`・`purpose` |
+| 会計イベント（Accounting Event） | 会計処理の対象となる経済的事実。上流から直接受け取るか業務イベントから変換する | 現在は入力と判断が `accounting_events` に同居 |
+| 会計判断（Accounting Decision） | 帳簿ごとの方針を適用した判断とその理由 | POST と NO_POSTING。独立した判断履歴は未実装 |
+| 会計認識（Accounting Recognition） | 対象・目的・会計日・認識額が確定した記録 | 現行の仕訳キーは法人・帳簿・`subject`・`purpose`。独立した認識と対象範囲の管理は[設計段階](docs/adr/0004-recognition-policy.md) |
 | 仕訳（Journal Entry） | 会計判断に基づく貸借の一致した記録 | `journal_entries` の1行。複数の仕訳明細（Posting）を含む |
+| 仕訳明細（Journal Line） | 科目・借貸・金額・取引先・管理会計軸 | 現行は Posting。任意の管理会計軸は未実装 |
 
 一つの取引には複数の業務イベントがあり得る。一つの入力から売上と費用など複数の認識が生じる場合も、複数の入力が一つの集計認識を裏付ける場合もある。仕訳不要の判断は理由を残し、仕訳件数には含めない。[集計と重複排除の仕様](docs/adr/0003-accounting-events.md)
 

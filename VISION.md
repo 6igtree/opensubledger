@@ -4,7 +4,19 @@
 
 何を売り、どう値付けし、どの経路で決済したかは業務システムが決める。OpenSubledger は、どの事実を根拠に、いつ、誰に対して、いくらを、なぜその科目に計上したかを説明できるようにする。仕訳を作らなかった判断も記録する。
 
-## OSS の独自性を決める原則
+## 5つの設計思想
+
+1. **Business agnostic. Accounting focused.** 業種を問わず会計処理に責任を持つ。
+2. **Standardize the structure, not the business.** 経済事象を受け取る共通構造を標準化する。
+3. **Separate facts from decisions.** 上流が提供する事実と帳簿ごとの会計判断を分ける。
+4. **Recognize once. Trace everything.** 同じ対象を一度だけ認識し、訂正を含む根拠を追跡する。
+5. **Accounting is independent of payment.** 決済の成否から独立して収益・費用の認識を判断する。
+
+**Immutability of Posted Records** を実装上の必須条件とする。確定した認識と仕訳は更新・削除せず、訂正・取消・再認識を原記録に結び付けて追記する。[対象の一意性と訂正](docs/adr/0004-recognition-policy.md)
+
+## 7つの実装原則
+
+### OSS の独自性を決める原則
 
 | 原則 | コアが守る境界 |
 |---|---|
@@ -12,7 +24,7 @@
 | ② Accounting Event-driven | 個別取引と集計結果の双方を扱う。認識、振替、消込、訂正などの会計上の事象を処理単位とし、元の根拠を保持する。 |
 | ③ Separation of Concerns | 決済実行・再試行、運賃・手数料・還元額の算定、税額計算は外部が担う。コアは入力の整合性、仕訳、残高、配賦を管理する。 |
 
-## 会計システムの信頼性を決める原則
+### 会計システムの信頼性を決める原則
 
 | 原則 | コアが守る条件 |
 |---|---|

@@ -9,11 +9,11 @@ The accounting infrastructure between your product and your ERP.
 ![Database: PostgreSQL](https://img.shields.io/badge/Database-PostgreSQL-4169E1?logo=postgresql&logoColor=white)
 ![Status: Early developer preview](https://img.shields.io/badge/Status-Early%20developer%20preview-orange)
 
-OpenSubledger is a self-hosted subledger project for turning business events into traceable accounting records. It connects the events your application understands, such as a completed delivery or a marketplace sale, to the journal entries your finance team needs.
+OpenSubledger is a self-hosted accounting infrastructure project that aims to turn economic events into consistent, traceable, auditable accounting records. We plan to release it as open source once the license is finalized.
 
-**Project status: early developer preview.** The badges describe the project's stack and current maturity. Implemented features include YAML accounting policies, JPY journal posting to PostgreSQL, open-item allocations, transaction tracing, and month locking through Temporal. Review the [roadmap](ROADMAP.md) for planned work. The project is not ready for production.
+**Project status: early developer preview.** Implemented features include YAML accounting policies, JPY journal posting to PostgreSQL, open-item allocations, transaction tracing, and month locking through Temporal. Review the [roadmap](ROADMAP.md) for planned work. The project is not ready for production.
 
-**Design principle** — Keep the core independent of the business model. Account for when, how much and why each entry was recorded. The [seven principles](VISION.md) and [accounting event model](DOMAIN.md) describe the intended design. The [implementation review](ARCHITECTURE.md) tracks current coverage in Japanese.
+**Design principle** — Keep the core independent of the business model. Account for when, how much and why each entry was recorded. The [design principles](VISION.md), [accounting event model](DOMAIN.md) and [recognition policy](docs/adr/0004-recognition-policy.md) describe the intended design. The [implementation review](ARCHITECTURE.md) tracks current coverage in Japanese.
 
 ## Why OpenSubledger?
 

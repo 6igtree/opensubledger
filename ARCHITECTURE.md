@@ -18,6 +18,8 @@
 
 ## 目標構成
 
+[認識ポリシーと訂正の設計](docs/adr/0004-recognition-policy.md) に従い、事実・判断・認識・記帳を区別する。
+
 ## 責務と境界
 
 決済要求、再試行、取消・返金の実行は外部決済基盤（構想中の OpenPayment 等）が担当する。売上の認識は業務事実と会計方針で決める。決済失敗や再試行終了を貸倒確定とみなさない。貸倒や返金債務の認識は別の根拠を必要とする。業務イベントは決済基盤を経由せず直接取り込める。
@@ -31,7 +33,10 @@ erDiagram
   TRANSACTION }o--o{ BUSINESS_EVENT : groups
   BUSINESS_EVENT }o--o{ ACCOUNTING_EVENT : supports
   AGGREGATE_INPUT }o--o{ ACCOUNTING_EVENT : supports
-  ACCOUNTING_EVENT ||--o{ JOURNAL_ENTRY : generates
+  ACCOUNTING_EVENT ||--o{ ACCOUNTING_DECISION : evaluated
+  ACCOUNTING_BOOK ||--o{ ACCOUNTING_DECISION : governs
+  ACCOUNTING_DECISION ||--o{ ACCOUNTING_RECOGNITION : confirms
+  ACCOUNTING_RECOGNITION ||--|{ JOURNAL_ENTRY : generates
   JOURNAL_ENTRY ||--|{ POSTING : contains
   POSTING ||--o| OPEN_ITEM : creates
   OPEN_ITEM ||--o{ ALLOCATION : applies
