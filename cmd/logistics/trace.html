@@ -18,6 +18,7 @@ aside{margin-top:10px;border-left:3px solid #7092a3;padding-left:12px}summary{cu
 </style>
 <header><div>OpenSubledger <span>会計コア · 読み取り専用</span></div></header>
 <main>
+<a href="/parties?entity={{.Entity}}&amp;book={{.Book}}">取引先別残高を見る →</a>
 <h1>取引の履歴</h1>
 <p>業務・決済・銀行のイベントと、そのときの会計判断を会計日順に表示します。</p>
 <form method="get" action="/trace">
@@ -35,8 +36,8 @@ aside{margin-top:10px;border-left:3px solid #7092a3;padding-left:12px}summary{cu
 <h3><time>{{.Event.Date}}</time>　{{.Event.Type}}</h3>
 <small>発行元 {{.Event.Source}}　イベント {{.Event.ID}}　対象 {{.Event.Subject}}　適用版 v{{.Version}}</small>
 {{if eq .Action "NO_POSTING"}}<aside>{{.Reason}} <small>判定ルール {{.DecisionRule}}</small></aside>{{else}}
-<div class="scroll"><table><thead><tr><th>ルール</th><th>科目</th><th>参照金額</th><th>借方</th><th>貸方</th></tr></thead><tbody>
-{{range .Entries}}{{$rule:=.Rule}}{{range .Postings}}<tr><td>{{$rule}}</td><td>{{.Account}}</td><td>{{.Field}}</td><td>{{if eq .Side "debit"}}{{yen .Yen}}{{else}}—{{end}}</td><td>{{if eq .Side "credit"}}{{yen .Yen}}{{else}}—{{end}}</td></tr>{{end}}{{end}}
+<div class="scroll"><table><thead><tr><th>ルール</th><th>科目</th><th>取引先</th><th>参照金額</th><th>借方</th><th>貸方</th></tr></thead><tbody>
+{{range .Entries}}{{$rule:=.Rule}}{{range .Postings}}<tr><td>{{$rule}}</td><td>{{.Account}}</td><td>{{if .Party}}{{index $.Names .Party}} <small>{{.Party}}</small>{{else}}—{{end}}</td><td>{{.Field}}</td><td>{{if eq .Side "debit"}}{{yen .Yen}}{{else}}—{{end}}</td><td>{{if eq .Side "credit"}}{{yen .Yen}}{{else}}—{{end}}</td></tr>{{end}}{{end}}
 </tbody></table></div>
 {{end}}
 {{if .Event.Allocations}}<details><summary>消込先を確認</summary>{{range .Event.Allocations}}<small>{{.Subject}} · {{.Purpose}}　{{yen .Yen}}</small>{{end}}</details>{{end}}

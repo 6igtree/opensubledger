@@ -1,0 +1,13 @@
+entity: example
+parties:
+  - id: buyer:1
+    name: 青空商事
+    roles: [customer, supplier]
+    references:
+      - {system: erp-demo, role: customer, code: "00101"}
+      - {system: erp-demo, role: supplier, code: "00701"}
+  - id: carrier:1
+    name: みなと運輸
+    roles: [supplier]
+    references:
+      - {system: erp-demo, role: supplier, code: "00702"}

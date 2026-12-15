@@ -1,0 +1,9 @@
+entity: services
+parties:
+  - {id: "customer:7", name: 北斗商店, roles: [customer]}
+  - {id: "customer:8", name: 三葉サービス, roles: [customer]}
+  - id: psp:1
+    name: サンプル決済
+    roles: [processor, customer]
+    references:
+      - {system: erp-demo, role: customer, code: "00201"}

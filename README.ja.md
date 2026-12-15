@@ -35,6 +35,10 @@ Compose 起動時に Temporal 開発サーバーと締め専用 Worker が立ち
 
 [共通コアのサンプル](examples/open-items/README.md) で部分入金と支払を検証できます。CLIとWorkerの更新後に `core init` を再実行してください。月次締めは期間ロックと同時に残高と仕訳CSVを保存します。
 
+### 取引先別残高
+
+[取引先マスタ](examples/open-items/parties.yaml)に名称、役割、外部コードを登録します。[取引先別残高](http://127.0.0.1:8096/parties)では、月末の売掛金や未払金を明細まで確認できます。[実行例](README.md#who-owes-whom) · [設定方法](docs/accounting.md#取引先マスタ)
+
 ## 2つのユースケース
 
 | | B2B配送・翌月請求 | 代理回収型マーケットプレイス |

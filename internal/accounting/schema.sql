@@ -168,3 +168,45 @@ CREATE TABLE IF NOT EXISTS close_decisions (
 );
 CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE ON close_reviews FOR EACH ROW EXECUTE FUNCTION osl_immutable();
 CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE ON close_decisions FOR EACH ROW EXECUTE FUNCTION osl_immutable();
+
+CREATE TABLE IF NOT EXISTS counterparties (
+ entity text NOT NULL, id text NOT NULL, name text NOT NULL CHECK(btrim(name)<>''),
+ PRIMARY KEY(entity,id)
+);
+CREATE TABLE IF NOT EXISTS counterparty_roles (
+ entity text NOT NULL, party text NOT NULL, role text NOT NULL,
+ PRIMARY KEY(entity,party,role), FOREIGN KEY(entity,party) REFERENCES counterparties
+);
+CREATE TABLE IF NOT EXISTS counterparty_refs (
+ entity text NOT NULL, party text NOT NULL, role text NOT NULL,
+ system_id text NOT NULL, external_id text NOT NULL,
+ PRIMARY KEY(entity,party,role,system_id), UNIQUE(entity,system_id,role,external_id),
+ FOREIGN KEY(entity,party,role) REFERENCES counterparty_roles
+);
+CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE ON counterparties FOR EACH ROW EXECUTE FUNCTION osl_immutable();
+CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE ON counterparty_roles FOR EACH ROW EXECUTE FUNCTION osl_immutable();
+CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE ON counterparty_refs FOR EACH ROW EXECUTE FUNCTION osl_immutable();
+
+-- Resolve requirements from the event's pinned policy, including direct SQL inserts.
+CREATE OR REPLACE FUNCTION osl_check_counterparty() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE chart jsonb; line jsonb; acct jsonb; required_role text;
+BEGIN
+ SELECT p.definition->'Accounts' INTO STRICT chart FROM accounting_events e
+ JOIN accounting_policies p USING(entity,book,version)
+ WHERE e.entity=NEW.entity AND e.book=NEW.book AND e.source=NEW.source AND e.event_id=NEW.event_id;
+ FOR line IN SELECT * FROM jsonb_array_elements(NEW.postings) LOOP
+  SELECT a INTO STRICT acct FROM jsonb_array_elements(chart) a WHERE a->>'Code'=line->>'account';
+  IF (acct->>'openItemManagement')::boolean AND coalesce(line->>'item','') NOT IN ('open','settle') THEN
+   RAISE EXCEPTION 'account % requires open item management',line->>'account';
+  END IF;
+  IF (acct#>>'{counterparty,required}')::boolean THEN
+   required_role:=acct#>>'{counterparty,role}';
+   IF NOT EXISTS(SELECT FROM counterparty_roles r WHERE r.entity=NEW.entity AND r.party=line->>'party'
+      AND (required_role IS NULL OR r.role=required_role)) THEN
+    RAISE EXCEPTION 'unknown counterparty or missing role for account %',line->>'account';
+   END IF;
+  END IF;
+ END LOOP;
+ RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER validate_counterparty BEFORE INSERT ON journal_entries FOR EACH ROW EXECUTE FUNCTION osl_check_counterparty();

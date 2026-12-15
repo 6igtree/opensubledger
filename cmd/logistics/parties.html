@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>取引先別残高 · OpenSubledger</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#172e40;font:15px/1.6 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+header{background:#112e40;color:white;font-size:19px;font-weight:700}header div,main{max-width:980px;margin:auto;padding:18px 20px}
+header span{float:right;color:#abe4da;font-size:13px;line-height:30px}h1{font-size:27px;margin:18px 0 0}p,small{color:#526978}small{display:block}
+a,summary{color:#05665d;cursor:pointer}form{display:flex;flex-wrap:wrap;align-items:end;gap:12px}label{flex:1;font-size:13px;font-weight:600}
+input,button{display:block;margin-top:5px;padding:10px;border:1px solid #c8d7e0;border-radius:7px;font:15px system-ui;width:100%}button{width:auto;background:#076c63;color:white;cursor:pointer}
+section,form{background:white;border:1px solid #dce4eb;border-radius:12px;padding:16px;overflow:auto}h2{font-size:18px}h2 span{color:#05665d;font-size:14px}
+table{width:100%;border-collapse:collapse;white-space:nowrap}td,th{text-align:left;padding:12px;border-bottom:1px solid #edf1f5}th{background:#f7f9fb;color:#526978}td:last-child,th:last-child{text-align:right}td:last-child{font-weight:700}
+@media(max-width:640px){label{flex-basis:100%}}
+</style>
+<header><div>OpenSubledger <span>会計コア · 読み取り専用</span></div></header>
+<main>
+<a href="/trace?entity={{.Entity}}&amp;book={{.Book}}">取引の履歴を見る →</a>
+<h1>取引先別残高</h1>
+<p>月末時点で残っている明細を取引先・科目・貸借別に表示します。件数を開くと発生額と残額を確認できます。</p>
+<form method="get"><label>法人<input required name="entity" value="{{.Entity}}"></label><label>帳簿<input required name="book" value="{{.Book}}"></label><label>対象月<input type="month" required name="month" value="{{.Month}}"></label><button>残高を表示</button></form>
+<p>サンプル取込後に確認　<a href="?entity=example&amp;book=operations&amp;month=2026-12">配送完了時</a>　<a href="?entity=example&amp;book=operations&amp;month=2027-01">一部入金後</a></p>
+{{if .Month}}<h2>{{.Month}}　<span>{{if .Closed}}締め確定{{else}}未締め・暫定{{end}}</span></h2>
+<section>{{if .Rows}}<table><thead><tr><th>取引先</th><th>科目</th><th>貸借</th><th>未消込明細</th><th>残高</th></tr></thead>
+<tbody>{{range .Rows}}<tr><td>{{if .Name}}{{.Name}}{{else}}名称未登録{{end}}<small>{{.Party}}</small></td><td>{{if .AccountName}}{{.AccountName}}<small>{{.Account}}</small>{{else}}{{.Account}}{{end}}</td><td>{{if eq .Side "debit"}}借方{{else}}貸方{{end}}</td>
+<td><details><summary>{{len .Items}} 件</summary>{{range .Items}}<p>{{.Subject}} · {{.Purpose}}<small>発生 {{yen .Original}} ／ 残り {{yen .Remaining}}</small></p>{{end}}</details></td><td>{{amount .Remaining}}</td></tr>{{end}}</tbody></table>{{else}}未消込明細はありません。{{end}}</section>{{end}}
+</main></html>

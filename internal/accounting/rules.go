@@ -23,7 +23,15 @@ type Policy struct {
 	Accounts      []Account
 	Rules         []Rule
 }
-type Account struct{ Code, Name, Type string }
+type Account struct {
+	Code, Name, Type   string
+	Counterparty       *CounterpartyRequirement `json:"counterparty,omitempty"`
+	OpenItemManagement bool                     `yaml:"openItemManagement" json:"openItemManagement,omitempty"`
+}
+type CounterpartyRequirement struct {
+	Required bool   `json:"required"`
+	Role     string `json:"role,omitempty"`
+}
 type Rule struct {
 	ID, Event, Purpose string
 	Action             string `json:"Action,omitempty"`
@@ -110,9 +118,9 @@ func (p Policy) Validate() error {
 	if !token.MatchString(p.Entity) || !token.MatchString(p.Book) || p.Version < 1 || !validDate(p.EffectiveFrom) || len(p.Rules) == 0 {
 		return fmt.Errorf("expected entity, book, positive version, effectiveFrom and rules")
 	}
-	accounts := map[string]bool{}
+	accounts := map[string]Account{}
 	for _, a := range p.Accounts {
-		if !token.MatchString(a.Code) || accounts[a.Code] || strings.TrimSpace(a.Name) == "" {
+		if !token.MatchString(a.Code) || accounts[a.Code].Code != "" || strings.TrimSpace(a.Name) == "" {
 			return fmt.Errorf("invalid or duplicate account %q", a.Code)
 		}
 		switch a.Type {
@@ -120,7 +128,10 @@ func (p Policy) Validate() error {
 		default:
 			return fmt.Errorf("invalid account type %q", a.Type)
 		}
-		accounts[a.Code] = true
+		if cp := a.Counterparty; cp != nil && cp.Role != "" && (!cp.Required || !token.MatchString(cp.Role)) {
+			return fmt.Errorf("%s: role requires a mandatory counterparty", a.Code)
+		}
+		accounts[a.Code] = a
 	}
 	ids := map[string]bool{}
 	for i, r := range p.Rules {
@@ -155,10 +166,20 @@ func (p Policy) Validate() error {
 		var debit, credit bool
 		tracked := map[string]bool{}
 		for _, l := range r.Postings {
-			if !accounts[l.Account] || !token.MatchString(l.Amount) {
+			a := accounts[l.Account]
+			if a.Code == "" || !token.MatchString(l.Amount) {
 				return fmt.Errorf("%s: unknown account or invalid amount field %q/%q", r.ID, l.Account, l.Amount)
 			}
-			if l.Item != "" || l.Party != "" {
+			if a.OpenItemManagement && l.Item == "" {
+				return fmt.Errorf("%s: %s requires open or settle", r.ID, l.Account)
+			}
+			if a.Counterparty != nil && a.Counterparty.Required && l.Party == "" {
+				return fmt.Errorf("%s: %s requires party", r.ID, l.Account)
+			}
+			if l.Party != "" && !token.MatchString(l.Party) {
+				return fmt.Errorf("%s: invalid party field", r.ID)
+			}
+			if l.Item != "" {
 				if (l.Item != "open" && l.Item != "settle") || !token.MatchString(l.Party) || tracked[l.Account] {
 					return fmt.Errorf("%s: invalid item, party or duplicate tracked account", r.ID)
 				}
@@ -248,7 +269,7 @@ rules:
 			}
 			sums[l.Side] += n
 			line := Posting{Account: l.Account, Side: l.Side, Field: l.Amount, Yen: n, Item: l.Item}
-			if l.Item != "" {
+			if l.Party != "" {
 				line.Party = e.Attributes[l.Party]
 				if !token.MatchString(line.Party) {
 					return Result{}, fmt.Errorf("%s: missing or invalid party %s", r.ID, l.Party)

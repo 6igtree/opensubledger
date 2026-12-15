@@ -63,6 +63,24 @@ Use synthetic data only. The local development services use development credenti
 
 The [open items walkthrough](examples/open-items/README.md) shows how a JPY 20,000 receivable becomes JPY 8,000 after a partial payment. Use `core balances ENTITY BOOK YYYY-MM` to inspect month-end balances and `core journal ENTITY BOOK YYYY-MM` to export journal lines. Run `core init` after upgrading the CLI and worker to install the reporting schema.
 
+### Who owes whom?
+
+Register [counterparties and external codes](examples/open-items/parties.yaml) per entity. The [strict policy](examples/open-items/strict.yaml) requires a registered customer on receivables and supplier on payables. The [balance view](http://127.0.0.1:8096/parties) groups outstanding items by party, account and side. It keeps amounts owed in opposite directions separate.
+
+Use a fresh demo book for the strict policy. It is an alternative to the open items walkthrough's version 1. If you already ran that walkthrough, import just the directory and query the existing balances. Use a new policy version and a later effective date to enforce requirements prospectively.
+
+```sh
+docker compose run --rm core parties apply examples/open-items/parties.yaml
+docker compose run --rm core rules apply examples/open-items/strict.yaml
+docker compose run --rm core post examples/open-items/delivery.json
+docker compose run --rm core post examples/open-items/payment.json
+docker compose run --rm core post examples/open-items/receipt.json
+docker compose run --rm core party-balances example operations 2027-01
+docker compose run --rm core party-code example buyer:1 customer erp-demo
+```
+
+The remaining receivable is JPY 8,000. The external customer code is `00101`. Mappings support lookup only. ERP posting and control account configuration are planned.
+
 ### Follow a transaction across systems
 
 The [payment events demo](examples/payment-events/README.md) follows a service through failed collection, successful capture and a bank deposit. The read-only [transaction history](http://127.0.0.1:8096/trace) shows why an event produced no entry. Payment execution and retries belong to an external system such as the proposed OpenPayment. OpenSubledger can run independently.

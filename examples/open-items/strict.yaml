@@ -1,0 +1,35 @@
+entity: example
+book: operations
+version: 1
+effectiveFrom: "2026-01-01"
+accounts:
+  - {code: ar, name: 売掛金, type: asset, counterparty: {required: true, role: customer}, openItemManagement: true}
+  - {code: ap, name: 未払金, type: liability, counterparty: {required: true, role: supplier}, openItemManagement: true}
+  - {code: revenue, name: 役務売上, type: revenue}
+  - {code: expense, name: 外注費, type: expense}
+  - {code: bank, name: 普通預金, type: asset}
+rules:
+  - id: revenue
+    event: delivery.completed
+    purpose: service
+    postings:
+      - {account: ar, side: debit, amount: fare, item: open, party: customer}
+      - {account: revenue, side: credit, amount: fare}
+  - id: subcontract
+    event: delivery.completed
+    purpose: outsourcing
+    postings:
+      - {account: expense, side: debit, amount: cost}
+      - {account: ap, side: credit, amount: cost, item: open, party: supplier}
+  - id: receipt
+    event: bank.received
+    purpose: collection
+    postings:
+      - {account: bank, side: debit, amount: amount}
+      - {account: ar, side: credit, amount: amount, item: settle, party: customer}
+  - id: payout
+    event: bank.paid
+    purpose: payment
+    postings:
+      - {account: ap, side: debit, amount: amount, item: settle, party: supplier}
+      - {account: bank, side: credit, amount: amount}

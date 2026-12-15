@@ -50,6 +50,7 @@ func serve() error {
 	}
 	mux.HandleFunc("GET /{$}", handleReport)
 	mux.HandleFunc("GET /trace", handleReport)
+	mux.HandleFunc("GET /parties", handleReport)
 	server := http.Server{Addr: ":8080", Handler: mux, ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 15 * time.Second}
 	return server.ListenAndServe()
 }
@@ -64,6 +65,9 @@ func report(w http.ResponseWriter, r *http.Request, url string) error {
 	defer c.Close(ctx)
 	if _, err = c.Exec(ctx, "SET default_transaction_read_only = on"); err != nil {
 		return err
+	}
+	if r.URL.Path == "/parties" {
+		return partyReport(ctx, c, w, r)
 	}
 	if r.URL.Path == "/trace" {
 		return transactionReport(ctx, c, w, r)

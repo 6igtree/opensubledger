@@ -5,6 +5,7 @@ Run from the repository root in a local demo environment. The files contain synt
 ```sh
 docker compose up -d --build
 docker compose run --rm core init
+docker compose run --rm core parties apply examples/payment-events/parties.yaml
 docker compose run --rm core rules apply examples/payment-events/policy.yaml
 docker compose run --rm core batch examples/payment-events/service.jsonl
 docker compose run --rm core balances services primary 2026-12
