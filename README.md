@@ -2,95 +2,100 @@
 
 The accounting infrastructure between your product and your ERP.
 
-自社サービスと財務会計をつなぐ、セルフホスト型の補助元帳を目指すプロジェクトです。業務イベントを起点に、売上・費用の認識から債権債務、精算、月次締め、会計伝票の出力までを追跡します。
+[日本語](README.ja.md) · [Architecture & design (日本語)](ARCHITECTURE.md) · [Roadmap (日本語)](ROADMAP.md)
 
-売上を認識する日、請求書を発行する日、実際にお金が動く日はそれぞれ異なります。OpenSubledger はこれらを別々に記録し、既存の決済・請求サービスを使い続けながら、元取引にさかのぼって月末残高を説明できることを目指します。
+OpenSubledger is a self-hosted subledger project for turning business events into traceable accounting records. It connects the events your application understands, such as a completed delivery or a marketplace sale, to the journal entries your finance team needs.
 
-**開発者向け検証版・本番利用不可。** 現在は税を省略したJPYのサンプルを Docker Compose または Go CLI で検証できます。名称とOSSライセンスは未確定です。
+**Early developer preview.** You can define accounting policies in YAML, post JPY entries to PostgreSQL, replay past decisions, and lock a month through Temporal. The [roadmap](ROADMAP.md) separates working features from planned modules. The project is not ready for production.
 
-## 会計ルールを試す
+## Why OpenSubledger?
 
-科目と仕訳ルールをYAMLに定義し、業務イベントをJSONで渡します。次の例では決済額10,000円を事業者未払9,000円と手数料売上1,000円に分けます。
+A delivery can earn revenue in December, appear on an invoice in January, and be paid in February. A marketplace can refund a customer after paying the merchant. Each step changes what the business owes or is owed. Finance teams need to explain those changes even after a period closes.
+
+OpenSubledger aims to let teams keep their existing billing and payment systems, define how business events affect the books, and trace exported entries back to the original transaction and policy.
+
+## Quick start
+
+Run these commands from the repository root with Docker Compose. The first command starts PostgreSQL, a Temporal development server, a worker, and the separate logistics review demo.
 
 ```sh
 docker compose up -d --build
+docker compose run --rm core rules validate examples/accounting/policy.yaml
 docker compose run --rm core preview examples/accounting/policy.yaml examples/accounting/marketplace.json
 ```
 
-[設定・登録・再現の手順](docs/accounting.md) で、外部ファイルの読み込み、PostgreSQLへの版登録、仕訳の保存、月次ロック、過去の仕訳の検証を試せます。既存の配送デモと月次画面は別系統です。
-
-### Temporal で月次締めを実行する
-
-Compose 起動時に Temporal 開発サーバーと締め専用 Worker が立ち上がります。会計コアの `close` は月次ロックを Workflow に依頼し、Worker が PostgreSQL に記録します。[初期設定と実行手順](docs/accounting.md) · [Temporal UI](http://127.0.0.1:8233/)
-
-前述の preview や仕訳登録は直接実行します。配送専用デモの締め処理には Temporal を使用していません。
-
-## 2つのユースケース
-
-| | B2B配送・翌月請求 | 代理回収型マーケットプレイス |
-|---|---|---|
-| 開発順 | 最初のMVP | MVP直後の実装対象 |
-| 取引 | 配送料20,000円、外注費15,000円 | 決済額10,000円、手数料1,000円 |
-| 月末に残るもの | 荷主への売掛金と外注先への未払金 | PSP未収入金と事業者未払金 |
-| 翌月以降の処理 | 請求、外注先支払、荷主入金、消込 | PSP入金、事業者支払、振込後の返品、次回精算での相殺 |
-| 現在試せること | 業務イベントから仕訳と月末残高を生成 | ルールによる初回仕訳と固定例の月別出力 |
-
-両方の初回仕訳は同じ会計コアで生成できます。業種ごとに異なる認識条件や金額の内訳は、業務イベントと会計ルールで表現します。
-
-## Docker Compose で起動する
-
-リポジトリのルートで実行します。Go のインストールは不要です。
+Preview evaluates the policy without writing to the ledger. To store the policy, post a delivery, and check the result, use the sample book below.
 
 ```sh
-docker compose up -d --build
-docker compose run --rm app import examples/logistics/combined.jsonl
+docker compose run --rm core init
+docker compose run --rm core rules apply examples/accounting/policy.yaml
+docker compose run --rm core post examples/accounting/delivery.json
+docker compose run --rm core show demo primary dispatch e1
+docker compose run --rm core replay demo primary dispatch e1
 ```
 
-[月次確認を開く](http://127.0.0.1:8096/?month=2027-01)。2件の配送に対する合算請求と入金、締め後の減額を追えます。1月末の配送 d1 に返金債務1,000円、d2 に売掛金1,000円が残り、2月に両方解消します。取込前は[トップ](http://127.0.0.1:8096/)に手順が表示されます。
+To lock December in the demo book, run `docker compose run --rm core close demo primary 2026-12`. This prevents further postings to that month. Reopening is currently unsupported. Follow the workflow in the [Temporal UI](http://127.0.0.1:8233/). Stop the services with `docker compose down`. Named volumes retain data.
 
-```sh
-docker compose run --rm app journal 2027-01
-docker compose run --rm app balances 2027-01
-docker compose run --rm --entrypoint /demo app 2026-12
-docker compose down
+Use synthetic data only. The local development services use development credentials and unauthenticated review interfaces.
+
+## One core, different business models
+
+### Marketplace
+
+A platform collects JPY 10,000, retains a JPY 1,000 commission, and owes the merchant JPY 9,000. The [sample event](examples/accounting/marketplace.json) generates one debit and two credits. The [separate journal example](examples/journal.csv) illustrates a later deposit of JPY 9,700, processing fees of JPY 300, payout, refund, and recovery. Automating that settlement cycle follows the logistics MVP.
+
+### B2B logistics
+
+Under the sample policy, a December delivery creates an unconditional receivable. Issuing an invoice in January does not recognize revenue again.
+
+| Event | Debit | Credit | JPY |
+|---|---|---|---:|
+| Delivery completed | Accounts receivable | Service revenue | 20,000 |
+| Delivery completed | Subcontracting expense | Accounts payable | 15,000 |
+| Supplier paid | Accounts payable | Bank | 15,000 |
+| Customer payment received | Bank | Accounts receivable | 20,000 |
+
+The core generates the first two entries. A separate [logistics prototype](examples/logistics/README.md) demonstrates combined invoices, partial payments, corrections, and CSV exports. Run `docker compose run --rm app import examples/logistics/combined.jsonl` and open the [monthly review](http://127.0.0.1:8096/). This screen reads the prototype's own data.
+
+These examples omit tax and assume specific contractual terms. They illustrate possible policies and do not prescribe accounting treatment.
+
+## Accounting as configurable rules
+
+Keep your policy in your own repository. This excerpt from the [sample policy](examples/accounting/policy.yaml) maps finalized fares to accounts in the chart.
+
+```yaml
+- id: delivery-revenue
+  event: delivery.completed
+  purpose: service_revenue
+  conditions: {fare_status: finalized}
+  postings:
+    - {account: ar, side: debit, amount: fare}
+    - {account: revenue, side: credit, amount: fare}
 ```
 
-- db は PostgreSQL 17、app はテーブル作成後に正常終了する CLI、review は閲覧用サーバーです。Temporal は開発用の SQLite 履歴を temporaldata、会計データは pgdata に保存します。停止後も名前付きボリュームにデータが残ります。再開は `docker compose up -d` です。
-- 画面は認証なしのローカル検証用です。DBのパスワードも開発用です。公開環境や実データには使用しないでください。ポートは `OSL_PORT` で変更できます。
-- 同じイベントの再取込は無視します。別のサンプルは同じ月を含むので、下記のファイルモードで試してください。手元のファイルを取り込む場合は `docker compose run --rm -v "$PWD/input.jsonl:/input.jsonl:ro" app import /input.jsonl` を使います。
+The engine resolves each amount from the event, checks that debits equal credits, and records the event and policy version with the entries. A [consulting example](examples/accounting/consulting.json) uses the same engine. See the [CLI and external configuration guide (日本語)](docs/accounting.md).
 
-## Go CLI でファイルを試す
+## Architecture and roadmap
 
-Go 1.26 以上で実行します。このモードではDBへの書き込みはありません。
+Go evaluates rules and writes journals in PostgreSQL transactions. A dedicated Temporal worker coordinates monthly locking in Compose. PostgreSQL holds the accounting record independently of workflow history.
 
-### 配送のイベントから仕訳を生成する
+| Stage | Scope |
+|---|---|
+| Available today | Policy validation, effective dates, journal posting, duplicate protection, historical replay, monthly locking |
+| Developer MVP | Shared balances and open items, reconciliation, adjustments, closing snapshots, CSV, review access, logistics integration |
+| Immediately after MVP | Merchant settlement, refunds across periods, recovery through subsequent payouts |
+| Planned extensions | Payment orchestration, billing, documents, ERP connectors, accountant review, parallel books and controls |
 
-```sh
-go run ./cmd/logistics journal 2026-12 examples/logistics/events.jsonl
-go run ./cmd/logistics balances 2027-01 examples/logistics/events.jsonl
-```
+The goal is to let accountants and auditors follow a journal entry back to its evidence and forward to the ERP posting, even after aggregation. Approval workflows, ERP posting, Connect RPC and the React admin interface remain planned.
 
-12月に売上と外注費を計上し、1月の請求書発行時には売上を再計上しません。入出金後は売掛金・未払金ともにゼロになります。[イベントの形式と実行例](examples/logistics/README.md)
+OpenSubledger does not process card credentials, hold funds, calculate tax, or replace a general ledger. Accounting policies and audit features cannot guarantee compliance.
 
-### マーケットプレイスの仕訳を追う
+## Development and contributions
 
-```sh
-go run ./cmd/demo 2026-12
-go run ./cmd/demo 2027-01
-go run ./cmd/demo 2027-02
-```
+Use Go 1.26 or later. Run `go test -race ./...` and `go vet ./...`. Set `OPENSUBLEDGER_TEST_URL` to a disposable PostgreSQL database to include integration tests. After building the Docker image, run `scripts/test-temporal.sh` to test recovery in an isolated Compose project.
 
-振込後に2,000円の返品が発生し、事業者への返還請求1,800円を次回精算で回収する例です。現在は[入力済みの仕訳](examples/journal.csv)を検査します。精算・返品・相殺までの自動化はMVP直後に実装する予定です。[仕訳の内訳と残高](DOMAIN.md)
+Use public information, independently developed code, and synthetic scenarios. Keep employer and customer data out of contributions.
 
-## 検証範囲と今後の開発
+## License
 
-`go test ./...` で両シナリオのテストを、`go vet ./...` で静的検査を実行できます。
-
-PostgreSQLモードでは1帳簿の締め取込を直列化し、月ごとに業務イベント・残高・ルール版・仕訳と残高のCSVを保存します。締め済み月はCLIから更新できません。ファイルモードは毎回入力を再計算します。再締め、承認・権限分離、既存アプリへの組み込み、実送金、請求書発行、ERP転記は未実装です。
-
-DB統合テストは専用のPostgreSQL接続先を `OPENSUBLEDGER_TEST_URL` に設定して `go test -race -count=1 ./...` を実行します。テストごとに一時スキーマを作成し終了時に削除します。未設定時はDBテストをスキップします。金額の生成テストは `go test ./internal/logistics -fuzz=FuzzReduction -fuzztime=10s` です。
-
-- [プロダクトの目的](VISION.md)
-- [ロードマップと受入条件](ROADMAP.md)
-- [アーキテクチャ案](ARCHITECTURE.md)
-- [最初の2シナリオの実装順](docs/adr/0002-logistics.md)
+The project aims to be open source. Apache-2.0 is proposed. A final license has not been adopted.
