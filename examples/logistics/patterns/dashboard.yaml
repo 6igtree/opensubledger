@@ -1,0 +1,10 @@
+title: 配送パターン
+description: 配送を誰が担当したかによって、売上と一緒に計上する費用がどう変わるかを比較できます。
+groupBy: pattern
+headline: route
+detail: [customer_name, driver]
+columns:
+  - {name: 運送売上, amount: fare}
+  - {name: 外注費・委託費, amount: cost}
+  - {name: 給与連携用の実績額, amount: payroll_input, fallback: payrollNote}
+note: 自社配送の給与は後日まとめて計上する想定です。歩合・手当は参考額で、給与計算や送信は行いません。「—」は対象金額がないことを示します。

@@ -24,6 +24,8 @@ docker compose run --rm core rules validate examples/accounting/policy.yaml
 docker compose run --rm core preview examples/accounting/policy.yaml examples/accounting/marketplace.json
 ```
 
+Compare [logistics](http://127.0.0.1:8096/patterns) and [marketplace](http://127.0.0.1:8096/marketplace) previews. [Dashboard settings (日本語)](docs/dashboard.md) define groups and displayed fields independently of accounting policies.
+
 Preview evaluates the policy without writing to the ledger. To store the policy, post a delivery, and check the result, use the sample book below.
 
 ```sh

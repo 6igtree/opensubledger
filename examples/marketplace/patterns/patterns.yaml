@@ -1,0 +1,6 @@
+- id: retail
+  name: 商品販売
+  description: 出店者が販売する商品の代金を代理回収
+- id: service
+  name: サービス予約
+  description: 提供済みサービスの代金を代理回収

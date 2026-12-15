@@ -8,13 +8,14 @@ import (
 
 func TestPatternGallery(t *testing.T) {
 	t.Chdir("../..")
+	t.Setenv("OSL_PREVIEW_DIR", "")
 	d, err := loadPatterns("examples/logistics/patterns")
-	if err != nil || len(d.Groups) != 5 || d.Count != 6 || d.Fare != 85000 || d.Cost != 25500 {
+	if err != nil || len(d.Groups) != 5 || d.Count != 6 || d.Totals[0] != 85000 || d.Totals[1] != 25500 {
 		t.Fatal(d, err)
 	}
 	for _, g := range d.Groups {
-		for _, delivery := range g.Deliveries {
-			if g.Cost == 0 && len(delivery.Entries) != 1 {
+		for _, delivery := range g.Events {
+			if g.Totals[1] == 0 && len(delivery.Entries) != 1 {
 				t.Fatal("employee cost posted", g.Key)
 			}
 		}
@@ -34,6 +35,27 @@ func TestPatternGallery(t *testing.T) {
 		}
 		if tc.key == "salary" && strings.Contains(b, "partner-cost") {
 			t.Fatal("mixed groups")
+		}
+	}
+}
+
+func TestMultiLinePreview(t *testing.T) {
+	t.Chdir("../..")
+	for _, dir := range []string{"", "examples/marketplace/patterns"} {
+		t.Setenv("OSL_PREVIEW_DIR", dir)
+		url := "/marketplace?pattern=retail"
+		if dir != "" {
+			url = "/patterns?pattern=retail"
+		}
+		w := httptest.NewRecorder()
+		showPatterns(w, httptest.NewRequest("GET", url, nil))
+		for _, want := range []string{"事業者未払金", "10,000 円", "9,000 円", "1,000 円", "</html>"} {
+			if !strings.Contains(w.Body.String(), want) {
+				t.Fatal(want, w.Body.String())
+			}
+		}
+		if strings.Contains(w.Body.String(), "給与") {
+			t.Fatal("industry-specific column leaked")
 		}
 	}
 }

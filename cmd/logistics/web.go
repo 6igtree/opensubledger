@@ -31,6 +31,7 @@ func serve() error {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /patterns", showPatterns)
+	mux.HandleFunc("GET /marketplace", showPatterns)
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		if url == "" {
 			http.Redirect(w, r, "/patterns", http.StatusFound)

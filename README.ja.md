@@ -19,6 +19,8 @@ docker compose up -d --build
 docker compose run --rm core preview examples/accounting/policy.yaml examples/accounting/marketplace.json
 ```
 
+[配送](http://127.0.0.1:8096/patterns) と [代理回収](http://127.0.0.1:8096/marketplace) を同じ画面で比較できます。[ダッシュボード設定](docs/dashboard.md) で業務区分と集計列を指定できます。
+
 [設定・登録・再現の手順](docs/accounting.md) で、外部ファイルの読み込み、PostgreSQLへの版登録、仕訳の保存、月次ロック、過去の仕訳の検証を試せます。既存の配送デモと月次画面は別系統です。
 
 ### Temporal で月次締めを実行する
