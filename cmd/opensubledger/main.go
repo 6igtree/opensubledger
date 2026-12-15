@@ -21,6 +21,7 @@ opensubledger rules validate|apply POLICY.yaml
 opensubledger preview POLICY.yaml EVENT.json
 opensubledger post EVENT.json
 opensubledger show|replay ENTITY BOOK SOURCE EVENT_ID
+opensubledger balances|journal ENTITY BOOK YYYY-MM
 opensubledger close ENTITY BOOK YYYY-MM [--async]`
 
 func readEvent(path string) (accounting.Event, error) {
@@ -98,7 +99,7 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 		if len(args) == 5 {
 			return fmt.Errorf("--async requires TEMPORAL_ADDRESS")
 		}
-	case op == "init" && len(args) == 1, (op == "show" || op == "replay") && len(args) == 5:
+	case (op == "balances" || op == "journal") && len(args) == 4, op == "init" && len(args) == 1, (op == "show" || op == "replay") && len(args) == 5:
 	default:
 		return fmt.Errorf("usage: %s", usage)
 	}
@@ -117,6 +118,14 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 		return accounting.Init(ctx, c)
 	case "rules":
 		return accounting.Apply(ctx, c, policy)
+	case "journal":
+		return accounting.JournalCSV(ctx, c, args[1], args[2], args[3], w)
+	case "balances":
+		report, err := accounting.MonthEnd(ctx, c, args[1], args[2], args[3])
+		if err != nil {
+			return err
+		}
+		return out.Encode(report)
 	case "close":
 		return accounting.Close(ctx, c, args[1], args[2], args[3])
 	case "replay":

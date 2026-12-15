@@ -38,6 +38,10 @@ To lock December in the demo book, run `docker compose run --rm core close demo 
 
 Use synthetic data only. The local development services use development credentials and unauthenticated review interfaces.
 
+### Track outstanding balances
+
+The [open items walkthrough](examples/open-items/README.md) shows how a JPY 20,000 receivable becomes JPY 8,000 after a partial payment. Use `core balances ENTITY BOOK YYYY-MM` to inspect month-end balances and `core journal ENTITY BOOK YYYY-MM` to export journal lines. Run `core init` after upgrading the CLI and worker to install the reporting schema.
+
 ## One core, different business models
 
 ### Marketplace
@@ -81,8 +85,8 @@ Go evaluates rules and writes journals in PostgreSQL transactions. A dedicated T
 
 | Stage | Scope |
 |---|---|
-| Available today | Policy validation, effective dates, journal posting, duplicate protection, historical replay, monthly locking |
-| Developer MVP | Shared balances and open items, reconciliation, adjustments, closing snapshots, CSV, review access, logistics integration |
+| Available today | Policy validation, effective dates, journal posting, duplicate protection, historical replay, partial allocations, balances, monthly snapshots and journal CSV |
+| Developer MVP | Reconciliation, adjustments, review access and full logistics integration |
 | Immediately after MVP | Merchant settlement, refunds across periods, recovery through subsequent payouts |
 | Planned extensions | Payment orchestration, billing, documents, ERP connectors, accountant review, parallel books and controls |
 

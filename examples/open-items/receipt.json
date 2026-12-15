@@ -1,0 +1,6 @@
+{
+  "entity":"example", "book":"operations", "source":"bank", "id":"deposit-1",
+  "subject":"deposit:1", "type":"bank.received", "date":"2027-01-31", "currency":"JPY",
+  "attributes":{"customer":"buyer:1"}, "amounts":{"amount":12000},
+  "allocations":[{"subject":"order:1","purpose":"service","yen":12000}]
+}

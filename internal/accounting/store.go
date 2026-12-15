@@ -1,6 +1,7 @@
 package accounting
 
 import (
+	"bytes"
 	"context"
 	_ "embed"
 	"errors"
@@ -75,7 +76,20 @@ func Close(ctx context.Context, c *pgx.Conn, entity, book, month string) error {
 		if err := lock(ctx, tx, entity, book); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, "INSERT INTO accounting_closes(entity,book,period) VALUES($1,$2,$3) ON CONFLICT DO NOTHING", entity, book, date)
+		tag, err := tx.Exec(ctx, "INSERT INTO accounting_closes(entity,book,period) VALUES($1,$2,$3) ON CONFLICT DO NOTHING", entity, book, date)
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
+		}
+		report, err := compute(ctx, tx, entity, book, date)
+		if err != nil {
+			return err
+		}
+		report.Closed = true
+		var csv bytes.Buffer
+		if err := writeJournal(ctx, tx, entity, book, date, &csv); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, "INSERT INTO accounting_snapshots(entity,book,period,report,journal_csv) VALUES($1,$2,$3,$4,$5)", entity, book, date, report, csv.Bytes())
 		return err
 	})
 }

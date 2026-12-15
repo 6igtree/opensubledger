@@ -11,13 +11,14 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-func TestBook(t *testing.T) {
+func testDB(t *testing.T) (context.Context, *pgx.Conn, *pgx.Conn) {
+	t.Helper()
 	url := os.Getenv("OPENSUBLEDGER_TEST_URL")
 	if url == "" {
 		t.Skip("set OPENSUBLEDGER_TEST_URL")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -33,12 +34,25 @@ func TestBook(t *testing.T) {
 		return c
 	}
 	c := connect()
-	defer c.Close(ctx)
+	t.Cleanup(func() { c.Close(ctx) })
 	_, err := c.Exec(ctx, "CREATE SCHEMA "+name)
 	must(err)
-	defer c.Exec(context.Background(), "DROP SCHEMA "+name+" CASCADE")
+	t.Cleanup(func() { c.Exec(context.Background(), "DROP SCHEMA "+name+" CASCADE") })
 	must(Init(ctx, c))
 	must(Init(ctx, c))
+	c2 := connect()
+	t.Cleanup(func() { c2.Close(ctx) })
+	return ctx, c, c2
+}
+
+func TestBook(t *testing.T) {
+	ctx, c, c2 := testDB(t)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	p := policy(t)
 	must(Apply(ctx, c, p))
 	must(Apply(ctx, c, p))
@@ -47,8 +61,7 @@ func TestBook(t *testing.T) {
 		t.Fatal("mutated policy")
 	}
 	e := event(t, "delivery")
-	c2 := connect()
-	defer c2.Close(ctx)
+
 	errors := make(chan error, 2)
 	for _, db := range []*pgx.Conn{c, c2} {
 		go func() { _, err := Post(ctx, db, e); errors <- err }()
