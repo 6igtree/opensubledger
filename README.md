@@ -133,9 +133,10 @@ Go evaluates rules and writes journals in PostgreSQL transactions. A dedicated T
 | Stage | Scope |
 |---|---|
 | Available today | Policy validation, effective dates, journal posting, duplicate protection, historical replay, partial allocations, balances, monthly snapshots and journal CSV |
-| Developer MVP | Reconciliation, adjustments, review access and full logistics integration |
+| Developer MVP | Accounting Event Schema v1, recognition controls, adjustments, upstream reconciliation and logistics integration |
 | Immediately after MVP | Merchant settlement, refunds across periods, recovery through subsequent payouts |
-| Planned extensions | Billing, documents, ERP connectors, accountant review, parallel books and controls |
+| Financial operations | Review dashboard, journal aggregation, export and ERP connectors |
+| Planned extensions | Billing, documents, rule packs, parallel books, SDKs and OpenPayment integration |
 
 The goal is to let accountants and auditors follow a journal entry back to its evidence and forward to the ERP posting, even after aggregation. Reviewer authorization, ERP posting, Connect RPC and the React admin interface remain planned.
 
