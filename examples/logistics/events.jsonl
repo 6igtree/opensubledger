@@ -1,0 +1,6 @@
+{"id":"e1","type":"delivery.completed","date":"2026-12-15","delivery":"d1","shipper":"s1","fare":20000,"carrier":"c1","cost":15000}
+{"id":"close-dec","type":"period.closed","date":"2026-12-31"}
+{"id":"e2","type":"invoice.issued","date":"2027-01-05","delivery":"d1","reference":"inv1","shipper":"s1","amount":20000}
+{"id":"e3","type":"bank.paid","date":"2027-01-20","delivery":"d1","reference":"bank1","carrier":"c1","amount":15000}
+{"id":"e4","type":"bank.received","date":"2027-01-31","delivery":"d1","reference":"bank2","shipper":"s1","amount":20000}
+{"id":"close-jan","type":"period.closed","date":"2027-01-31"}
