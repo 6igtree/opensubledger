@@ -4,12 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	temporallog "go.temporal.io/sdk/log"
 	"io"
 	"log"
+	"log/slog"
 	"os"
 
 	"github.com/6igtree/opensubledger/internal/accounting"
+	"github.com/6igtree/opensubledger/internal/closing"
 	"github.com/jackc/pgx/v5"
+	"go.temporal.io/sdk/client"
 )
 
 const usage = `opensubledger init
@@ -17,7 +21,7 @@ opensubledger rules validate|apply POLICY.yaml
 opensubledger preview POLICY.yaml EVENT.json
 opensubledger post EVENT.json
 opensubledger show|replay ENTITY BOOK SOURCE EVENT_ID
-opensubledger close ENTITY BOOK YYYY-MM`
+opensubledger close ENTITY BOOK YYYY-MM [--async]`
 
 func readEvent(path string) (accounting.Event, error) {
 	data, err := os.ReadFile(path)
@@ -72,7 +76,29 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 		if err != nil {
 			return err
 		}
-	case op == "init" && len(args) == 1, op == "close" && len(args) == 4, (op == "show" || op == "replay") && len(args) == 5:
+	case op == "close" && (len(args) == 4 || len(args) == 5 && args[4] == "--async"):
+		if address := os.Getenv("TEMPORAL_ADDRESS"); address != "" {
+			p := closing.Period{Entity: args[1], Book: args[2], Month: args[3]}
+			c, err := client.DialContext(ctx, client.Options{HostPort: address, Logger: temporallog.NewStructuredLogger(slog.Default())})
+			if err != nil {
+				return err
+			}
+			defer c.Close()
+			run, err := closing.Start(ctx, c, p)
+			if err != nil {
+				return err
+			}
+			if len(args) == 4 {
+				if err := run.Get(ctx, nil); err != nil {
+					return err
+				}
+			}
+			return out.Encode(map[string]any{"workflow_id": run.GetID(), "run_id": run.GetRunID(), "waited": len(args) == 4})
+		}
+		if len(args) == 5 {
+			return fmt.Errorf("--async requires TEMPORAL_ADDRESS")
+		}
+	case op == "init" && len(args) == 1, (op == "show" || op == "replay") && len(args) == 5:
 	default:
 		return fmt.Errorf("usage: %s", usage)
 	}

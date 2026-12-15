@@ -7,7 +7,7 @@
 リポジトリのルートで実行します。次の例は demo 法人の primary 帳簿に対して動きます。最後の close は取り消せないため検証用DBで実行してください。
 
 ```sh
-docker compose build app
+docker compose up -d --build
 docker compose run --rm core init
 docker compose run --rm core rules validate examples/accounting/policy.yaml
 docker compose run --rm core preview examples/accounting/policy.yaml examples/accounting/marketplace.json
@@ -30,7 +30,17 @@ docker compose run --rm -v "$HOME/accounting:/config:ro" core rules apply /confi
 docker compose run --rm -v "$HOME/accounting:/config:ro" core post /config/event.json
 ```
 
-Go 1.25 以上の環境では `docker compose run --rm core` の部分を `go run ./cmd/opensubledger` に置き換えられます。validate と preview は Go 単体で動きます。ほかの処理は環境変数 OPENSUBLEDGER_DATABASE_URL に PostgreSQL 接続先を指定します。
+Go 1.26 以上の環境では `docker compose run --rm core` の部分を `go run ./cmd/opensubledger` に置き換えられます。validate と preview は Go 単体で動きます。DBを直接使う処理は環境変数 OPENSUBLEDGER_DATABASE_URL に PostgreSQL 接続先を指定します。
+
+## 月次締めと Temporal
+
+Compose では `core close` が Workflow を開始し、完了まで待ちます。先に受付結果だけを受け取るには末尾に `--async` を付けます。返された workflow_id と run_id を [Temporal UI](http://127.0.0.1:8233/) で確認できます。受付時点では締め未確定です。
+
+- Workflow は MonthlyClose、キューは opensubledger-closing。履歴に渡す入力は法人ID・帳簿ID・会計月だけです。実行中の同一依頼は同じ Run に合流します。完了後の再依頼は新しい Run でDBを再確認し、同一月を重複登録しません。
+- Activity は PostgreSQL の帳簿行をロックして締めを記録します。接続失敗などは最大8回試行します。存在しない帳簿は再試行しません。Workflow の期限は15分です。タイムアウトや通信断だけでDBの結果を判断せず、復旧後は同じキーで再実行してください。
+- UI のポートは OSL_TEMPORAL_UI_PORT で変更できます。Temporal の gRPC は Compose 内部だけで公開します。開発サーバーは認証なしのため本番利用不可です。
+- Go CLI 単体では TEMPORAL_ADDRESS を設定した場合のみ Temporal を使います。Worker は同じアドレスと OPENSUBLEDGER_DATABASE_URL を設定して `go run ./cmd/worker` で起動できます。アドレス未設定の同期 close は従来どおり直接DBへ接続します。Temporal 接続失敗時に自動で直接実行へ切り替えることはありません。
+- `docker compose build app` の後に `scripts/test-temporal.sh` で、別の一時環境を使い、Worker 停止時の受付、Temporal 再起動、復旧後の件数を検証できます。
 
 ## 設定契約
 

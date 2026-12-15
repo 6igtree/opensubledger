@@ -13,11 +13,17 @@ The accounting infrastructure between your product and your ERP.
 科目と仕訳ルールをYAMLに定義し、業務イベントをJSONで渡します。次の例では決済額10,000円を事業者未払9,000円と手数料売上1,000円に分けます。
 
 ```sh
-docker compose build app
+docker compose up -d --build
 docker compose run --rm core preview examples/accounting/policy.yaml examples/accounting/marketplace.json
 ```
 
 [設定・登録・再現の手順](docs/accounting.md) で、外部ファイルの読み込み、PostgreSQLへの版登録、仕訳の保存、月次ロック、過去の仕訳の検証を試せます。既存の配送デモと月次画面は別系統です。
+
+### Temporal で月次締めを実行する
+
+Compose 起動時に Temporal 開発サーバーと締め専用 Worker が立ち上がります。会計コアの `close` は月次ロックを Workflow に依頼し、Worker が PostgreSQL に記録します。[初期設定と実行手順](docs/accounting.md) · [Temporal UI](http://127.0.0.1:8233/)
+
+前述の preview や仕訳登録は直接実行します。配送専用デモの締め処理には Temporal を使用していません。
 
 ## 2つのユースケース
 
@@ -49,13 +55,13 @@ docker compose run --rm --entrypoint /demo app 2026-12
 docker compose down
 ```
 
-- db は PostgreSQL 17、app はテーブル作成後に正常終了する CLI、review は閲覧用サーバーです。停止後も名前付きボリュームにデータが残ります。再開は `docker compose up -d` です。
+- db は PostgreSQL 17、app はテーブル作成後に正常終了する CLI、review は閲覧用サーバーです。Temporal は開発用の SQLite 履歴を temporaldata、会計データは pgdata に保存します。停止後も名前付きボリュームにデータが残ります。再開は `docker compose up -d` です。
 - 画面は認証なしのローカル検証用です。DBのパスワードも開発用です。公開環境や実データには使用しないでください。ポートは `OSL_PORT` で変更できます。
 - 同じイベントの再取込は無視します。別のサンプルは同じ月を含むので、下記のファイルモードで試してください。手元のファイルを取り込む場合は `docker compose run --rm -v "$PWD/input.jsonl:/input.jsonl:ro" app import /input.jsonl` を使います。
 
 ## Go CLI でファイルを試す
 
-Go 1.25 以上で実行します。このモードではDBへの書き込みはありません。
+Go 1.26 以上で実行します。このモードではDBへの書き込みはありません。
 
 ### 配送のイベントから仕訳を生成する
 

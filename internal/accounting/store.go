@@ -59,11 +59,18 @@ func Apply(ctx context.Context, c *pgx.Conn, p Policy) error {
 	})
 }
 
+func ValidatePeriod(entity, book, month string) error {
+	if !token.MatchString(entity) || !token.MatchString(book) || !validDate(month+"-01") {
+		return fmt.Errorf("expected entity, book and YYYY-MM")
+	}
+	return nil
+}
+
 func Close(ctx context.Context, c *pgx.Conn, entity, book, month string) error {
-	date, err := time.Parse("2006-01", month)
-	if err != nil {
+	if err := ValidatePeriod(entity, book, month); err != nil {
 		return err
 	}
+	date, _ := time.Parse("2006-01", month)
 	return pgx.BeginFunc(ctx, c, func(tx pgx.Tx) error {
 		if err := lock(ctx, tx, entity, book); err != nil {
 			return err
