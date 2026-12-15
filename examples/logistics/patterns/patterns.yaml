@@ -1,0 +1,16 @@
+- id: partner
+  name: 外注配送（協力会社）
+  description: 協力会社への支払額を外注費として計上
+- id: salary
+  name: 自社配送（固定給）
+  description: 配送時は売上を計上し、給与は月次で処理
+  payrollNote: 月給で別途集計
+- id: piece
+  name: 自社配送（歩合給）
+  description: 配送実績に応じた歩合額を給与計算に引き継ぐ想定
+- id: bonus
+  name: 自社配送（固定給＋手当）
+  description: 基本給とは別に配送手当を集計
+- id: contractor
+  name: 業務委託配送（個人）
+  description: 個人への委託料を業務委託費として計上

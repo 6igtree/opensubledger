@@ -1,0 +1,31 @@
+entity: sample
+book: jpy
+version: 1
+effectiveFrom: "2026-01-01"
+accounts:
+  - {code: ar, name: 売掛金, type: asset}
+  - {code: ap, name: 未払金, type: liability}
+  - {code: revenue, name: 運送売上, type: revenue}
+  - {code: expense, name: 外注費, type: expense}
+  - {code: contract, name: 業務委託費, type: expense}
+rules:
+  - id: delivery-revenue
+    event: delivery.completed
+    purpose: service
+    postings:
+      - {account: ar, side: debit, amount: fare, item: open, party: customer}
+      - {account: revenue, side: credit, amount: fare}
+  - id: partner-cost
+    event: delivery.completed
+    purpose: supplier_cost
+    conditions: {pattern: partner}
+    postings:
+      - {account: expense, side: debit, amount: cost}
+      - {account: ap, side: credit, amount: cost, item: open, party: supplier}
+  - id: contractor-cost
+    event: delivery.completed
+    purpose: supplier_cost
+    conditions: {pattern: contractor}
+    postings:
+      - {account: contract, side: debit, amount: cost}
+      - {account: ap, side: credit, amount: cost, item: open, party: supplier}

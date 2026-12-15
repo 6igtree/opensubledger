@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>配送パターン · OpenSubledger</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#172e40;font:15px/1.6 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+header{background:#112e40;color:white}header div,main{max-width:1130px;margin:auto;padding:0 22px}header div,.heading,summary,.kpis{display:flex;align-items:center;justify-content:space-between;gap:14px}header div{height:66px}header b{font-size:19px}header span{color:#a4dfd5;font-size:13px}main{padding-bottom:64px}
+h1{font-size:29px;margin:28px 0 4px}h2{font-size:19px;margin:0}p,small{color:#516778}p{margin:0 0 18px}small{font-size:13px}a{color:#026a61;font-weight:600;text-underline-offset:4px}
+section,article{background:white;border:1px solid #dce4eb;border-radius:12px;overflow:hidden}section{margin:18px 0}.heading,article{padding:16px 20px}article{flex:1}article strong{display:block;font-size:25px}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;white-space:nowrap;font-size:14px}th,td{text-align:right;padding:13px 20px;border-top:1px solid #e4eaf0}th{font-weight:500;color:#486070;background:#f8fafb;font-size:13px}td:first-child,th:first-child{text-align:left}tbody tr:hover{background:#f6fbfa}td:first-child{font-weight:600}td small{display:block;font-weight:400}
+aside{font-size:14px;background:#e5f3f0;color:#175e57;padding:14px 18px;border-radius:9px}
+details{border-top:1px solid #dde6ea}summary{cursor:pointer;flex-wrap:wrap;padding:14px 20px}summary:hover{background:#f6fbfa}summary:after{content:"仕訳を表示 ＋";color:#00675f;font-size:13px}details[open] summary:after{content:"閉じる −"}summary b{flex:1;min-width:220px}summary small{display:block;font-weight:400}code{font-size:12px;color:#516778}
+@media(max-width:680px){.kpis{display:grid;grid-template-columns:1fr 1fr;gap:8px}.kpis article:first-child{grid-column:span 2}article{padding:10px}article strong{font-size:18px}header span{font-size:11px}main{padding:0 12px 30px}summary{gap:7px}summary b{flex-basis:100%}th,td{padding:10px 14px}}
+</style>
+<header><div><b>OpenSubledger</b><span>検証用サンプル · 2026年12月</span></div></header>
+<main>
+<h1>配送パターン</h1>
+<p>配送を誰が担当したかによって、売上と一緒に計上する費用がどう変わるかを比較できます。</p>
+<div class="kpis">
+<article><small>配送件数</small><strong>{{.Count}} 件</strong></article>
+<article><small>運送売上</small><strong>{{yen .Fare}}</strong></article>
+<article><small>外注費・業務委託費</small><strong>{{yen .Cost}}</strong></article>
+</div>
+<section>
+<div class="heading"><h2>パターン別の集計</h2>{{if eq (len .Groups) 1}}<a href="/patterns">全パターンに戻る</a>{{else}}<small>名前を選ぶと絞り込めます</small>{{end}}</div>
+<div class="scroll"><table><thead><tr><th>配送パターン</th><th>件数</th><th>運送売上</th><th>外注費・委託費</th><th>給与連携用の実績額</th></tr></thead>
+<tbody>{{range .Groups}}<tr><td><a href="?pattern={{.Key}}">{{.Name}}</a><small>{{.Description}}</small></td><td>{{len .Deliveries}} 件</td><td>{{yen .Fare}}</td><td>{{if .Cost}}{{yen .Cost}}{{else}}—{{end}}</td><td>{{if .Payroll}}{{yen .Payroll}}{{else if .PayrollNote}}{{.PayrollNote}}{{else}}—{{end}}</td></tr>{{end}}</tbody></table></div></section>
+<aside>自社配送の給与は後日まとめて計上する想定です。歩合・手当は参考額で、給与計算や送信は行いません。「—」は配送完了時の計上対象外を示します。</aside>
+<section><div class="heading"><h2>配送明細</h2><small>配送完了時点 · 税省略</small></div>
+{{range .Groups}}{{$name := .Name}}{{range .Deliveries}}
+<details><summary><b>{{.Event.Attributes.route}}<small>{{.Event.Date}}　{{.Event.Subject}}　{{.Event.Attributes.customer_name}}</small></b><span>{{$name}}<small>{{.Event.Attributes.driver}}</small></span><strong>{{yen .Event.Amounts.fare}}</strong></summary>
+<div class="scroll"><table><thead><tr><th>適用ルール</th><th>借方</th><th>貸方</th><th>金額</th></tr></thead><tbody>
+{{range .Entries}}<tr><td><code>{{.Rule}} · v{{$.Version}}</code></td><td>{{range .Postings}}{{if eq .Side "debit"}}{{index $.Names .Account}}{{end}}{{end}}</td><td>{{range .Postings}}{{if eq .Side "credit"}}{{index $.Names .Account}}{{end}}{{end}}</td><td>{{yen (index .Postings 0).Yen}}</td></tr>{{end}}
+</tbody></table></div></details>
+{{end}}{{end}}</section>
+<small>架空の配送データとサンプルルールで生成したプレビューです。月次確認画面の帳簿とは別のデータです。</small>
+</main></html>

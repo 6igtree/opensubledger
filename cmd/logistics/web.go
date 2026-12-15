@@ -28,11 +28,14 @@ type page struct {
 
 func serve() error {
 	url := os.Getenv("OPENSUBLEDGER_DATABASE_URL")
-	if url == "" {
-		return errors.New("set OPENSUBLEDGER_DATABASE_URL")
-	}
+
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /patterns", showPatterns)
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		if url == "" {
+			http.Redirect(w, r, "/patterns", http.StatusFound)
+			return
+		}
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
 		if err := report(w, r, url); err != nil {
