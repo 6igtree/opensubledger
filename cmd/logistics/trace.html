@@ -32,9 +32,10 @@ aside{margin-top:10px;border-left:3px solid #7092a3;padding-left:12px}summary{cu
 <h2>{{.Transaction}} · {{len .Events}} 件</h2>
 {{range .Events}}{{$b := index .Books 0}}
 <article>
-{{if eq $b.Status "HELD"}}<strong class="skip">保留 {{$b.Hold.Reason}}</strong>{{else if eq $b.Decision.Outcome "NO_POSTING_REQUIRED"}}<strong class="skip">仕訳不要</strong>{{else}}<strong>計上済み</strong>{{end}}
+{{if eq $b.Status "HELD"}}<strong class="skip">保留 {{$b.Hold.Reason}}</strong>{{else if eq $b.Status "FAILED"}}<strong class="skip">処理失敗</strong>{{else if eq $b.Decision.Outcome "NO_POSTING_REQUIRED"}}<strong class="skip">仕訳不要</strong>{{else}}<strong>計上済み</strong>{{end}}
 <h3><time>{{$b.AccountingDate}}</time>　{{.Event.Type}}</h3>
 <small>発行元 {{.Event.Source}}　イベント {{.Event.ID}}{{with .Event.Coverage}}　対象 {{range .Items}}{{.}} {{end}}{{end}}{{with $b.Decision}}　適用版 v{{.PolicyVersion}}{{end}}</small>
+{{with $b.Failure}}<aside>{{.Message}} <small>試行 {{$b.Attempt}}・適用版 v{{$b.PolicyVersion}}</small></aside>{{end}}
 {{with $b.Decision}}{{if eq .Outcome "NO_POSTING_REQUIRED"}}<aside>{{.Reason}} <small>判定ルール {{.Rule}}</small></aside>{{else}}
 <div class="scroll"><table><thead><tr><th>ルール</th><th>科目</th><th>取引先</th><th>参照金額</th><th>借方</th><th>貸方</th></tr></thead><tbody>
 {{range .Recognitions}}{{$rule:=.Rule}}{{range .Lines}}<tr><td>{{$rule}}</td><td>{{.Account}}</td><td>{{if .Party}}{{index $.Names .Party}} <small>{{.Party}}</small>{{else}}—{{end}}</td><td>{{.Field}}</td><td>{{if eq .Side "debit"}}{{yen .Amount}}{{else}}—{{end}}</td><td>{{if eq .Side "credit"}}{{yen .Amount}}{{else}}—{{end}}</td></tr>{{end}}{{end}}

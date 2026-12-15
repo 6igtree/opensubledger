@@ -127,15 +127,21 @@ func TestAcceptanceCaptureBeforeSale(t *testing.T) {
 	}
 	capture := paymentExample(t, "collection")[1]
 	sale := paymentExample(t, "service")[0]
-	if _, err := post(ctx, c, capture); err == nil {
-		t.Fatal("cleared a missing receivable")
+	// Without its receivable the capture fails in the book, keeping the
+	// fact; once the sale arrives an explicit retry posts it.
+	s, err := post(ctx, c, capture)
+	if b := only(t, s); err != nil || b.Status != StatusFailed || !strings.Contains(b.Failure.Message, "no open") {
+		t.Fatal("cleared a missing receivable", s, err)
 	}
 	assertCounts(t, ctx, c, 0, 0)
-	if _, err := postAll(ctx, c, capture, sale); err != nil {
+	if _, err := post(ctx, c, sale); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := post(ctx, c, capture); err != nil {
-		t.Fatal(err)
+	for range 2 {
+		s, err = Retry(ctx, c, capture.Entity, p.Book, capture.Source, capture.ID, "capture-after-sale", 0)
+		if b := only(t, s); err != nil || b.Status != StatusCompleted || b.Attempt != 2 || len(b.Earlier) != 1 {
+			t.Fatal(s, err)
+		}
 	}
 	assertCounts(t, ctx, c, 2, 2)
 	for month, account := range map[string]string{"2026-12": "ar", "2027-01": "psp"} {
@@ -230,19 +236,19 @@ func TestAcceptanceScopeCoverage(t *testing.T) {
 		t.Fatal(s, err)
 	}
 	assertCounts(t, ctx, c, 1, 1)
-	for _, change := range []func(*Event){
+	for i, change := range []func(*Event){
 		func(e *Event) { e.SourcePeriod.From = "2026-12-02T00:00:00+09:00" },
 		func(e *Event) { e.SourcePeriod = &Interval{"2026-12-01T00:00:00Z", "2027-01-01T00:00:00Z"} },
 		func(e *Event) { delete(e.Coverage.Scope, "campaign_id") },
 		func(e *Event) { e.Coverage = &Coverage{Items: []string{"x"}} },
 	} {
 		bad := e
-		bad.ID = "bad"
+		bad.ID = fmt.Sprintf("bad%d", i)
 		bad.Coverage = &Coverage{Scope: map[string]string{"beneficiary": "p2", "campaign_id": "c2"}, Count: 1, Total: "1"}
 		period := *e.SourcePeriod
 		bad.SourcePeriod = &period
 		change(&bad)
-		if _, err := post(ctx, c, bad); err == nil {
+		if s, err := post(ctx, c, bad); err == nil && only(t, s).Status != StatusFailed {
 			t.Fatal("accepted an incomplete scope", bad)
 		}
 	}

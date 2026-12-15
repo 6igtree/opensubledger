@@ -18,6 +18,7 @@ type Review struct {
 	Decisions int64  `json:"decisions_to_date"`
 	NoPosting int64  `json:"no_posting_to_date"`
 	Held      int64  `json:"held_in_period"`
+	Failed    int64  `json:"failed_in_period"`
 	Currency  string `json:"currency"`
 	Debit     string `json:"debit"`
 	Credit    string `json:"credit"`
@@ -49,8 +50,9 @@ func reconcile(ctx context.Context, tx pgx.Tx, entity, book string, date time.Ti
 	var mismatch bool
 	err := tx.QueryRow(ctx, `SELECT count(*),count(*) FILTER (WHERE outcome='NO_POSTING_REQUIRED'),
  coalesce(bool_or(accounting_date>=$3 AND NOT osl_decision_matches(entity,book,source,event_id)),false),
- (SELECT count(*) FROM event_processing WHERE entity=$1 AND book=$2 AND status='HELD' AND accounting_date>=$3 AND accounting_date<$4)
- FROM accounting_decisions WHERE entity=$1 AND book=$2 AND accounting_date<$4`, entity, book, date, end).Scan(&x.Decisions, &x.NoPosting, &mismatch, &x.Held)
+ (SELECT count(*) FROM osl_processing WHERE entity=$1 AND book=$2 AND status='HELD' AND accounting_date>=$3 AND accounting_date<$4),
+ (SELECT count(*) FROM osl_processing WHERE entity=$1 AND book=$2 AND status='FAILED' AND accounting_date>=$3 AND accounting_date<$4)
+ FROM accounting_decisions WHERE entity=$1 AND book=$2 AND accounting_date<$4`, entity, book, date, end).Scan(&x.Decisions, &x.NoPosting, &mismatch, &x.Held, &x.Failed)
 	if err != nil {
 		return nil, err
 	}

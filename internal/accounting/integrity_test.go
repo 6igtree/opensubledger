@@ -45,7 +45,7 @@ func TestPeriodBoundary(t *testing.T) {
 	}
 	_, err = c.Exec(ctx, `INSERT INTO accounting_events(entity,source,event_id,event_type,occurred_at,payload,raw,digest)
  VALUES('services','direct','late','t','2026-12-01T00:00:00Z','{}','','');
- INSERT INTO event_processing(entity,source,event_id,book,status,accounting_date) VALUES('services','direct','late','primary','COMPLETED','2026-12-01')`)
+ INSERT INTO event_processing(entity,source,event_id,book,attempt,status,accounting_date,policy_version) VALUES('services','direct','late','primary',1,'COMPLETED','2026-12-01',1)`)
 	if err == nil {
 		t.Fatal("direct backdating succeeded")
 	}
@@ -146,11 +146,11 @@ func TestCommitChecks(t *testing.T) {
 					err := exec(`INSERT INTO accounting_events(entity,source,event_id,event_type,occurred_at,payload,raw,digest)
  VALUES('services','direct','x','t','2026-12-15T00:00:00Z','{}','','')`)
 					if err == nil {
-						err = exec(`INSERT INTO event_processing(entity,source,event_id,book,status,accounting_date) VALUES('services','direct','x','primary','COMPLETED','2026-12-15')`)
+						err = exec(`INSERT INTO event_processing(entity,source,event_id,book,attempt,status,accounting_date,policy_version) VALUES('services','direct','x','primary',1,'COMPLETED','2026-12-15',$1)`, version)
 					}
 					if err == nil {
-						err = exec(`INSERT INTO accounting_decisions(entity,book,source,event_id,policy_version,evaluator,outcome,rule_id,reason,accounting_date,plan,created_xact)
- VALUES('services','primary','direct','x',$1,'sql',$2,$3,$4,'2026-12-15',$5,'0')`, version, outcome,
+						err = exec(`INSERT INTO accounting_decisions(entity,book,source,event_id,policy_version,evaluator,outcome,rule_id,reason,attempt,accounting_date,plan,created_xact)
+ VALUES('services','primary','direct','x',$1,'sql',$2,$3,$4,1,'2026-12-15',$5,'0')`, version, outcome,
 							map[bool]any{true: "r", false: nil}[outcome != "RECOGNIZE"], map[bool]any{true: "manual", false: nil}[outcome != "RECOGNIZE"], plan)
 					}
 					if err == nil && scenario == "no_posting_journal" {
@@ -167,8 +167,13 @@ func TestCommitChecks(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
+					// The second capture fails in its book; the remainder is
+					// the database's check, not the application's.
 					capture.ID, capture.Coverage = "again", &Coverage{Items: []string{"capture:again"}}
-					_, err = receive(ctx, tx, books, capture, []byte("{}"))
+					s, err := receive(ctx, tx, books, capture, []byte("{}"))
+					if err == nil && s.Books[0].Status == StatusFailed {
+						err = errors.New(s.Books[0].Failure.Message)
+					}
 					return err
 				}
 				return nil

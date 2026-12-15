@@ -2,6 +2,7 @@ package accounting
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -29,13 +30,17 @@ func TestPartyLedger(t *testing.T) {
 		delivery.Parties = append(parties, PartyRole{role, id})
 	}
 	must(err)
-	if _, err = post(ctx, c, delivery); err == nil {
-		t.Fatal("posted unregistered party")
+	failed := func(s Submission, err error, why string) {
+		t.Helper()
+		if err != nil || only(t, s).Status != StatusFailed {
+			t.Fatal(why, s, err)
+		}
 	}
+	s, err := post(ctx, c, delivery)
+	failed(s, err, "posted unregistered party")
 	must(ImportParties(ctx, c, bytes.Replace(data, []byte("entity: example"), []byte("entity: other"), 1)))
-	if _, err = post(ctx, c, delivery); err == nil {
-		t.Fatal("cross-entity party")
-	}
+	s, err = Retry(ctx, c, delivery.Entity, p.Book, delivery.Source, delivery.ID, "after-other-entity", 0)
+	failed(s, err, "cross-entity party")
 	must(ImportParties(ctx, c, data))
 	must(ImportParties(ctx, c, data))
 	for _, change := range [][2]string{{"00101", "other"}, {"青空商事", "other"}, {"00702", "00701"}} {
@@ -43,13 +48,18 @@ func TestPartyLedger(t *testing.T) {
 			t.Fatal(change)
 		}
 	}
+	original := delivery
+	delivery.ID, delivery.Coverage = "wrong-role", &Coverage{Items: []string{"order:wrong"}}
+	delivery.Parties = slices.Clone(original.Parties)
 	setParty("customer", "carrier:1")
-	if _, err = post(ctx, c, delivery); err == nil {
-		t.Fatal("supplier used as customer")
+	s, err = post(ctx, c, delivery)
+	failed(s, err, "supplier used as customer")
+	// The master data is fixed: the original event now posts on retry.
+	delivery = original
+	s, err = Retry(ctx, c, delivery.Entity, p.Book, delivery.Source, delivery.ID, "after-directory", 0)
+	if err != nil || only(t, s).Status != StatusCompleted || len(only(t, s).Earlier) != 2 {
+		t.Fatal(s, err)
 	}
-	setParty("customer", "buyer:1")
-	_, err = post(ctx, c, delivery)
-	must(err)
 	must(closeForTest(ctx, c, p.Entity, p.Book, "2026-12"))
 	for _, file := range []string{"receipt.json", "payment.json"} {
 		e, err := DecodeEvent(itemFile(t, file))

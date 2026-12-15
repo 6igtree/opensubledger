@@ -1,7 +1,7 @@
--- OpenSubledger accounting core, schema version 1. There are no migrations
+-- OpenSubledger accounting core, schema version 2. There are no migrations
 -- before the first release: recreate development databases on changes.
 CREATE TABLE osl_schema_version (version integer NOT NULL);
-INSERT INTO osl_schema_version VALUES (1);
+INSERT INTO osl_schema_version VALUES (2);
 
 CREATE FUNCTION osl_immutable() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN RAISE EXCEPTION '% is append-only', TG_TABLE_NAME; END $$;
@@ -55,19 +55,34 @@ CREATE TABLE event_references (
 );
 CREATE INDEX event_references_target_idx ON event_references(entity,ref_type,ref_source,ref_id);
 
--- Processing status per book, separate from the accounting decision. HELD
--- needs a person; it produces no decision.
+-- Processing attempts per book, separate from the accounting decision and
+-- appended, never rewritten. HELD needs a person and FAILED a fix and an
+-- explicit retry; neither produces a decision. Only a FAILED attempt may be
+-- followed by another. policy_version is the version tried.
 CREATE TABLE event_processing (
  entity text NOT NULL, source text NOT NULL, event_id text NOT NULL, book text NOT NULL,
- status text NOT NULL CHECK (status IN ('COMPLETED','HELD')),
+ attempt integer NOT NULL CHECK (attempt>=1),
+ status text NOT NULL CHECK (status IN ('COMPLETED','HELD','FAILED')),
  hold jsonb CHECK ((status='HELD') = (hold IS NOT NULL)),
- accounting_date date NOT NULL,
+ failure jsonb CHECK ((status='FAILED') = (failure IS NOT NULL)),
+ accounting_date date NOT NULL, policy_version bigint NOT NULL,
+ operation_id text CHECK ((attempt=1) = (operation_id IS NULL)),
  processed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
- PRIMARY KEY (entity,source,event_id,book),
+ PRIMARY KEY (entity,source,event_id,book,attempt),
+ UNIQUE (entity,operation_id),
  FOREIGN KEY (entity,source,event_id) REFERENCES accounting_events,
- FOREIGN KEY (entity,book) REFERENCES accounting_books
+ FOREIGN KEY (entity,book,policy_version) REFERENCES accounting_policies
 );
-CREATE INDEX event_processing_held_idx ON event_processing(entity,book,accounting_date) WHERE status='HELD';
+CREATE INDEX event_processing_date_idx ON event_processing(entity,book,accounting_date);
+-- The current state is the latest attempt.
+CREATE VIEW osl_processing AS
+ SELECT DISTINCT ON (entity,source,event_id,book) * FROM event_processing
+ ORDER BY entity,source,event_id,book,attempt DESC;
+
+CREATE FUNCTION osl_policy_in_force(ent text, bk text, d date) RETURNS bigint LANGUAGE sql STABLE AS $$
+ SELECT version FROM accounting_policies WHERE entity=ent AND book=bk AND effective_from<=d
+ ORDER BY effective_from DESC LIMIT 1
+$$;
 
 CREATE TABLE accounting_closes (
  entity text NOT NULL, book text NOT NULL, period date NOT NULL CHECK (extract(day FROM period)=1),
@@ -79,7 +94,7 @@ CREATE TABLE accounting_decisions (
  entity text NOT NULL, book text NOT NULL, source text NOT NULL, event_id text NOT NULL,
  policy_version bigint NOT NULL, evaluator text NOT NULL CHECK (btrim(evaluator)<>''),
  outcome text NOT NULL CHECK (outcome IN ('RECOGNIZE','NO_POSTING_REQUIRED')),
- rule_id text, reason text,
+ rule_id text, reason text, attempt integer NOT NULL,
  accounting_date date NOT NULL,
  plan jsonb NOT NULL CHECK (jsonb_typeof(plan)='array'),
  created_xact xid8 NOT NULL,
@@ -87,7 +102,7 @@ CREATE TABLE accounting_decisions (
  CHECK ((outcome='NO_POSTING_REQUIRED') = (rule_id IS NOT NULL AND btrim(reason)<>'')),
  CHECK (outcome='NO_POSTING_REQUIRED' OR (rule_id IS NULL AND reason IS NULL)),
  PRIMARY KEY (entity,book,source,event_id),
- FOREIGN KEY (entity,source,event_id,book) REFERENCES event_processing,
+ FOREIGN KEY (entity,source,event_id,book,attempt) REFERENCES event_processing,
  FOREIGN KEY (entity,book,policy_version) REFERENCES accounting_policies
 );
 CREATE INDEX accounting_decisions_period_idx ON accounting_decisions(entity,book,accounting_date);
@@ -225,8 +240,20 @@ CREATE CONSTRAINT TRIGGER snapshot AFTER INSERT ON accounting_closes DEFERRABLE 
  FOR EACH ROW EXECUTE FUNCTION osl_require_snapshot();
 
 CREATE FUNCTION osl_check_processing() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE prev event_processing;
 BEGIN
  PERFORM osl_lock_entity(NEW.entity);
+ SELECT * INTO prev FROM event_processing WHERE (entity,source,event_id,book)=(NEW.entity,NEW.source,NEW.event_id,NEW.book)
+ ORDER BY attempt DESC LIMIT 1;
+ -- FOUND, not prev IS NULL: a row with any null column is neither NULL nor NOT NULL.
+ IF NOT FOUND AND NEW.attempt<>1 THEN
+  RAISE EXCEPTION 'first attempt must be 1';
+ ELSIF FOUND AND (prev.status<>'FAILED' OR NEW.attempt<>prev.attempt+1) THEN
+  RAISE EXCEPTION 'only the latest failed attempt can be retried: % %/% attempt %', NEW.book, NEW.source, NEW.event_id, prev.attempt;
+ END IF;
+ IF NEW.policy_version IS DISTINCT FROM osl_policy_in_force(NEW.entity,NEW.book,NEW.accounting_date) THEN
+  RAISE EXCEPTION 'policy version % is not in force on %', NEW.policy_version, NEW.accounting_date;
+ END IF;
  IF NEW.status='COMPLETED' AND NEW.accounting_date <= osl_closed_through(NEW.entity,NEW.book)
     + interval '1 month' - interval '1 day' THEN
   RAISE EXCEPTION 'closed period %', NEW.accounting_date;
@@ -237,7 +264,7 @@ CREATE TRIGGER check_processing BEFORE INSERT ON event_processing FOR EACH ROW E
 CREATE FUNCTION osl_require_decision() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF NEW.status='COMPLETED' AND NOT EXISTS (SELECT FROM accounting_decisions
-    WHERE (entity,book,source,event_id)=(NEW.entity,NEW.book,NEW.source,NEW.event_id)) THEN
+    WHERE (entity,book,source,event_id,attempt)=(NEW.entity,NEW.book,NEW.source,NEW.event_id,NEW.attempt)) THEN
   RAISE EXCEPTION 'completed processing without a decision';
  END IF;
  RETURN NULL;
@@ -250,13 +277,11 @@ CREATE CONSTRAINT TRIGGER decided AFTER INSERT ON event_processing DEFERRABLE IN
 CREATE FUNCTION osl_check_decision() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  NEW.created_xact := pg_current_xact_id();
- IF NOT EXISTS (SELECT FROM event_processing p WHERE (p.entity,p.book,p.source,p.event_id)=(NEW.entity,NEW.book,NEW.source,NEW.event_id)
-    AND p.status='COMPLETED' AND p.accounting_date=NEW.accounting_date) THEN
-  RAISE EXCEPTION 'decision requires completed processing on the same date';
+ IF NOT EXISTS (SELECT FROM event_processing p WHERE (p.entity,p.book,p.source,p.event_id,p.attempt)=(NEW.entity,NEW.book,NEW.source,NEW.event_id,NEW.attempt)
+    AND p.status='COMPLETED' AND p.accounting_date=NEW.accounting_date AND p.policy_version=NEW.policy_version) THEN
+  RAISE EXCEPTION 'decision requires completed processing on the same date and version';
  END IF;
- IF NEW.policy_version IS DISTINCT FROM (SELECT version FROM accounting_policies
-    WHERE entity=NEW.entity AND book=NEW.book AND effective_from<=NEW.accounting_date
-    ORDER BY effective_from DESC LIMIT 1) THEN
+ IF NEW.policy_version IS DISTINCT FROM osl_policy_in_force(NEW.entity,NEW.book,NEW.accounting_date) THEN
   RAISE EXCEPTION 'policy version % is not in force on %', NEW.policy_version, NEW.accounting_date;
  END IF;
  RETURN NEW;
@@ -320,25 +345,32 @@ $$;
 -- At commit: each entry balanced with both sides, each recognition amount
 -- equal to one side, settlements fully allocated, and the whole journal
 -- equal to the frozen plan.
-CREATE FUNCTION osl_check_journal() RETURNS trigger LANGUAGE plpgsql AS $$
+-- Verifies one decision's recognitions and journal. The deferred trigger
+-- runs it at commit on the final state; intake also calls it per book so a
+-- violation fails that book alone, without consuming the commit-time check.
+CREATE FUNCTION osl_verify_decision(ent text, bk text, src text, ev text) RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
  IF EXISTS (SELECT FROM accounting_recognitions r LEFT JOIN journal_entries j ON j.recognition_id=r.id
    LEFT JOIN journal_lines l ON l.entry_id=j.id
-   WHERE (r.entity,r.book,r.source,r.event_id)=(NEW.entity,NEW.book,NEW.source,NEW.event_id)
+   WHERE (r.entity,r.book,r.source,r.event_id)=(ent,bk,src,ev)
    GROUP BY r.id,r.amount
    HAVING count(l.*)<2 OR sum(l.amount) FILTER (WHERE l.side='debit') IS DISTINCT FROM r.amount
        OR sum(l.amount) FILTER (WHERE l.side='credit') IS DISTINCT FROM r.amount) THEN
-  RAISE EXCEPTION 'unbalanced or incomplete journal for %/%', NEW.source, NEW.event_id;
+  RAISE EXCEPTION 'unbalanced or incomplete journal for %/%', src, ev;
  END IF;
  IF EXISTS (SELECT FROM journal_lines l JOIN journal_entries j ON j.id=l.entry_id
    JOIN accounting_recognitions r ON r.id=j.recognition_id
-   WHERE (r.entity,r.book,r.source,r.event_id)=(NEW.entity,NEW.book,NEW.source,NEW.event_id) AND l.item='settle'
+   WHERE (r.entity,r.book,r.source,r.event_id)=(ent,bk,src,ev) AND l.item='settle'
    AND l.amount IS DISTINCT FROM (SELECT sum(a.amount) FROM allocations a WHERE (a.entry_id,a.line_no)=(l.entry_id,l.line_no))) THEN
-  RAISE EXCEPTION 'settlement not fully allocated for %/%', NEW.source, NEW.event_id;
+  RAISE EXCEPTION 'settlement not fully allocated for %/%', src, ev;
  END IF;
- IF NOT osl_decision_matches(NEW.entity,NEW.book,NEW.source,NEW.event_id) THEN
-  RAISE EXCEPTION 'journal differs from the decision plan for %/%', NEW.source, NEW.event_id;
+ IF NOT osl_decision_matches(ent,bk,src,ev) THEN
+  RAISE EXCEPTION 'journal differs from the decision plan for %/%', src, ev;
  END IF;
+END $$;
+CREATE FUNCTION osl_check_journal() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ PERFORM osl_verify_decision(NEW.entity,NEW.book,NEW.source,NEW.event_id);
  RETURN NULL;
 END $$;
 CREATE CONSTRAINT TRIGGER journal AFTER INSERT ON accounting_decisions DEFERRABLE INITIALLY DEFERRED

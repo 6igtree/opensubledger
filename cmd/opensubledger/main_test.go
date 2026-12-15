@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/6igtree/opensubledger/internal/accounting"
@@ -24,9 +25,11 @@ func TestOffline(t *testing.T) {
 	if err := json.Unmarshal(buf.Bytes(), &r); err != nil || r.PolicyVersion != 1 || len(r.Recognitions) != 1 || len(r.Recognitions[0].Lines) != 3 {
 		t.Fatal(buf.String(), err)
 	}
-	for _, args := range [][]string{{"rules", "apply", dir + "policy.yaml"}, {"rules", "x", dir + "policy.yaml"}, {"submit"}, {"post", dir + "delivery.json"}} {
-		if err := run(context.Background(), args, &buf); err == nil {
-			t.Fatal("accepted", args)
+	for _, args := range [][]string{{"rules", "apply", dir + "policy.yaml"}, {"rules", "x", dir + "policy.yaml"}, {"submit"}, {"post", dir + "delivery.json"},
+		{"retry", "demo", "primary", "dispatch", "e1"}, {"retry", "demo", "primary", "dispatch", "e1", "op", "2", "x"}} {
+		err := run(context.Background(), args, &buf)
+		if err == nil || !strings.HasPrefix(err.Error(), "usage") && args[0] != "rules" {
+			t.Fatal("accepted", args, err)
 		}
 	}
 }

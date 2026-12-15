@@ -2,8 +2,10 @@ package accounting
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -63,9 +65,10 @@ func TestMonthEnd(t *testing.T) {
 	delivery := read("delivery")
 	mustPost(delivery)
 	early := read("receipt")
-	early.OccurredAt = "2026-12-14T10:00:00+09:00"
-	if _, err := post(ctx, c, early); err == nil {
-		t.Fatal("allocated before recognition")
+	early.ID, early.OccurredAt = "early", "2026-12-14T10:00:00+09:00"
+	early.Coverage = &Coverage{Items: []string{"deposit:early"}}
+	if s, err := post(ctx, c, early); err != nil || only(t, s).Status != StatusFailed {
+		t.Fatal("allocated before recognition", s, err)
 	}
 	closeMonth("2026-12")
 	dec := report("2026-12")
@@ -75,7 +78,7 @@ func TestMonthEnd(t *testing.T) {
 	payment := read("payment")
 	mustPost(payment)
 	mustPost(payment)
-	for _, change := range []func(*Event){
+	for n, change := range []func(*Event){
 		func(e *Event) { e.Parties[0].ID = "other" },
 		func(e *Event) { e.Allocations[0].Purpose = "outsourcing" },
 
@@ -85,25 +88,33 @@ func TestMonthEnd(t *testing.T) {
 	} {
 		bad := read("receipt")
 		change(&bad)
-		if _, err := post(ctx, c, bad); err == nil {
-			t.Fatal(bad)
-		}
-		if _, err := Lookup(ctx, c, bad.Entity, bad.Source, bad.ID); err == nil {
-			t.Fatal("partially committed")
+		bad.ID = fmt.Sprintf("bad%d", n)
+		bad.Coverage = &Coverage{Items: []string{"deposit:" + bad.ID}}
+		s, err := post(ctx, c, bad)
+		if b := only(t, s); err != nil || b.Status != StatusFailed || b.Decision != nil {
+			t.Fatal("partially committed", bad, s, err)
 		}
 	}
-	errs := make(chan error, 2)
+	// Two receipts race for the same remainder: one posts, the other fails
+	// in the book under the database's remainder check.
+	statuses := make(chan string, 2)
 	for n, db := range []*pgx.Conn{c, c2} {
 		e := read("receipt")
 		if n == 1 {
 			e.ID = "alt"
 			e.Coverage = &Coverage{Items: []string{"deposit:alt"}}
 		}
-		go func() { _, err := post(ctx, db, e); errs <- err }()
+		go func() {
+			s, err := post(ctx, db, e)
+			if err != nil {
+				statuses <- err.Error()
+				return
+			}
+			statuses <- s.Books[0].Status
+		}()
 	}
-	a, b := <-errs, <-errs
-	if (a == nil) == (b == nil) {
-		t.Fatalf("expected one winner: %v %v", a, b)
+	if got := []string{<-statuses, <-statuses}; !slices.Contains(got, StatusCompleted) || !slices.Contains(got, StatusFailed) {
+		t.Fatalf("expected one winner: %v", got)
 	}
 	jan := report("2027-01")
 	if jan.Closed || len(jan.Items) != 1 || jan.Items[0].Remaining != "8000" {

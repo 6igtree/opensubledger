@@ -14,12 +14,13 @@ import (
 
 	"github.com/6igtree/opensubledger/internal/money"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 //go:embed schema.sql
 var schema string
 
-const schemaVersion = 1
+const schemaVersion = 2
 
 // DB is satisfied by *pgx.Conn and *pgxpool.Pool. Every operation in this
 // package runs in its own transaction, so the CLI, the close worker and a
@@ -120,11 +121,11 @@ func Apply(ctx context.Context, db DB, p Policy) error {
 		tag, err := tx.Exec(ctx, `INSERT INTO accounting_policies(entity,book,version,effective_from,definition,digest)
  SELECT $1,$2,$3,$4::text::date,$5::jsonb,$6
  WHERE NOT EXISTS (SELECT FROM accounting_policies WHERE entity=$1 AND book=$2 AND (version >= $3 OR effective_from >= $4::text::date))
- AND NOT EXISTS (SELECT FROM event_processing WHERE entity=$1 AND book=$2 AND accounting_date >= $4::text::date)
+ AND NOT EXISTS (SELECT FROM accounting_decisions WHERE entity=$1 AND book=$2 AND accounting_date >= $4::text::date)
  AND NOT EXISTS (SELECT FROM accounting_closes WHERE entity=$1 AND book=$2 AND period >= date_trunc('month',$4::text::date)::date)`,
 			p.Entity, p.Book, p.Version, p.EffectiveFrom, p, p.Digest())
 		if err == nil && tag.RowsAffected() != 1 {
-			return fmt.Errorf("version and effective date must advance without changing processed or closed history")
+			return fmt.Errorf("version and effective date must advance without changing decided or closed history")
 		}
 		return err
 	})
@@ -145,17 +146,43 @@ type Submission struct {
 	Books      []BookResult `json:"books"`
 }
 
+// BookResult is a book's latest processing attempt for the event, with the
+// earlier attempts it replaced.
 type BookResult struct {
 	Book           string    `json:"book"`
 	Status         string    `json:"status"`
+	Attempt        int       `json:"attempt"`
 	AccountingDate string    `json:"accounting_date"`
+	PolicyVersion  int       `json:"policy_version"`
 	Hold           *Hold     `json:"hold,omitempty"`
+	Failure        *Failure  `json:"failure,omitempty"`
 	Decision       *Decision `json:"decision,omitempty"`
+	Earlier        []Attempt `json:"earlier_attempts,omitempty"`
+}
+
+// Attempt is a superseded processing attempt, kept for audit.
+type Attempt struct {
+	Attempt       int       `json:"attempt"`
+	Status        string    `json:"status"`
+	PolicyVersion int       `json:"policy_version"`
+	Failure       *Failure  `json:"failure,omitempty"`
+	OperationID   string    `json:"operation_id,omitempty"`
+	ProcessedAt   time.Time `json:"processed_at"`
+}
+
+// Failure records why one book could not decide. Other books are unaffected.
+// Stage is evaluate (the policy cannot decide the event) or record (the
+// database refused the decision).
+type Failure struct {
+	Stage   string `json:"stage"`
+	Code    string `json:"code,omitempty"`
+	Message string `json:"message"`
 }
 
 const (
 	StatusCompleted = "COMPLETED"
 	StatusHeld      = "HELD"
+	StatusFailed    = "FAILED"
 
 	HoldClosedPeriod     = "CLOSED_PERIOD"
 	HoldCoverageConflict = "COVERAGE_CONFLICT"
@@ -189,11 +216,14 @@ func load(ctx context.Context, tx pgx.Tx, entity, source, id string) (Submission
 	if err != nil {
 		return Submission{}, err
 	}
-	rows, err := tx.Query(ctx, `SELECT p.book,p.status,to_char(p.accounting_date,'YYYY-MM-DD'),p.hold,
+	rows, err := tx.Query(ctx, `SELECT p.book,p.status,p.attempt,to_char(p.accounting_date,'YYYY-MM-DD'),p.policy_version,p.hold,p.failure,
  d.outcome,coalesce(d.policy_version,0),coalesce(d.evaluator,''),coalesce(d.rule_id,''),coalesce(d.reason,''),
  (SELECT coalesce(jsonb_agg(osl_recognition_json(r.id) ORDER BY r.ordinal),'[]') FROM accounting_recognitions r
-  WHERE (r.entity,r.book,r.source,r.event_id)=(p.entity,p.book,p.source,p.event_id))
- FROM event_processing p LEFT JOIN accounting_decisions d USING (entity,book,source,event_id)
+  WHERE (r.entity,r.book,r.source,r.event_id)=(p.entity,p.book,p.source,p.event_id)),
+ (SELECT coalesce(jsonb_agg(jsonb_strip_nulls(jsonb_build_object('attempt',x.attempt,'status',x.status,'policy_version',x.policy_version,
+   'failure',x.failure,'operation_id',x.operation_id,'processed_at',x.processed_at)) ORDER BY x.attempt),'[]')
+  FROM event_processing x WHERE (x.entity,x.source,x.event_id,x.book)=(p.entity,p.source,p.event_id,p.book) AND x.attempt<p.attempt)
+ FROM osl_processing p LEFT JOIN accounting_decisions d USING (entity,book,source,event_id)
  WHERE p.entity=$1 AND p.source=$2 AND p.event_id=$3 ORDER BY p.book`, entity, source, id)
 	if err != nil {
 		return Submission{}, err
@@ -202,10 +232,14 @@ func load(ctx context.Context, tx pgx.Tx, entity, source, id string) (Submission
 		var b BookResult
 		var outcome *string
 		var d Decision
-		err := row.Scan(&b.Book, &b.Status, &b.AccountingDate, &b.Hold, &outcome, &d.PolicyVersion, &d.Evaluator, &d.Rule, &d.Reason, &d.Recognitions)
+		err := row.Scan(&b.Book, &b.Status, &b.Attempt, &b.AccountingDate, &b.PolicyVersion, &b.Hold, &b.Failure,
+			&outcome, &d.PolicyVersion, &d.Evaluator, &d.Rule, &d.Reason, &d.Recognitions, &b.Earlier)
 		if outcome != nil {
 			d.Outcome, d.AccountingDate = *outcome, b.AccountingDate
 			b.Decision = &d
+		}
+		if len(b.Earlier) == 0 {
+			b.Earlier = nil
 		}
 		return b, err
 	})
@@ -399,32 +433,73 @@ func receive(ctx context.Context, tx pgx.Tx, books []book, e Event, raw json.Raw
 		}
 	}
 	for _, t := range targets {
-		if err := decide(ctx, tx, t.book, t.policy, t.date, e); err != nil {
+		if err := decide(ctx, tx, t.book, t.policy, t.date, e, 1, ""); err != nil {
 			return Submission{}, fmt.Errorf("book %s: %w", t.book, err)
 		}
 	}
 	return load(ctx, tx, e.Entity, e.Source, e.ID)
 }
 
-func holdEvent(ctx context.Context, tx pgx.Tx, bk, date string, e Event, h Hold) error {
-	_, err := tx.Exec(ctx, "INSERT INTO event_processing(entity,source,event_id,book,status,hold,accounting_date) VALUES($1,$2,$3,$4,'HELD',$5,$6::text::date)",
-		e.Entity, e.Source, e.ID, bk, h, date)
+// attempt is one processing attempt of an event in a book.
+type attempt struct {
+	book    string
+	date    string
+	version int
+	number  int
+	op      string
+}
+
+func (a attempt) insert(ctx context.Context, tx pgx.Tx, e Event, status string, hold *Hold, failure *Failure) error {
+	_, err := tx.Exec(ctx, `INSERT INTO event_processing(entity,source,event_id,book,attempt,status,hold,failure,accounting_date,policy_version,operation_id)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::text::date,$10,NULLIF($11,''))`,
+		e.Entity, e.Source, e.ID, a.book, a.number, status, hold, failure, a.date, a.version, a.op)
 	return err
 }
 
+// errBook marks a failure that depends on the book's policy or data, so it
+// fails that book only.
+type errBook struct{ err error }
+
+func (e errBook) Error() string { return e.err.Error() }
+func (e errBook) Unwrap() error { return e.err }
+
+// bookFailure classifies an error raised while recording one book. Integrity
+// and data errors, including those of our own checks, belong to the book.
+// Anything else, such as a lost connection or a deadlock, aborts the request
+// so the caller retries it as a whole.
+func bookFailure(ctx context.Context, err error) *Failure {
+	if ctx.Err() != nil {
+		return nil
+	}
+	if e, ok := errors.AsType[*pgconn.PgError](err); ok {
+		switch {
+		case e.Code == "P0001", e.Code[:2] == "23", e.Code[:2] == "22":
+			return &Failure{Stage: "record", Code: e.Code, Message: e.Message}
+		}
+		return nil
+	}
+	if e, ok := errors.AsType[errBook](err); ok {
+		return &Failure{Stage: "record", Message: e.Error()}
+	}
+	return nil
+}
+
 // decide runs under the entity lock. Closed periods and registry conflicts
-// hold the event for the book; input and configuration errors abort.
-func decide(ctx context.Context, tx pgx.Tx, bk string, p Policy, date string, e Event) error {
+// hold the event for the book. Evaluation and recording failures are kept
+// as FAILED for this book only: the book's changes are rolled back to a
+// savepoint, and its commit-time checks run before the next book starts.
+func decide(ctx context.Context, tx pgx.Tx, bk string, p Policy, date string, e Event, number int, op string) error {
+	a := attempt{book: bk, date: date, version: p.Version, number: number, op: op}
 	var closed *string
 	if err := tx.QueryRow(ctx, "SELECT to_char(osl_closed_through($1,$2),'YYYY-MM')", e.Entity, bk).Scan(&closed); err != nil {
 		return err
 	}
 	if closed != nil && date[:7] <= *closed {
-		return holdEvent(ctx, tx, bk, date, e, Hold{Reason: HoldClosedPeriod, ClosedThrough: *closed})
+		return a.insert(ctx, tx, e, StatusHeld, &Hold{Reason: HoldClosedPeriod, ClosedThrough: *closed}, nil)
 	}
 	d, err := p.Evaluate(e)
 	if err != nil {
-		return err
+		return a.insert(ctx, tx, e, StatusFailed, nil, &Failure{Stage: "evaluate", Message: err.Error()})
 	}
 	var purposes, keys []string
 	for _, r := range d.Recognitions {
@@ -444,14 +519,40 @@ func decide(ctx context.Context, tx pgx.Tx, bk string, p Policy, date string, e 
 		return err
 	}
 	if len(conflicts) > 0 {
-		return holdEvent(ctx, tx, bk, date, e, Hold{Reason: HoldCoverageConflict, Conflicts: conflicts})
+		return a.insert(ctx, tx, e, StatusHeld, &Hold{Reason: HoldCoverageConflict, Conflicts: conflicts}, nil)
 	}
-	_, err = tx.Exec(ctx, "INSERT INTO event_processing(entity,source,event_id,book,status,accounting_date) VALUES($1,$2,$3,$4,'COMPLETED',$5::text::date)", e.Entity, e.Source, e.ID, bk, date)
+	sp, err := tx.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO accounting_decisions(entity,book,source,event_id,policy_version,evaluator,outcome,rule_id,reason,accounting_date,plan)
- VALUES($1,$2,$3,$4,$5,$6,$7,NULLIF($8,''),NULLIF($9,''),$10::text::date,$11)`, e.Entity, bk, e.Source, e.ID, d.PolicyVersion, d.Evaluator, d.Outcome, d.Rule, d.Reason, date, d.Recognitions)
+	err = record(ctx, sp, a, p, d, e)
+	if err == nil {
+		// Run this book's commit-time checks now, so a violation is the
+		// book's failure rather than the whole commit's. The deferred
+		// triggers still run at commit on the final state.
+		_, err = sp.Exec(ctx, "SELECT osl_verify_decision($1,$2,$3,$4)", e.Entity, bk, e.Source, e.ID)
+	}
+	if err == nil {
+		return sp.Commit(ctx)
+	}
+	if rb := sp.Rollback(ctx); rb != nil {
+		return errors.Join(err, rb)
+	}
+	f := bookFailure(ctx, err)
+	if f == nil {
+		return err
+	}
+	return a.insert(ctx, tx, e, StatusFailed, nil, f)
+}
+
+// record writes a decision and everything recognized under it.
+func record(ctx context.Context, tx pgx.Tx, a attempt, p Policy, d Decision, e Event) error {
+	bk, date := a.book, a.date
+	if err := a.insert(ctx, tx, e, StatusCompleted, nil, nil); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO accounting_decisions(entity,book,source,event_id,policy_version,evaluator,outcome,rule_id,reason,attempt,accounting_date,plan)
+ VALUES($1,$2,$3,$4,$5,$6,$7,NULLIF($8,''),NULLIF($9,''),$10,$11::text::date,$12)`, e.Entity, bk, e.Source, e.ID, d.PolicyVersion, d.Evaluator, d.Outcome, d.Rule, d.Reason, a.number, date, d.Recognitions)
 	if err != nil {
 		return err
 	}
@@ -498,12 +599,79 @@ func decide(ctx context.Context, tx pgx.Tx, bk string, p Policy, date string, e 
 					return err
 				}
 				if tag.RowsAffected() != 1 {
-					return fmt.Errorf("no open %s item for %s/%s", l.Account, a.Item, a.Purpose)
+					return errBook{fmt.Errorf("no open %s item for %s/%s", l.Account, a.Item, a.Purpose)}
 				}
 			}
 		}
 	}
 	return nil
+}
+
+var (
+	ErrNotRetryable  = errors.New("only a book whose latest attempt FAILED can be retried")
+	ErrOperationUsed = errors.New("operation ID already used for another retry")
+	ErrVersionChange = errors.New("the policy version in force differs from the failed attempt: pass the version to confirm it")
+)
+
+// Retry processes a FAILED event again in one book, after its policy or
+// master data was fixed. Other books are not touched. The operation ID makes
+// the retry idempotent: repeating it returns the stored result. version 0
+// accepts only the version the failed attempt tried; any other version in
+// force must be named, so a retry never switches versions silently.
+func Retry(ctx context.Context, db DB, entity, bk, source, id, op string, version int) (Submission, error) {
+	if !token.MatchString(op) {
+		return Submission{}, errors.New("invalid operation ID")
+	}
+	var out Submission
+	err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		if err := lock(ctx, tx, entity, bk); err != nil {
+			return err
+		}
+		var done [3]string
+		err := tx.QueryRow(ctx, "SELECT book,source,event_id FROM event_processing WHERE entity=$1 AND operation_id=$2", entity, op).Scan(&done[0], &done[1], &done[2])
+		if err == nil {
+			if done != [3]string{bk, source, id} {
+				return ErrOperationUsed
+			}
+			out, err = load(ctx, tx, entity, source, id)
+			return err
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		var status string
+		var number, tried int
+		var e Event
+		err = tx.QueryRow(ctx, `SELECT p.status,p.attempt,p.policy_version,e.payload FROM osl_processing p JOIN accounting_events e USING (entity,source,event_id)
+ WHERE p.entity=$1 AND p.book=$2 AND p.source=$3 AND p.event_id=$4`, entity, bk, source, id).Scan(&status, &number, &tried, &e)
+		if err != nil {
+			return err
+		}
+		if status != StatusFailed {
+			return ErrNotRetryable
+		}
+		books, err := loadBooks(ctx, tx, entity)
+		if err != nil {
+			return err
+		}
+		i := slices.IndexFunc(books, func(b book) bool { return b.name == bk })
+		p, date, ok, err := books[i].effective(e)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("policy version %d does not handle %s on %s", p.Version, e.Type, date)
+		}
+		if version == 0 && p.Version != tried || version != 0 && version != p.Version {
+			return fmt.Errorf("%w: tried v%d, in force v%d", ErrVersionChange, tried, p.Version)
+		}
+		if err := decide(ctx, tx, bk, p, date, e, number+1, op); err != nil {
+			return err
+		}
+		out, err = load(ctx, tx, entity, source, id)
+		return err
+	})
+	return out, err
 }
 
 // Replay re-evaluates a recorded decision with its pinned policy version and
@@ -571,18 +739,18 @@ func Trace(ctx context.Context, db DB, entity, bk, transaction string) ([]Submis
 		return nil, fmt.Errorf("invalid transaction_id")
 	}
 	return listEvents(ctx, db, bk, `SELECT e.entity,e.source,e.event_id FROM accounting_events e
- JOIN event_processing p ON (p.entity,p.source,p.event_id,p.book)=(e.entity,e.source,e.event_id,$2)
+ JOIN osl_processing p ON (p.entity,p.source,p.event_id,p.book)=(e.entity,e.source,e.event_id,$2)
  WHERE e.entity=$1 AND e.transaction_id=$3 ORDER BY e.occurred_at,e.received_at,e.source,e.event_id`, entity, bk, transaction)
 }
 
-// Held lists events a book holds for review whose book-local date falls in
-// the month.
+// Held lists events whose latest attempt in the book needs a person, held
+// for review or failed, with a book-local date in the month.
 func Held(ctx context.Context, db DB, entity, bk, month string) ([]Submission, error) {
 	if err := ValidatePeriod(entity, bk, month); err != nil {
 		return nil, err
 	}
-	return listEvents(ctx, db, bk, `SELECT p.entity,p.source,p.event_id FROM event_processing p JOIN accounting_events e USING (entity,source,event_id)
- WHERE p.entity=$1 AND p.book=$2 AND p.status='HELD'
+	return listEvents(ctx, db, bk, `SELECT p.entity,p.source,p.event_id FROM osl_processing p JOIN accounting_events e USING (entity,source,event_id)
+ WHERE p.entity=$1 AND p.book=$2 AND p.status IN ('HELD','FAILED')
  AND p.accounting_date >= $3::text::date AND p.accounting_date < $3::text::date + interval '1 month'
  ORDER BY e.received_at,p.source,p.event_id`, entity, bk, month+"-01")
 }

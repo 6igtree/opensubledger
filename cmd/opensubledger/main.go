@@ -9,6 +9,7 @@ import (
 	"log"
 	"log/slog"
 	"os"
+	"strconv"
 
 	"github.com/6igtree/opensubledger/internal/accounting"
 	"github.com/6igtree/opensubledger/internal/closing"
@@ -25,6 +26,7 @@ opensubledger preview POLICY.yaml EVENT.json
 opensubledger submit EVENTS.json|EVENTS.jsonl
 opensubledger show ENTITY SOURCE EVENT_ID
 opensubledger replay ENTITY BOOK SOURCE EVENT_ID
+opensubledger retry ENTITY BOOK SOURCE EVENT_ID OPERATION_ID [POLICY_VERSION]
 opensubledger trace ENTITY BOOK TRANSACTION_ID
 opensubledger held ENTITY BOOK YYYY-MM
 opensubledger balances|journal|party-balances ENTITY BOOK YYYY-MM
@@ -34,7 +36,7 @@ opensubledger approve|reject RUN_ID REVIEWER`
 
 // arity lists the argument count of each command, including its name.
 var arity = map[string]int{
-	"init": 1, "parties": 3, "party-code": 5, "rules": 3, "preview": 3, "submit": 2, "show": 4, "replay": 5,
+	"init": 1, "parties": 3, "party-code": 5, "rules": 3, "preview": 3, "submit": 2, "show": 4, "replay": 5, "retry": 6,
 	"trace": 4, "held": 4, "balances": 4, "journal": 4, "party-balances": 4, "close": 4, "review": 2, "approve": 3, "reject": 3,
 }
 
@@ -44,7 +46,7 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 		return err
 	}
 	op := args[0]
-	if n, ok := arity[op]; !ok || len(args) != n || op == "rules" && args[1] != "validate" && args[1] != "apply" || op == "parties" && args[1] != "apply" {
+	if n, ok := arity[op]; !ok || len(args) != n && !(op == "retry" && len(args) == n+1) || op == "rules" && args[1] != "validate" && args[1] != "apply" || op == "parties" && args[1] != "apply" {
 		return fmt.Errorf("usage: %s", usage)
 	}
 	out := json.NewEncoder(w)
@@ -146,6 +148,16 @@ func execute(ctx context.Context, db accounting.DB, args []string, w io.Writer) 
 		return accounting.Replay(ctx, db, args[1], args[2], args[3], args[4])
 	case "trace":
 		return accounting.Trace(ctx, db, args[1], args[2], args[3])
+	case "retry":
+		version := 0
+		if len(args) == 7 {
+			v, err := strconv.Atoi(args[6])
+			if err != nil || v <= 0 {
+				return nil, fmt.Errorf("invalid policy version %q", args[6])
+			}
+			version = v
+		}
+		return accounting.Retry(ctx, db, args[1], args[2], args[3], args[4], args[5], version)
 	case "held":
 		return accounting.Held(ctx, db, args[1], args[2], args[3])
 	case "balances":

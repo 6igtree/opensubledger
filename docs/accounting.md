@@ -37,7 +37,7 @@ Go 1.26 以上の環境では `docker compose run --rm core` の部分を `go ru
 CLIとWorkerは同じ版を使います。正式リリース前はDBの移行を提供しないため、スキーマが変わったら開発用DBを作り直してください（`docker compose down -v`）。締めの申請と判断には TEMPORAL_ADDRESS が必要です。
 
 1. `close demo primary 2026-12` は受付後すぐに run_id を返します。同じ月の実行中の申請は同じRunに合流します。締め済みなら新しいレビューは作りません。確定状況は balances の closed で確認できます。
-2. Worker は準備時と承認時に当月の貸借合計と、判断時に固定した期待仕訳を検証します。順序・ルールID・認識目的・対象キー・全明細（科目、借貸、金額、取引先、配賦等）を照合し、欠落・余分・内容差があれば確定しません。同じ検査はコミット時にもDBで行います。NO_POSTING_REQUIRED の期待仕訳は空です。当月の保留件数を `held_in_period` に表示します（締めは止めません。保留の解決は Phase 2）。未消込残高は繰越可能です。
+2. Worker は準備時と承認時に当月の貸借合計と、判断時に固定した期待仕訳を検証します。順序・ルールID・認識目的・対象キー・全明細（科目、借貸、金額、取引先、配賦等）を照合し、欠落・余分・内容差があれば確定しません。同じ検査はコミット時にもDBで行います。NO_POSTING_REQUIRED の期待仕訳は空です。当月の保留件数を `held_in_period`、処理失敗の件数を `failed_in_period` に表示します（締めは止めません。停止条件は ADR 0006 で Phase 2 に実装）。未消込残高は繰越可能です。
 3. 返されたIDで `docker compose run --rm core review RUN_ID` を実行します。準備中は取得できません。判断件数は月末までの累計、金額は当月分です。journal と balances で明細を確認します。
 4. `docker compose run --rm core approve RUN_ID reviewer1` で承認、または `docker compose run --rm core reject RUN_ID reviewer1` で差し戻します。承認者IDは自己申告です。最初の有効な判断を採用し、受付後は review で結果を確認します。
 5. 承認時に帳簿をロックし、件数・金額・残高と仕訳CSVのハッシュを再確認します。CLOSED のときだけ期間ロック・スナップショットと判断を同時に保存します。STALE（変更あり）と REJECTED（差し戻し）は未確定で終了するので、内容を確認して再申請します。
@@ -49,7 +49,7 @@ PENDING はDBに判断がない状態です。Workflowの期限は7日です。�
 
 ## 設定契約
 
-- entity と book ごとに科目表、認識方式、ルール全体をまとめて版管理します。version は正整数、effectiveFrom は適用初日の YYYY-MM-DD です。timezone（IANA名）と currency は帳簿ごとに固定で、変更できません。同一版の同一設定は再登録可能です。変更には版と適用初日の両方を進めます。処理済みの日付や締め月に遡及する版は拒否します。
+- entity と book ごとに科目表、認識方式、ルール全体をまとめて版管理します。version は正整数、effectiveFrom は適用初日の YYYY-MM-DD です。timezone（IANA名）と currency は帳簿ごとに固定で、変更できません。同一版の同一設定は再登録可能です。変更には版と適用初日の両方を進めます。判断済み（COMPLETED）の日付や締め月に遡及する版は拒否します。FAILED や HELD は版の登録を妨げません。
 - accounts は一意な code、表示名 name、種別 type（asset / liability / equity / revenue / expense）を持ちます。数字だけのコードは引用符で囲みます。
 - recognition は認識目的ごとの重複防止方式です。`coverage: item` はイベントの `coverage.items`（発行元をまたいで共有する明細キー）を、`coverage: scope` は `dimensions` の全値と `source_period` の月を登録します。登録後に方式・名前空間・次元は変更できません。
 - rules は id、event、purpose、任意の conditions、outcome、postings を持ちます。条件は attributes の文字列の完全一致です。同じ event と purpose に対する条件の重複は登録できません。`outcome: NO_POSTING_REQUIRED` は reason が必須で postings を持てません。
@@ -65,8 +65,16 @@ PENDING はDBに判断がない状態です。Workflowの期限は7日です。�
 |---|---|
 | COMPLETED | 判断済み。`decision.outcome` が RECOGNIZE（認識と仕訳あり）か NO_POSTING_REQUIRED（理由付きで仕訳なし） |
 | HELD | 人の確認が必要。`hold.reason` が CLOSED_PERIOD（最新の締め月以前に発生）か COVERAGE_CONFLICT（同じ目的・対象キーが認識済み。`conflicts` に既存の認識元） |
+| FAILED | その帳簿の方針・マスタ・DB の検査で判断を記録できなかった。`failure` に段階（evaluate・record）と理由、`policy_version` に試した版。他の帳簿の結果は確定する |
 
-保留は判断を作らず、対象キーも消費しません。部分重複でもイベント全体を保留します。バッチ内で他の入力にエラーがあれば保留もロールバックします。`held ENTITY BOOK YYYY-MM` は帳簿の会計日で絞り、元イベント、受信日時、保留理由を返します。保留の承認・解決・訂正は Phase 2 です。
+保留と失敗は判断を作らず、対象キーも消費しません。部分重複でもイベント全体を保留します。スキーマ違反など全帳簿に共通の誤りは受付全体を拒否し、何も保存しません。バッチ内で拒否が一つでもあれば、保留や失敗の記録も含めてロールバックします。`held ENTITY BOOK YYYY-MM` は帳簿の会計日で絞り、保留と失敗のイベント、受信日時、理由を返します。保留の承認・解決・訂正は Phase 2 です。
+
+失敗の原因（方針・取引先マスタ・消込先の未着など）を直したら、`retry ENTITY BOOK SOURCE EVENT_ID OPERATION_ID [POLICY_VERSION]` でその帳簿だけを再処理します。
+
+- 処理記録は試行番号付きで追記され、`show` の `earlier_attempts` に過去の試行が残ります。
+- 同じ OPERATION_ID の再実行は保存済みの結果を返します。別のイベントに同じIDは使えません。
+- 再処理できるのは最新の試行が FAILED の帳簿だけです。確定済みの判断は変わりません。
+- 会計日に有効な版が失敗時と異なる場合は、POLICY_VERSION にその版を指定しない限り拒否します。
 
 初回は指定月より前に判断があると締められません。初回確定後は取引のない月も含め、翌月から順に締めます。
 
