@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/6igtree/opensubledger/internal/money"
@@ -19,8 +21,6 @@ import (
 
 //go:embed schema.sql
 var schema string
-
-const schemaVersion = 2
 
 // DB is satisfied by *pgx.Conn and *pgxpool.Pool. Every operation in this
 // package runs in its own transaction, so the CLI, the close worker and a
@@ -35,29 +35,20 @@ var (
 	ErrReplayMismatch   = errors.New("replay differs from the recorded decision")
 )
 
-// Init creates the schema in an empty database. Before the first release a
-// schema change means recreating the database; there are no migrations.
+// Init creates the schema in an empty database and does nothing once it
+// exists. Before the first release a schema change means recreating the
+// development database: there are no migrations and no compatibility checks.
 func Init(ctx context.Context, db DB) error {
 	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(7413)"); err != nil {
 			return err
 		}
 		var exists bool
-		if err := tx.QueryRow(ctx, "SELECT to_regclass('osl_schema_version') IS NOT NULL").Scan(&exists); err != nil {
+		if err := tx.QueryRow(ctx, "SELECT to_regclass('accounting_entities') IS NOT NULL").Scan(&exists); err != nil || exists {
 			return err
 		}
-		if !exists {
-			_, err := tx.Exec(ctx, schema)
-			return err
-		}
-		var v int
-		if err := tx.QueryRow(ctx, "SELECT version FROM osl_schema_version").Scan(&v); err != nil {
-			return err
-		}
-		if v != schemaVersion {
-			return fmt.Errorf("database schema v%d, this build needs v%d: recreate the development database", v, schemaVersion)
-		}
-		return nil
+		_, err := tx.Exec(ctx, schema)
+		return err
 	})
 }
 
@@ -71,7 +62,94 @@ func lock(ctx context.Context, tx pgx.Tx, entity, book string) error {
 	return err
 }
 
-func Apply(ctx context.Context, db DB, p Policy) error {
+// Overlap is a purpose new to the book that shares a namespace and an event
+// type with a purpose the book already used, active or retired, so both
+// could recognize the same object. Sales and costs of one delivery are a
+// legitimate overlap; a renamed purpose is not. A person decides.
+type Overlap struct {
+	Purpose   string   `json:"purpose"`
+	With      string   `json:"with"`
+	Namespace string   `json:"namespace"`
+	Events    []string `json:"events"`
+}
+
+// OverlapError stops a policy until its new overlapping purposes are
+// acknowledged by name.
+type OverlapError struct{ Overlaps []Overlap }
+
+func (e *OverlapError) Error() string {
+	var b strings.Builder
+	b.WriteString("possible double recognition, acknowledge the new purposes to apply:")
+	for _, o := range e.Overlaps {
+		fmt.Fprintf(&b, " %s shares %s and %s with %s;", o.Purpose, o.Namespace, strings.Join(o.Events, ","), o.With)
+	}
+	return strings.TrimSuffix(b.String(), ";")
+}
+
+// purposeEvents maps each recognizing purpose of the policies to the event
+// types its rules handle.
+func purposeEvents(policies ...Policy) map[string][]string {
+	m := map[string][]string{}
+	for _, p := range policies {
+		for _, r := range p.Rules {
+			if r.Outcome != OutcomeNoPosting && !slices.Contains(m[r.Purpose], r.Event) {
+				m[r.Purpose] = append(m[r.Purpose], r.Event)
+			}
+		}
+	}
+	return m
+}
+
+// checkPurposes enforces purpose identity against every earlier version and
+// lists the new purposes that overlap a used one.
+func checkPurposes(prior []Policy, p Policy) ([]Overlap, error) {
+	used := map[string]Recognizing{}
+	for _, old := range prior {
+		for _, was := range old.Recognition {
+			if before, ok := used[was.Purpose]; !ok || was.retired() && !before.retired() {
+				used[was.Purpose] = was
+			}
+		}
+	}
+	for purpose, was := range used {
+		now, ok := p.recognizing(purpose)
+		switch {
+		case !ok:
+			return nil, fmt.Errorf("purpose %s was used before: retire it instead of removing it", purpose)
+		case !reflect.DeepEqual(now.identity(), was.identity()):
+			return nil, fmt.Errorf("recognition coverage of %s cannot change", purpose)
+		case was.retired() && !now.retired():
+			return nil, fmt.Errorf("purpose %s is retired and cannot become active again", purpose)
+		}
+	}
+	oldEvents, newEvents := purposeEvents(prior...), purposeEvents(p)
+	var overlaps []Overlap
+	for _, r := range p.Recognition {
+		if _, ok := used[r.Purpose]; ok {
+			continue
+		}
+		for _, purpose := range slices.Sorted(maps.Keys(used)) {
+			was := used[purpose]
+			var shared []string
+			for _, ev := range newEvents[r.Purpose] {
+				if slices.Contains(oldEvents[purpose], ev) {
+					shared = append(shared, ev)
+				}
+			}
+			if was.Namespace == r.Namespace && len(shared) > 0 {
+				slices.Sort(shared)
+				overlaps = append(overlaps, Overlap{r.Purpose, purpose, r.Namespace, shared})
+			}
+		}
+	}
+	return overlaps, nil
+}
+
+// Apply registers a policy version. A version that adds purposes
+// overlapping ones the book already used is refused with an OverlapError
+// unless acknowledge names exactly those new purposes; the acknowledged
+// overlaps are stored with the version.
+func Apply(ctx context.Context, db DB, p Policy, acknowledge ...string) error {
 	if err := p.Validate(); err != nil {
 		return err
 	}
@@ -111,19 +189,32 @@ func Apply(ctx context.Context, db DB, p Policy) error {
 		if err != nil {
 			return err
 		}
-		for _, old := range prior {
-			for _, was := range old.Recognition {
-				if now, ok := p.recognizing(was.Purpose); ok && !reflect.DeepEqual(now, was) {
-					return fmt.Errorf("recognition coverage of %s cannot change", was.Purpose)
-				}
+		overlaps, err := checkPurposes(prior, p)
+		if err != nil {
+			return err
+		}
+		var pending []string
+		for _, o := range overlaps {
+			if !slices.Contains(pending, o.Purpose) {
+				pending = append(pending, o.Purpose)
 			}
 		}
-		tag, err := tx.Exec(ctx, `INSERT INTO accounting_policies(entity,book,version,effective_from,definition,digest)
- SELECT $1,$2,$3,$4::text::date,$5::jsonb,$6
+		slices.Sort(pending)
+		if !slices.Equal(pending, slices.Sorted(slices.Values(acknowledge))) {
+			if len(overlaps) == 0 {
+				return fmt.Errorf("nothing to acknowledge: no new purpose overlaps a used one")
+			}
+			return &OverlapError{overlaps}
+		}
+		if overlaps == nil {
+			overlaps = []Overlap{}
+		}
+		tag, err := tx.Exec(ctx, `INSERT INTO accounting_policies(entity,book,version,effective_from,definition,digest,acknowledged)
+ SELECT $1,$2,$3,$4::text::date,$5::jsonb,$6,$7
  WHERE NOT EXISTS (SELECT FROM accounting_policies WHERE entity=$1 AND book=$2 AND (version >= $3 OR effective_from >= $4::text::date))
  AND NOT EXISTS (SELECT FROM accounting_decisions WHERE entity=$1 AND book=$2 AND accounting_date >= $4::text::date)
  AND NOT EXISTS (SELECT FROM accounting_closes WHERE entity=$1 AND book=$2 AND period >= date_trunc('month',$4::text::date)::date)`,
-			p.Entity, p.Book, p.Version, p.EffectiveFrom, p, p.Digest())
+			p.Entity, p.Book, p.Version, p.EffectiveFrom, p, p.Digest(), overlaps)
 		if err == nil && tag.RowsAffected() != 1 {
 			return fmt.Errorf("version and effective date must advance without changing decided or closed history")
 		}

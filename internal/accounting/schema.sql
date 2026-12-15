@@ -1,7 +1,5 @@
--- OpenSubledger accounting core, schema version 2. There are no migrations
--- before the first release: recreate development databases on changes.
-CREATE TABLE osl_schema_version (version integer NOT NULL);
-INSERT INTO osl_schema_version VALUES (2);
+-- OpenSubledger accounting core. There are no migrations before the first
+-- release: recreate development databases on changes.
 
 CREATE FUNCTION osl_immutable() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN RAISE EXCEPTION '% is append-only', TG_TABLE_NAME; END $$;
@@ -33,6 +31,9 @@ CREATE TABLE accounting_books (
 CREATE TABLE accounting_policies (
  entity text NOT NULL, book text NOT NULL, version bigint NOT NULL CHECK (version>0),
  effective_from date NOT NULL, definition jsonb NOT NULL, digest text NOT NULL,
+ -- Overlaps of new purposes with used ones that the person applying the
+ -- version acknowledged.
+ acknowledged jsonb NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(acknowledged)='array'),
  applied_at timestamptz NOT NULL DEFAULT now(), applied_by text NOT NULL DEFAULT current_user,
  PRIMARY KEY (entity,book,version), UNIQUE (entity,book,effective_from),
  FOREIGN KEY (entity,book) REFERENCES accounting_books
@@ -298,9 +299,19 @@ BEGIN
   RAISE EXCEPTION 'decided records are immutable: % %/%', bk, src, ev;
  END IF;
 END $$;
+-- A recognition needs an active purpose with the same coverage in the
+-- policy version its decision pinned.
 CREATE FUNCTION osl_check_recognition() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  PERFORM osl_require_current(NEW.entity,NEW.book,NEW.source,NEW.event_id);
+ IF NOT EXISTS (SELECT FROM accounting_decisions d
+    JOIN accounting_policies p ON (p.entity,p.book,p.version)=(d.entity,d.book,d.policy_version)
+    CROSS JOIN jsonb_array_elements(p.definition->'recognition') x
+    WHERE (d.entity,d.book,d.source,d.event_id)=(NEW.entity,NEW.book,NEW.source,NEW.event_id)
+    AND x->>'purpose'=NEW.purpose AND coalesce(x->>'status','')<>'retired'
+    AND x->>'coverage'=NEW.coverage_mode AND x->>'namespace'=NEW.namespace) THEN
+  RAISE EXCEPTION 'purpose % is not active with this coverage in the pinned policy', NEW.purpose;
+ END IF;
  RETURN NEW;
 END $$;
 CREATE TRIGGER current_decision BEFORE INSERT ON accounting_recognitions FOR EACH ROW EXECUTE FUNCTION osl_check_recognition();

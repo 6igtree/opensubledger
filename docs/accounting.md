@@ -51,7 +51,7 @@ PENDING はDBに判断がない状態です。Workflowの期限は7日です。�
 
 - entity と book ごとに科目表、認識方式、ルール全体をまとめて版管理します。version は正整数、effectiveFrom は適用初日の YYYY-MM-DD です。timezone（IANA名）と currency は帳簿ごとに固定で、変更できません。同一版の同一設定は再登録可能です。変更には版と適用初日の両方を進めます。判断済み（COMPLETED）の日付や締め月に遡及する版は拒否します。FAILED や HELD は版の登録を妨げません。
 - accounts は一意な code、表示名 name、種別 type（asset / liability / equity / revenue / expense）を持ちます。数字だけのコードは引用符で囲みます。
-- recognition は認識目的ごとの重複防止方式です。`coverage: item` はイベントの `coverage.items`（発行元をまたいで共有する明細キー）を、`coverage: scope` は `dimensions` の全値と `source_period` の月を登録します。登録後に方式・名前空間・次元は変更できません。
+- recognition は認識目的ごとの重複防止方式です。purpose は会計上の不変の識別子、name は変更できる表示名です。一度使った purpose は後の版から削除できず、`status: retired` で廃止します。廃止した目的は復活できず、ルールの対象にもできません。新しい目的が、使用済みの目的（廃止済みを含む）と namespace とイベント種別を共有すると、同じ対象を二重に認識しうるため登録を止めます。内容を確認したうえで `rules apply POLICY.yaml --acknowledge 新しい目的` と指定すると登録でき、確認した重複は版と一緒に記録されます。`coverage: item` はイベントの `coverage.items`（発行元をまたいで共有する明細キー）を、`coverage: scope` は `dimensions` の全値と `source_period` の月を登録します。登録後に方式・名前空間・次元は変更できません。
 - rules は id、event、purpose、任意の conditions、outcome、postings を持ちます。条件は attributes の文字列の完全一致です。同じ event と purpose に対する条件の重複は登録できません。`outcome: NO_POSTING_REQUIRED` は reason が必須で postings を持てません。
 - postings の amount はイベントの amounts の名前、party はイベントの parties の役割です。計算式や任意コードは実行しません。金額は帳簿通貨の精度で正の値に限ります。
 - 会計日は `occurred_at` を帳簿の timezone に変換した日付です。その日に有効な最も新しい版を選びます。法人内で、その版がイベント種別を扱う帳簿だけが判断します。扱う帳簿がなければ受付を拒否します。該当ルールなし・参照金額不足・貸借不一致・必要な対象範囲の欠落は登録しません。

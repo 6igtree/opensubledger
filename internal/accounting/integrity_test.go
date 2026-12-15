@@ -134,7 +134,7 @@ func TestCommitChecks(t *testing.T) {
 						return exec(`INSERT INTO journal_lines SELECT entry_id,8+line_no,entity,book,'revenue',side,1,field,NULL,NULL,NULL FROM journal_lines`)
 					}
 					return exec(`INSERT INTO accounting_recognitions(entity,book,source,event_id,ordinal,purpose,rule_id,coverage_mode,namespace,currency,amount)
- SELECT entity,book,source,event_id,1,'other',rule_id,coverage_mode,namespace,currency,amount FROM accounting_recognitions`)
+ SELECT entity,book,source,event_id,1,purpose,rule_id,coverage_mode,namespace,currency,amount FROM accounting_recognitions`)
 				case "decision_only", "no_posting_journal", "wrong_version":
 					outcome, plan, version := "RECOGNIZE", `[{"purpose":"service"}]`, 1
 					if scenario == "no_posting_journal" {
@@ -155,7 +155,7 @@ func TestCommitChecks(t *testing.T) {
 					}
 					if err == nil && scenario == "no_posting_journal" {
 						err = exec(`INSERT INTO accounting_recognitions(entity,book,source,event_id,ordinal,purpose,rule_id,coverage_mode,namespace,currency,amount)
- VALUES('services','primary','direct','x',0,'service','r','item','n','JPY',1)`)
+ VALUES('services','primary','direct','x',0,'service','r','item','services','JPY',1)`)
 					}
 					return err
 				case "over_allocation":

@@ -26,9 +26,10 @@ func TestOffline(t *testing.T) {
 		t.Fatal(buf.String(), err)
 	}
 	for _, args := range [][]string{{"rules", "apply", dir + "policy.yaml"}, {"rules", "x", dir + "policy.yaml"}, {"submit"}, {"post", dir + "delivery.json"},
-		{"retry", "demo", "primary", "dispatch", "e1"}, {"retry", "demo", "primary", "dispatch", "e1", "op", "2", "x"}} {
+		{"retry", "demo", "primary", "dispatch", "e1"}, {"retry", "demo", "primary", "dispatch", "e1", "op", "2", "x"},
+		{"rules", "apply", dir + "policy.yaml", "--acknowledge"}, {"rules", "validate", dir + "policy.yaml", "--acknowledge", "x"}} {
 		err := run(context.Background(), args, &buf)
-		if err == nil || !strings.HasPrefix(err.Error(), "usage") && args[0] != "rules" {
+		if err == nil || !strings.HasPrefix(err.Error(), "usage") && len(args) != 3 {
 			t.Fatal("accepted", args, err)
 		}
 	}

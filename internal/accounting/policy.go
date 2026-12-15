@@ -49,8 +49,14 @@ type CounterpartyRequirement struct {
 
 // Recognizing fixes how a purpose is protected against double recognition.
 // It cannot change once a version that declares it exists.
+// Recognizing declares how a purpose claims objects in the Registry.
+// Purpose is the immutable accounting identifier: once a version uses it,
+// later versions keep it, with the same coverage, or retire it. Name is a
+// display label and may change.
 type Recognizing struct {
 	Purpose    string   `yaml:"purpose" json:"purpose"`
+	Name       string   `yaml:"name" json:"name,omitempty"`
+	Status     string   `yaml:"status" json:"status,omitempty"`
 	Coverage   string   `yaml:"coverage" json:"coverage"`
 	Namespace  string   `yaml:"namespace" json:"namespace"`
 	Dimensions []string `yaml:"dimensions" json:"dimensions,omitempty"`
@@ -60,7 +66,19 @@ type Recognizing struct {
 const (
 	CoverageItem  = "item"
 	CoverageScope = "scope"
+
+	// PurposeRetired stops new recognitions for a purpose. Its Registry
+	// claims and history stay, and it cannot become active again.
+	PurposeRetired = "retired"
 )
+
+func (r Recognizing) retired() bool { return r.Status == PurposeRetired }
+
+// identity is what may never change for a used purpose.
+func (r Recognizing) identity() Recognizing {
+	r.Name, r.Status = "", ""
+	return r
+}
 
 type Rule struct {
 	ID         string            `yaml:"id" json:"id"`
@@ -133,6 +151,9 @@ func (p Policy) handles(eventType string) bool {
 func (r Recognizing) validate() error {
 	if !token.MatchString(r.Purpose) || !token.MatchString(r.Namespace) {
 		return fmt.Errorf("recognition %q: expected purpose and namespace", r.Purpose)
+	}
+	if r.Status != "" && r.Status != PurposeRetired {
+		return fmt.Errorf("recognition %s: status is empty or %s", r.Purpose, PurposeRetired)
 	}
 	switch r.Coverage {
 	case CoverageItem:
@@ -223,6 +244,9 @@ func (p Policy) Validate() error {
 		}
 		if !purposes[r.Purpose] {
 			return fmt.Errorf("%s: purpose %s has no recognition coverage", r.ID, r.Purpose)
+		}
+		if c, _ := p.recognizing(r.Purpose); c.retired() {
+			return fmt.Errorf("%s: purpose %s is retired", r.ID, r.Purpose)
 		}
 		var debit, credit bool
 		tracked := map[string]bool{}

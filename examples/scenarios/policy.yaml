@@ -19,13 +19,13 @@ accounts:
   - {code: bank, name: 普通預金, type: asset}
   - {code: tax_received, name: 仮受消費税等, type: liability}
 recognition:
-  - {purpose: sales, coverage: item, namespace: deliveries}
-  - {purpose: subcontracting, coverage: item, namespace: deliveries}
-  - {purpose: campaign_rebate, coverage: scope, namespace: campaign_awards, dimensions: [beneficiary, campaign_id], period: month}
-  - {purpose: agency_sale, coverage: item, namespace: orders}
-  - {purpose: collection, coverage: item, namespace: bank}
-  - {purpose: sales_adjustment, coverage: item, namespace: adjustments}
-  - {purpose: invoiced_sales, coverage: item, namespace: invoices}
+  - {purpose: sales, name: 売上, coverage: item, namespace: deliveries}
+  - {purpose: subcontracting, name: 外注費, coverage: item, namespace: deliveries}
+  - {purpose: campaign_rebate, name: キャンペーン還元金, coverage: scope, namespace: campaign_awards, dimensions: [beneficiary, campaign_id], period: month}
+  - {purpose: agency_sale, name: 代理販売, coverage: item, namespace: orders}
+  - {purpose: collection, name: 回収, coverage: item, namespace: bank}
+  - {purpose: sales_adjustment, name: 売上調整, coverage: item, namespace: adjustments}
+  - {purpose: invoiced_sales, name: 請求売上, coverage: item, namespace: invoices}
 rules:
   - id: delivery-sales
     event: delivery.completed

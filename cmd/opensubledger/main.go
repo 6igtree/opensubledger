@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"strconv"
+	"strings"
 
 	"github.com/6igtree/opensubledger/internal/accounting"
 	"github.com/6igtree/opensubledger/internal/closing"
@@ -21,7 +22,8 @@ import (
 const usage = `opensubledger init
 opensubledger parties apply DIRECTORY.yaml
 opensubledger party-code ENTITY PARTY ROLE SYSTEM
-opensubledger rules validate|apply POLICY.yaml
+opensubledger rules validate POLICY.yaml
+opensubledger rules apply POLICY.yaml [--acknowledge PURPOSE[,PURPOSE...]]
 opensubledger preview POLICY.yaml EVENT.json
 opensubledger submit EVENTS.json|EVENTS.jsonl
 opensubledger show ENTITY SOURCE EVENT_ID
@@ -46,7 +48,9 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 		return err
 	}
 	op := args[0]
-	if n, ok := arity[op]; !ok || len(args) != n && !(op == "retry" && len(args) == n+1) || op == "rules" && args[1] != "validate" && args[1] != "apply" || op == "parties" && args[1] != "apply" {
+	n, ok := arity[op]
+	optional := op == "retry" && len(args) == n+1 || op == "rules" && len(args) == n+2 && args[1] == "apply" && args[3] == "--acknowledge"
+	if !ok || len(args) != n && !optional || op == "rules" && args[1] != "validate" && args[1] != "apply" || op == "parties" && args[1] != "apply" {
 		return fmt.Errorf("usage: %s", usage)
 	}
 	out := json.NewEncoder(w)
@@ -119,7 +123,12 @@ func execute(ctx context.Context, db accounting.DB, args []string, w io.Writer) 
 		if err != nil {
 			return nil, err
 		}
-		return nil, accounting.Apply(ctx, db, p)
+		// New purposes that overlap used ones must be named after review.
+		var acknowledge []string
+		if len(args) == 5 {
+			acknowledge = strings.Split(args[4], ",")
+		}
+		return nil, accounting.Apply(ctx, db, p, acknowledge...)
 	case "parties":
 		data, err := os.ReadFile(args[2])
 		if err != nil {
