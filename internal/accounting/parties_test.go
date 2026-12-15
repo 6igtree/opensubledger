@@ -19,12 +19,21 @@ func TestPartyLedger(t *testing.T) {
 	must(err)
 	must(Apply(ctx, c, p))
 	delivery, err := DecodeEvent(itemFile(t, "delivery.json"))
+	setParty := func(role, id string) {
+		parties := []PartyRole{}
+		for _, x := range delivery.Parties {
+			if x.Role != role {
+				parties = append(parties, x)
+			}
+		}
+		delivery.Parties = append(parties, PartyRole{role, id})
+	}
 	must(err)
-	if _, err = Post(ctx, c, delivery); err == nil {
+	if _, err = post(ctx, c, delivery); err == nil {
 		t.Fatal("posted unregistered party")
 	}
 	must(ImportParties(ctx, c, bytes.Replace(data, []byte("entity: example"), []byte("entity: other"), 1)))
-	if _, err = Post(ctx, c, delivery); err == nil {
+	if _, err = post(ctx, c, delivery); err == nil {
 		t.Fatal("cross-entity party")
 	}
 	must(ImportParties(ctx, c, data))
@@ -34,18 +43,18 @@ func TestPartyLedger(t *testing.T) {
 			t.Fatal(change)
 		}
 	}
-	delivery.Attributes["customer"] = "carrier:1"
-	if _, err = Post(ctx, c, delivery); err == nil {
+	setParty("customer", "carrier:1")
+	if _, err = post(ctx, c, delivery); err == nil {
 		t.Fatal("supplier used as customer")
 	}
-	delivery.Attributes["customer"] = "buyer:1"
-	_, err = Post(ctx, c, delivery)
+	setParty("customer", "buyer:1")
+	_, err = post(ctx, c, delivery)
 	must(err)
 	must(closeForTest(ctx, c, p.Entity, p.Book, "2026-12"))
 	for _, file := range []string{"receipt.json", "payment.json"} {
 		e, err := DecodeEvent(itemFile(t, file))
 		must(err)
-		_, err = Post(ctx, c, e)
+		_, err = post(ctx, c, e)
 		must(err)
 	}
 	r, err := PartyBalances(ctx, c, p.Entity, p.Book, "2026-12")
@@ -58,9 +67,9 @@ func TestPartyLedger(t *testing.T) {
 	if r.Closed || len(r.Rows) != 1 || r.Rows[0].Remaining != "8000" {
 		t.Fatal(r)
 	}
-	delivery.Date, delivery.ID, delivery.Subject = "2027-01-31", "delivery-2", "order:2"
-	delivery.Attributes["supplier"] = "buyer:1"
-	_, err = Post(ctx, c, delivery)
+	delivery.OccurredAt, delivery.ID, delivery.Coverage = "2027-01-31T10:00:00+09:00", "delivery-2", &Coverage{Items: []string{"order:2"}}
+	setParty("supplier", "buyer:1")
+	_, err = post(ctx, c, delivery)
 	must(err)
 	r, err = PartyBalances(ctx, c, p.Entity, p.Book, "2027-01")
 	must(err)

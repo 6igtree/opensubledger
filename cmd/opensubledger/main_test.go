@@ -20,11 +20,13 @@ func TestOffline(t *testing.T) {
 	if err := run(context.Background(), []string{"preview", dir + "policy.yaml", dir + "marketplace.json"}, &buf); err != nil {
 		t.Fatal(err)
 	}
-	var r accounting.Result
-	if err := json.Unmarshal(buf.Bytes(), &r); err != nil || r.Version != 1 || len(r.Entries) != 1 || len(r.Entries[0].Postings) != 3 {
+	var r accounting.Decision
+	if err := json.Unmarshal(buf.Bytes(), &r); err != nil || r.PolicyVersion != 1 || len(r.Recognitions) != 1 || len(r.Recognitions[0].Lines) != 3 {
 		t.Fatal(buf.String(), err)
 	}
-	if err := run(context.Background(), []string{"rules", "apply", dir + "policy.yaml"}, &buf); err == nil {
-		t.Fatal("applied offline")
+	for _, args := range [][]string{{"rules", "apply", dir + "policy.yaml"}, {"rules", "x", dir + "policy.yaml"}, {"submit"}, {"post", dir + "delivery.json"}} {
+		if err := run(context.Background(), args, &buf); err == nil {
+			t.Fatal("accepted", args)
+		}
 	}
 }

@@ -15,7 +15,7 @@ func TestPatternGallery(t *testing.T) {
 	}
 	for _, g := range d.Groups {
 		for _, delivery := range g.Events {
-			if g.Totals[1] == 0 && len(delivery.Entries) != 1 {
+			if g.Totals[1] == 0 && len(delivery.Decision.Recognitions) != 1 {
 				t.Fatal("employee cost posted", g.Key)
 			}
 		}

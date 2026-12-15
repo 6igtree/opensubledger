@@ -1,0 +1,214 @@
+package accounting
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/6igtree/opensubledger/internal/money"
+)
+
+// Decision is one book's judgement about one event, with the versions that
+// produced it. A NO_POSTING_REQUIRED decision has no recognitions.
+type Decision struct {
+	Outcome        string        `json:"outcome"`
+	PolicyVersion  int           `json:"policy_version"`
+	Evaluator      string        `json:"evaluator"`
+	AccountingDate string        `json:"accounting_date"`
+	Rule           string        `json:"rule,omitempty"`
+	Reason         string        `json:"reason,omitempty"`
+	Recognitions   []Recognition `json:"recognitions"`
+}
+
+// Recognition fixes what was recognized, for which purpose and amount. Its
+// journal entry is balanced and the amount counts one side only.
+type Recognition struct {
+	Purpose  string        `json:"purpose"`
+	Rule     string        `json:"rule"`
+	Currency string        `json:"currency"`
+	Coverage Covered       `json:"coverage"`
+	Amount   string        `json:"amount"`
+	Lines    []JournalLine `json:"lines"`
+}
+
+// Covered lists the registry keys a recognition claims within its purpose.
+type Covered struct {
+	Mode      string   `json:"mode"`
+	Namespace string   `json:"namespace"`
+	Keys      []string `json:"keys"`
+	Count     int64    `json:"count,omitempty"`
+	Total     string   `json:"total,omitempty"`
+}
+
+type JournalLine struct {
+	Account     string            `json:"account"`
+	Side        string            `json:"side"`
+	Amount      string            `json:"amount"`
+	Field       string            `json:"field"`
+	Party       string            `json:"party,omitempty"`
+	Item        string            `json:"item,omitempty"`
+	Allocations []Allocation      `json:"allocations,omitempty"`
+	Dimensions  map[string]string `json:"dimensions,omitempty"`
+}
+
+// AccountingDate is the book-local calendar date of the occurrence.
+func (p Policy) AccountingDate(e Event) (string, error) {
+	loc, err := p.location()
+	if err != nil {
+		return "", err
+	}
+	t, err := parseInstant(e.OccurredAt)
+	if err != nil {
+		return "", err
+	}
+	return t.In(loc).Format(time.DateOnly), nil
+}
+
+// Evaluate is pure: it reads no database state and performs no writes.
+func (p Policy) Evaluate(e Event) (Decision, error) {
+	if err := p.Validate(); err != nil {
+		return Decision{}, err
+	}
+	if err := e.Validate(); err != nil {
+		return Decision{}, err
+	}
+	date, err := p.AccountingDate(e)
+	if err != nil {
+		return Decision{}, err
+	}
+	if p.Entity != e.Entity || p.EffectiveFrom > date {
+		return Decision{}, fmt.Errorf("policy does not cover this entity or date")
+	}
+	if e.Currency != "" && e.Currency != p.Currency {
+		return Decision{}, fmt.Errorf("book currency is %s, event uses %s", p.Currency, e.Currency)
+	}
+	cur, _ := money.Lookup(p.Currency)
+	out := Decision{Outcome: OutcomeRecognize, PolicyVersion: p.Version, Evaluator: Evaluator, AccountingDate: date, Recognitions: []Recognition{}}
+	settled := false
+rules:
+	for _, r := range p.Rules {
+		if r.Event != e.Type {
+			continue
+		}
+		for key, value := range r.Conditions {
+			if e.Attributes[key] != value {
+				continue rules
+			}
+		}
+		if r.Outcome == OutcomeNoPosting {
+			if e.Allocations != nil {
+				return Decision{}, fmt.Errorf("%s cannot consume allocations", OutcomeNoPosting)
+			}
+			out.Outcome, out.Rule, out.Reason = OutcomeNoPosting, r.ID, r.Reason
+			return out, nil
+		}
+		rp, _ := p.recognizing(r.Purpose)
+		covered, err := p.cover(rp, e)
+		if err != nil {
+			return Decision{}, fmt.Errorf("%s: %w", r.ID, err)
+		}
+		rec := Recognition{Purpose: r.Purpose, Rule: r.ID, Currency: p.Currency, Coverage: covered}
+		sums := map[string]money.Amount{"debit": {Currency: cur.Code}, "credit": {Currency: cur.Code}}
+		for _, l := range r.Postings {
+			fact, ok := e.Amounts[l.Amount]
+			if !ok {
+				return Decision{}, fmt.Errorf("%s: missing amount %s", r.ID, l.Amount)
+			}
+			n, err := money.Parse(cur, fact.Value)
+			if err != nil || n.Minor == 0 {
+				return Decision{}, fmt.Errorf("%s: amount %s must be positive", r.ID, l.Amount)
+			}
+			if sums[l.Side], err = money.Add(sums[l.Side], n); err != nil {
+				return Decision{}, fmt.Errorf("%s: %w", r.ID, err)
+			}
+			line := JournalLine{Account: l.Account, Side: l.Side, Amount: n.String(), Field: l.Amount, Item: l.Item, Dimensions: e.Dimensions}
+			if l.Party != "" {
+				if line.Party = e.party(l.Party); line.Party == "" {
+					return Decision{}, fmt.Errorf("%s: missing party role %s", r.ID, l.Party)
+				}
+			}
+			if l.Item == "settle" {
+				if settled {
+					return Decision{}, fmt.Errorf("multiple settlement lines for one event")
+				}
+				if err := allocate(cur, e.Allocations, n); err != nil {
+					return Decision{}, err
+				}
+				line.Allocations, settled = e.Allocations, true
+			}
+			rec.Lines = append(rec.Lines, line)
+		}
+		if sums["debit"] != sums["credit"] {
+			return Decision{}, fmt.Errorf("%s: unbalanced journal", r.ID)
+		}
+		rec.Amount = sums["debit"].String()
+		out.Recognitions = append(out.Recognitions, rec)
+	}
+	if len(out.Recognitions) == 0 {
+		return Decision{}, fmt.Errorf("no matching rule for %s", e.Type)
+	}
+	if !settled && e.Allocations != nil {
+		return Decision{}, fmt.Errorf("allocations without settlement")
+	}
+	return out, nil
+}
+
+// cover derives registry keys from the event's declared coverage. Scope keys
+// are the full set of dimension values plus the calendar month in the book's
+// timezone, so batch IDs, accounting dates and versions never change them.
+func (p Policy) cover(rp Recognizing, e Event) (Covered, error) {
+	c := Covered{Mode: rp.Coverage, Namespace: rp.Namespace}
+	if e.Coverage == nil {
+		return c, fmt.Errorf("purpose %s requires coverage", rp.Purpose)
+	}
+	if rp.Coverage == CoverageItem {
+		if len(e.Coverage.Items) == 0 {
+			return c, fmt.Errorf("purpose %s requires coverage items", rp.Purpose)
+		}
+		c.Keys = slices.Sorted(slices.Values(e.Coverage.Items))
+		return c, nil
+	}
+	scope := e.Coverage.Scope
+	if len(scope) != len(rp.Dimensions) || e.SourcePeriod == nil {
+		return c, fmt.Errorf("purpose %s requires scope %v and source_period", rp.Purpose, rp.Dimensions)
+	}
+	loc, _ := p.location()
+	from, _ := parseInstant(e.SourcePeriod.From)
+	to, _ := parseInstant(e.SourcePeriod.To)
+	from, to = from.In(loc), to.In(loc)
+	start := time.Date(from.Year(), from.Month(), 1, 0, 0, 0, 0, loc)
+	if !from.Equal(start) || !to.Equal(start.AddDate(0, 1, 0)) {
+		return c, fmt.Errorf("source_period must be one whole month in %s", p.Timezone)
+	}
+	parts := make([]string, 0, len(rp.Dimensions)+1)
+	for _, d := range rp.Dimensions {
+		v, ok := scope[d]
+		if !ok {
+			return c, fmt.Errorf("purpose %s: missing scope dimension %s", rp.Purpose, d)
+		}
+		parts = append(parts, d+"="+v)
+	}
+	parts = append(parts, "period="+start.Format("2006-01"))
+	cur, _ := money.Lookup(p.Currency)
+	total, _ := money.Parse(cur, e.Coverage.Total)
+	c.Keys, c.Count, c.Total = []string{strings.Join(parts, "|")}, e.Coverage.Count, total.String()
+	return c, nil
+}
+
+func allocate(cur money.Currency, parts []Allocation, line money.Amount) error {
+	sum := money.Amount{Currency: cur.Code}
+	for _, a := range parts {
+		n, err := money.Parse(cur, a.Amount)
+		if err == nil {
+			sum, err = money.Add(sum, n)
+		}
+		if err != nil {
+			return fmt.Errorf("invalid allocation for %s/%s", a.Item, a.Purpose)
+		}
+	}
+	if sum != line {
+		return fmt.Errorf("allocations total %s, settlement line is %s", sum, line)
+	}
+	return nil
+}

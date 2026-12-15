@@ -2,12 +2,19 @@ entity: example
 book: operations
 version: 1
 effectiveFrom: "2026-01-01"
+timezone: Asia/Tokyo
+currency: JPY
 accounts:
   - {code: ar, name: 売掛金, type: asset}
   - {code: ap, name: 未払金, type: liability}
   - {code: revenue, name: 役務売上, type: revenue}
   - {code: expense, name: 外注費, type: expense}
   - {code: bank, name: 普通預金, type: asset}
+recognition:
+  - {purpose: service, coverage: item, namespace: orders}
+  - {purpose: outsourcing, coverage: item, namespace: orders}
+  - {purpose: collection, coverage: item, namespace: bank}
+  - {purpose: payment, coverage: item, namespace: bank}
 rules:
   - id: revenue
     event: delivery.completed

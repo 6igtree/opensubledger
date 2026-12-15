@@ -1,5 +1,11 @@
 {
-  "entity":"demo", "book":"primary", "source":"projects", "id":"e3",
-  "type":"consulting.accepted", "subject":"project:789",
-  "date":"2026-12-16", "currency":"JPY", "amounts":{"fee":75000}
+  "schema": "opensubledger.accounting-event.v1",
+  "entity": "demo",
+  "source": "projects",
+  "id": "e3",
+  "type": "consulting.accepted",
+  "occurred_at": "2026-12-16T10:00:00+09:00",
+  "currency": "JPY",
+  "amounts": {"fee": {"value": "75000"}},
+  "coverage": {"items": ["project:789"]}
 }

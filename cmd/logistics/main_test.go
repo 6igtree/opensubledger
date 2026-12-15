@@ -149,9 +149,9 @@ func testTrace(t *testing.T, ctx context.Context, c *pgx.Conn) {
 	must(err)
 	must(accounting.Apply(ctx, c, p))
 	for _, f := range []string{"service.jsonl", "collection.jsonl"} {
-		events, err := accounting.DecodeBatch(bytes.NewReader(read(f)))
+		raws, err := accounting.SplitEvents(read(f))
 		must(err)
-		_, err = accounting.PostBatch(ctx, c, events)
+		_, err = accounting.Submit(ctx, c, raws...)
 		must(err)
 	}
 	for _, tc := range []struct {

@@ -1,6 +1,6 @@
 # 0004 認識対象の重複を防ぎ、訂正を追記する
 
-2026-12-16 採用。議論中の公開契約と内部モデルを区別する。[0003](0003-accounting-events.md) の会計イベントと判断の境界を具体化する。以下は目標仕様で、現行CLIの入力形式は [会計コアの手順](../accounting.md) を参照。
+2026-12-16 採用。[0003](0003-accounting-events.md) の会計イベントと判断の境界を具体化する。Phase 1 で Registry、item・scope 方式、保留までを実装した。訂正の強制参照と分割認識は Phase 2。
 
 ## 誰が何を決めるか
 
@@ -13,19 +13,12 @@
 
 ## 認識ポリシー
 
-初期仕様は法人・帳簿・認識目的ごとに一方式とする。以下は設定案。既存の仕訳ルールとは独立して版管理する。
+法人・帳簿・認識目的ごとに一方式とする。方針の `recognition` に記述し、方針と同じ版で管理する。月の境界は帳簿の `timezone` で決める。
 
 ```yaml
-recognition_policies:
-  - purpose: sales
-    coverage_mode: item
-    namespace: fulfillment
-  - purpose: campaign_rebate
-    coverage_mode: scope
-    namespace: campaign_awards
-    scope_dimensions: [beneficiary, campaign_id, source_period]
-    period_grain: month
-    timezone: Asia/Tokyo
+recognition:
+  - {purpose: sales, coverage: item, namespace: fulfillment}
+  - {purpose: campaign_rebate, coverage: scope, namespace: campaign_awards, dimensions: [beneficiary, campaign_id], period: month}
 ```
 
 方式はデータの送り方と独立している。item 方式でも対象明細キーが全件そろえば複数件を一括認識できる。scope 方式は排他的に区切れる範囲を一括認識する。同じ目的で個別計上と範囲計上を併用する設定は初期仕様では拒否する。
@@ -37,7 +30,7 @@ recognition_policies:
 
 対象期間は集計元の事実に固定する。例えば12月分の還元金を1月に調整しても対象は12月のまま。会計日、受信日、バッチID、ポリシー版を変えても別の対象にはならない。月の境界は指定タイムゾーンで月初以上・翌月初未満とする。scope 方式で保証できるのは契約した範囲の一意性まで。上流で別の範囲に同じ明細を混入させた誤りには、上流との照合が必要になる。
 
-既存の対象に対する方式、名前空間、粒度、軸の変更や目的の付け替えは通常の版更新で許可しない。切替には新旧範囲の非重複の検証、旧明細との突合、承認済みの移行が必要。既存の subject と purpose だけで範囲を復元できないときは自動移行しない。
+既存の目的に対する方式、名前空間、粒度、軸の変更は通常の版更新で許可しない（登録時に拒否する）。切替が必要なら新しい目的を定義し、新旧範囲の非重複を確認して承認する。
 
 ## 判定と永続化
 
@@ -49,17 +42,10 @@ recognition_policies:
 
 ## 処理状態と判断結果
 
-処理状態は RECEIVED、VALIDATING、EVALUATING、WAITING_DEPENDENCY、PENDING_APPROVAL、HELD、COMPLETED、FAILED。HELD は部分重複や締め済み期間など、人の確認が必要な状態。判断結果は RECOGNIZE、NO_POSTING_REQUIRED、DEFER、REJECT。判断前は未設定とする。技術障害で REJECT を生成しない。
+処理状態は RECEIVED、VALIDATING、EVALUATING、WAITING_DEPENDENCY、PENDING_APPROVAL、HELD、COMPLETED、FAILED。HELD は部分重複や締め済み期間など、人の確認が必要な状態。判断結果は RECOGNIZE、NO_POSTING_REQUIRED、DEFER、REJECT。判断前は未設定とする。技術障害で REJECT を生成しない。現行の同期処理が永続化するのは COMPLETED と HELD、判断は RECOGNIZE と NO_POSTING_REQUIRED のみ。入力・設定の誤りは記録せず受付全体を拒否する。DEFER、REJECT、待機・承認の状態は、それを使う機能と同時に Phase 2 以降で追加する。
 
 DEFER は将来の認識を決めた判断であり、予定の永続化までを完了条件とする。締め前と確定直前に対象期間の未処理・保留・未承認・未解決の失敗・期日到来済み未実行予定を確認する。正常な未回収債権や将来期の予定は締めを妨げない。締め後の遅着は元の対象期間を残して保留する。
 
-## 最初の受入シナリオ
+## 受入シナリオ
 
-| ケース | 検証する結果 | 現行コアとの差 |
-|---|---|---|
-| 配送完了 | 個別売上20,000円を一度だけ認識。請求通知で再計上しない | 初回仕訳あり。別経路との対象照合が必要 |
-| 月次還元金 | 1万件・100万円の範囲を一度だけ認識。同じ範囲の別バッチ、同じ目的の個別入力は保留 | scope の登録・照合が必要 |
-| 決済失敗 | 認識済み売掛金10,000円を維持し、失敗理由を追跡 | [現行テスト](../../internal/accounting/batch_test.go) で仕訳不要を検証 |
-| 請求減額 | 100,000円から80,000円へ。訂正の再送でも残額は同じ | 汎用の訂正履歴が必要 |
-| 部分入金 | 20,000円に12,000円を配賦し、残額8,000円。取引先違いを拒否 | [現行テスト](../../internal/accounting/report_test.go) で部分消込を検証 |
-| 締め後の遅着 | 元の締め結果を保ち、遅着の理由と判断を追跡 | [遅着の保存と照会](../../internal/accounting/held.go)に対応。解決履歴と承認付き訂正が必要 |
+[8つのユースケース](../../examples/scenarios/README.md)を [TestScenarios](../../internal/accounting/scenario_test.go) で、部分重複・範囲・並行登録を [受入テスト](../acceptance.md) で検証する。訂正は Phase 1 では原認識への参照と新しい認識の追記まで。原認識の残額を超える取消の拒否や承認は Phase 2。

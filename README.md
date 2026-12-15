@@ -11,7 +11,7 @@ The accounting infrastructure between your product and your ERP.
 
 OpenSubledger is a self-hosted accounting infrastructure project that aims to turn economic events into consistent, traceable, auditable accounting records. We plan to release it as open source once the license is finalized.
 
-**Project status: early developer preview.** Implemented features include YAML accounting policies, JPY journal posting to PostgreSQL, open-item allocations, transaction tracing, and month locking through Temporal. Review the [roadmap](ROADMAP.md) for planned work. The project is not ready for production.
+**Project status: early developer preview.** Implemented features include a public [Accounting Event Schema v1](spec/accounting-event.v1.schema.json), versioned YAML accounting policies, per-book decisions and recognitions with a duplicate-recognition registry, normalized JPY journals in PostgreSQL, open-item allocations, transaction tracing, and month locking through Temporal. Until the first release, schemas and commands change without migrations. Review the [roadmap](ROADMAP.md) for planned work. The project is not ready for production.
 
 **Design principle** — Keep the core independent of the business model. Account for when, how much and why each entry was recorded. The [design principles](VISION.md), [accounting event model](DOMAIN.md) and [recognition policy](docs/adr/0004-recognition-policy.md) describe the intended design. The [implementation review](ARCHITECTURE.md) tracks current coverage in Japanese.
 
@@ -33,13 +33,13 @@ docker compose run --rm core preview examples/accounting/policy.yaml examples/ac
 
 Compare [logistics](http://127.0.0.1:8096/patterns) and [marketplace](http://127.0.0.1:8096/marketplace) previews. [Dashboard settings (日本語)](docs/dashboard.md) define groups and displayed fields independently of accounting policies.
 
-Preview evaluates the policy without writing to the ledger. To store the policy, post a delivery, and check the result, use the sample book below.
+Preview evaluates the policy without writing to the ledger. To store the policy, submit a delivery, and check the result, use the sample book below.
 
 ```sh
 docker compose run --rm core init
 docker compose run --rm core rules apply examples/accounting/policy.yaml
-docker compose run --rm core post examples/accounting/delivery.json
-docker compose run --rm core show demo primary dispatch e1
+docker compose run --rm core submit examples/accounting/delivery.json
+docker compose run --rm core show demo dispatch e1
 docker compose run --rm core replay demo primary dispatch e1
 ```
 
@@ -57,7 +57,7 @@ docker compose run --rm core review RUN_ID
 
 Use `reject RUN_ID reviewer1` to send the request back. Submission is asynchronous. Only `CLOSED` confirms the lock. A change during review yields `STALE` and requires a new request. Reviewer IDs are self-reported in this demo. The checks cover internal journal coverage and balance. Upstream completeness and access controls remain pending.
 
-Close consecutive months starting no later than the earliest recorded event. The worker checks each month's journals against the entries expected at posting time. New arrivals dated through the last close return `HELD` without changing balances. Inspect them with `docker compose run --rm core held demo primary 2026-12`. Upgrade the CLI and worker together and rerun `core init` before use. See the [upgrade notes](docs/accounting.md).
+Close consecutive months starting no later than the earliest decision. The database and the worker check each month's journals against the entries frozen with each decision. Events that happened on or before the last closed month, or that cover an object already recognized, return `HELD` without changing balances. Inspect them with `docker compose run --rm core held demo primary 2026-12`. Before the first release there are no database migrations: after pulling schema changes, recreate the development database with `docker compose down -v`. See the [CLI guide](docs/accounting.md).
 
 Reopening is currently unsupported. Follow the workflow in the [Temporal UI](http://127.0.0.1:8233/). Stop the services with `docker compose down`. Named volumes retain data.
 
@@ -65,7 +65,7 @@ Use synthetic data only. The local development services use development credenti
 
 ### Track outstanding balances
 
-The [open items walkthrough](examples/open-items/README.md) shows how a JPY 20,000 receivable becomes JPY 8,000 after a partial payment. Use `core balances ENTITY BOOK YYYY-MM` to inspect month-end balances and `core journal ENTITY BOOK YYYY-MM` to export journal lines. Run `core init` after upgrading the CLI and worker to install the reporting schema.
+The [open items walkthrough](examples/open-items/README.md) shows how a JPY 20,000 receivable becomes JPY 8,000 after a partial payment. Use `core balances ENTITY BOOK YYYY-MM` to inspect month-end balances and `core journal ENTITY BOOK YYYY-MM` to export journal lines.
 
 ### Who owes whom?
 
@@ -76,9 +76,9 @@ Use a fresh demo book for the strict policy. It is an alternative to the open it
 ```sh
 docker compose run --rm core parties apply examples/open-items/parties.yaml
 docker compose run --rm core rules apply examples/open-items/strict.yaml
-docker compose run --rm core post examples/open-items/delivery.json
-docker compose run --rm core post examples/open-items/payment.json
-docker compose run --rm core post examples/open-items/receipt.json
+docker compose run --rm core submit examples/open-items/delivery.json
+docker compose run --rm core submit examples/open-items/payment.json
+docker compose run --rm core submit examples/open-items/receipt.json
 docker compose run --rm core party-balances example operations 2027-01
 docker compose run --rm core party-code example buyer:1 customer erp-demo
 ```
@@ -88,6 +88,10 @@ The remaining receivable is JPY 8,000. The external customer code is `00101`. Ma
 ### Follow a transaction across systems
 
 The [payment events demo](examples/payment-events/README.md) follows a service through failed collection, successful capture and a bank deposit. The read-only [transaction history](http://127.0.0.1:8096/trace) shows why an event produced no entry. Payment execution and retries belong to an external system such as the proposed OpenPayment. OpenSubledger can run independently.
+
+## One schema, eight use cases
+
+Upstream systems send facts, never accounts or journals: [Accounting Event Schema v1](spec/accounting-event.v1.schema.json) carries occurrence time, decimal amounts, externally calculated taxes, party roles, coverage keys or scopes, allocations and references. Each book decides the accounting date, purpose, recognition and journal from its own policy. The [scenario walkthrough (日本語)](examples/scenarios/README.md) runs a delivery, a monthly campaign rebate, a marketplace order, a failed payment, a partial payment, a correction, a late event after close and an externally taxed invoice through one book.
 
 ## One core, different business models
 

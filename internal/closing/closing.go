@@ -15,7 +15,7 @@ import (
 	"go.temporal.io/sdk/workflow"
 )
 
-const Queue = "opensubledger-closing-v2"
+const Queue = "opensubledger-closing"
 const ActivityName = "PrepareClose"
 const DecisionName = "DecideClose"
 const Signal = "close-decision"

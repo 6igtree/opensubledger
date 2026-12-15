@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -16,10 +15,12 @@ import (
 var ErrReconcile = errors.New("journal coverage or balance mismatch")
 
 type Review struct {
-	Events    int64  `json:"events_to_date"`
+	Decisions int64  `json:"decisions_to_date"`
 	NoPosting int64  `json:"no_posting_to_date"`
-	Debit     string `json:"debit_jpy"`
-	Credit    string `json:"credit_jpy"`
+	Held      int64  `json:"held_in_period"`
+	Currency  string `json:"currency"`
+	Debit     string `json:"debit"`
+	Credit    string `json:"credit"`
 	OpenItems int    `json:"open_items"`
 	Digest    string `json:"digest"`
 }
@@ -32,37 +33,9 @@ type candidate struct {
 
 var ErrPeriodOrder = errors.New("close months in sequence from the first activity, check for gaps in existing closes")
 
-// Re-evaluate only decisions written before expected_entries existed.
-func checkLegacy(ctx context.Context, tx pgx.Tx, entity, book string, date time.Time) error {
-	rows, err := tx.Query(ctx, `SELECT e.payload,e.version,e.action,e.decision_rule,e.reason,p.definition,
- coalesce(jsonb_agg(jsonb_build_object('rule',j.rule_id,'purpose',j.purpose,'postings',j.postings)
- ORDER BY j.ordinal) FILTER (WHERE j.ordinal IS NOT NULL),'[]'::jsonb),
- coalesce(min(j.ordinal)=0 AND max(j.ordinal)=count(j.ordinal)-1,true)
- FROM accounting_events e JOIN accounting_policies p USING(entity,book,version)
- LEFT JOIN journal_entries j ON (j.entity,j.book,j.source,j.event_id)=(e.entity,e.book,e.source,e.event_id)
- WHERE e.entity=$1 AND e.book=$2 AND e.accounting_date >= $3 AND e.accounting_date < $4 AND e.expected_entries IS NULL
- GROUP BY e.entity,e.book,e.source,e.event_id,p.entity,p.book,p.version`, entity, book, date, date.AddDate(0, 1, 0))
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var actual Result
-		var p Policy
-		var contiguous bool
-		if err = rows.Scan(&actual.Event, &actual.Version, &actual.Action, &actual.DecisionRule, &actual.Reason, &p, &actual.Entries, &contiguous); err != nil {
-			return err
-		}
-		want, err := p.Evaluate(actual.Event)
-		if err != nil || !contiguous || !reflect.DeepEqual(want, actual) {
-			return ErrReconcile
-		}
-	}
-	return rows.Err()
-}
-
-// Prior months are sealed. Compare this month's complete ordered journal plans
-// with actual postings, including all dimensions and allocations.
+// Prior months are sealed. Re-check that this month's journals equal the
+// plans frozen with their decisions and that both sides agree, independently
+// of the commit-time checks.
 func reconcile(ctx context.Context, tx pgx.Tx, entity, book string, date time.Time) (*candidate, error) {
 	x := new(candidate)
 	var allowed bool
@@ -72,28 +45,26 @@ func reconcile(ctx context.Context, tx pgx.Tx, entity, book string, date time.Ti
 	if !allowed {
 		return nil, ErrPeriodOrder
 	}
-	if err := checkLegacy(ctx, tx, entity, book, date); err != nil {
-		return nil, err
-	}
-	var missing bool
-	err := tx.QueryRow(ctx, `SELECT count(*),count(*) FILTER(WHERE action='NO_POSTING'),
- EXISTS(SELECT FROM accounting_events e WHERE e.entity=$1 AND e.book=$2 AND e.accounting_date >= $3
- AND e.accounting_date < $4 AND e.expected_entries IS NOT NULL AND (
- (e.action='POST') <> (jsonb_array_length(e.expected_entries)>0)
- OR (SELECT count(*) <> jsonb_array_length(e.expected_entries)
- OR bool_or(j.ordinal<0 OR e.expected_entries->j.ordinal IS DISTINCT FROM
- jsonb_build_object('rule',j.rule_id,'purpose',j.purpose,'postings',j.postings))
- FROM journal_entries j WHERE (j.entity,j.book,j.source,j.event_id)=(e.entity,e.book,e.source,e.event_id))))
- FROM accounting_events WHERE entity=$1 AND book=$2 AND accounting_date<$4`, entity, book, date, date.AddDate(0, 1, 0)).Scan(&x.Events, &x.NoPosting, &missing)
+	end := date.AddDate(0, 1, 0)
+	var mismatch bool
+	err := tx.QueryRow(ctx, `SELECT count(*),count(*) FILTER (WHERE outcome='NO_POSTING_REQUIRED'),
+ coalesce(bool_or(accounting_date>=$3 AND NOT osl_decision_matches(entity,book,source,event_id)),false),
+ (SELECT count(*) FROM event_processing WHERE entity=$1 AND book=$2 AND status='HELD' AND accounting_date>=$3 AND accounting_date<$4)
+ FROM accounting_decisions WHERE entity=$1 AND book=$2 AND accounting_date<$4`, entity, book, date, end).Scan(&x.Decisions, &x.NoPosting, &mismatch, &x.Held)
 	if err != nil {
 		return nil, err
 	}
-	err = tx.QueryRow(ctx, `SELECT coalesce(sum(yen) FILTER(WHERE side='debit'),0)::text,coalesce(sum(yen) FILTER(WHERE side='credit'),0)::text
- FROM osl_lines WHERE entity=$1 AND book=$2 AND accounting_date >= $3 AND accounting_date < $4`, entity, book, date, date.AddDate(0, 1, 0)).Scan(&x.Debit, &x.Credit)
+	var balanced bool
+	err = tx.QueryRow(ctx, `SELECT b.currency,
+ osl_amount(coalesce(sum(l.amount) FILTER (WHERE l.side='debit'),0),b.currency),
+ osl_amount(coalesce(sum(l.amount) FILTER (WHERE l.side='credit'),0),b.currency),
+ coalesce(sum(l.amount) FILTER (WHERE l.side='debit'),0)=coalesce(sum(l.amount) FILTER (WHERE l.side='credit'),0)
+ FROM accounting_books b LEFT JOIN osl_lines l ON (l.entity,l.book)=(b.entity,b.book) AND l.accounting_date>=$3 AND l.accounting_date<$4
+ WHERE b.entity=$1 AND b.book=$2 GROUP BY b.currency`, entity, book, date, end).Scan(&x.Currency, &x.Debit, &x.Credit, &balanced)
 	if err != nil {
 		return nil, err
 	}
-	if missing || x.Debit != x.Credit {
+	if mismatch || !balanced {
 		return nil, ErrReconcile
 	}
 	x.report, err = compute(ctx, tx, entity, book, date)
@@ -115,7 +86,7 @@ func reconcile(ctx context.Context, tx pgx.Tx, entity, book string, date time.Ti
 
 type Request struct{ Entity, Book, Month, RunID string }
 
-func (r Request) locked(ctx context.Context, c *pgx.Conn, fn func(pgx.Tx, time.Time) error) error {
+func (r Request) locked(ctx context.Context, db DB, fn func(pgx.Tx, time.Time) error) error {
 	if err := ValidatePeriod(r.Entity, r.Book, r.Month); err != nil {
 		return err
 	}
@@ -123,7 +94,7 @@ func (r Request) locked(ctx context.Context, c *pgx.Conn, fn func(pgx.Tx, time.T
 		return errors.New("invalid run ID")
 	}
 	date, _ := time.Parse("2006-01", r.Month)
-	return pgx.BeginFunc(ctx, c, func(tx pgx.Tx) error {
+	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
 		if err := lock(ctx, tx, r.Entity, r.Book); err != nil {
 			return err
 		}
@@ -131,9 +102,9 @@ func (r Request) locked(ctx context.Context, c *pgx.Conn, fn func(pgx.Tx, time.T
 	})
 }
 
-func (r Request) Prepare(ctx context.Context, c *pgx.Conn) (bool, error) {
+func (r Request) Prepare(ctx context.Context, db DB) (bool, error) {
 	var closed bool
-	err := r.locked(ctx, c, func(tx pgx.Tx, date time.Time) error {
+	err := r.locked(ctx, db, func(tx pgx.Tx, date time.Time) error {
 		var exists bool
 		err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM accounting_closes WHERE entity=$1 AND book=$2 AND period=$3),
  EXISTS(SELECT FROM close_reviews WHERE entity=$1 AND book=$2 AND period=$3 AND run_id=$4)`, r.Entity, r.Book, date, r.RunID).Scan(&closed, &exists)
@@ -150,12 +121,12 @@ func (r Request) Prepare(ctx context.Context, c *pgx.Conn) (bool, error) {
 	return closed, err
 }
 
-func (r Request) Decide(ctx context.Context, c *pgx.Conn, reviewer string, approve bool) (string, error) {
+func (r Request) Decide(ctx context.Context, db DB, reviewer string, approve bool) (string, error) {
 	if !ValidReviewer(reviewer) {
 		return "", errors.New("invalid reviewer")
 	}
 	var outcome string
-	err := r.locked(ctx, c, func(tx pgx.Tx, date time.Time) error {
+	err := r.locked(ctx, db, func(tx pgx.Tx, date time.Time) error {
 		var prev Review
 		var closed bool
 		err := tx.QueryRow(ctx, `SELECT summary,coalesce(outcome,''),EXISTS(SELECT FROM accounting_closes WHERE entity=$1 AND book=$2 AND period=$3)
@@ -190,4 +161,22 @@ func (r Request) Decide(ctx context.Context, c *pgx.Conn, reviewer string, appro
 	})
 	return outcome, err
 }
+
 func ValidReviewer(id string) bool { return token.MatchString(id) }
+
+// CloseReview is a close request with its summary and current decision.
+type CloseReview struct {
+	Request  Request `json:"request"`
+	Summary  Review  `json:"summary"`
+	Decision string  `json:"decision"`
+	Reviewer string  `json:"reviewer"`
+}
+
+func LoadReview(ctx context.Context, db DB, runID string) (CloseReview, error) {
+	v := CloseReview{Request: Request{RunID: runID}}
+	err := pgx.BeginTxFunc(ctx, db, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT entity,book,to_char(period,'YYYY-MM'),summary,coalesce(outcome,'PENDING'),coalesce(reviewer,'')
+ FROM close_reviews LEFT JOIN close_decisions USING(run_id) WHERE run_id=$1`, runID).Scan(&v.Request.Entity, &v.Request.Book, &v.Request.Month, &v.Summary, &v.Decision, &v.Reviewer)
+	})
+	return v, err
+}

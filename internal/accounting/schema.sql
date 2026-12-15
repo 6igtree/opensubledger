@@ -1,252 +1,408 @@
-CREATE TABLE IF NOT EXISTS accounting_books (
- entity text NOT NULL, book text NOT NULL,
- PRIMARY KEY (entity,book)
-);
-CREATE TABLE IF NOT EXISTS accounting_policies (
- entity text NOT NULL, book text NOT NULL, version bigint NOT NULL CHECK(version>0),
- effective_from date NOT NULL, definition jsonb NOT NULL,
- applied_at timestamptz NOT NULL DEFAULT now(), applied_by text NOT NULL DEFAULT current_user,
- PRIMARY KEY(entity,book,version), UNIQUE(entity,book,effective_from),
- FOREIGN KEY(entity,book) REFERENCES accounting_books
-);
-CREATE TABLE IF NOT EXISTS accounting_closes (
- entity text NOT NULL, book text NOT NULL, period date NOT NULL CHECK(extract(day from period)=1),
- closed_at timestamptz NOT NULL DEFAULT now(), closed_by text NOT NULL DEFAULT current_user,
- PRIMARY KEY(entity,book,period), FOREIGN KEY(entity,book) REFERENCES accounting_books
-);
-CREATE TABLE IF NOT EXISTS accounting_events (
- entity text NOT NULL, book text NOT NULL, source text NOT NULL, event_id text NOT NULL,
- subject text NOT NULL, accounting_date date NOT NULL, version bigint NOT NULL,
- payload jsonb NOT NULL, recorded_at timestamptz NOT NULL DEFAULT now(),
- PRIMARY KEY(entity,book,source,event_id),
- UNIQUE(entity,book,source,event_id,subject),
- FOREIGN KEY(entity,book,version) REFERENCES accounting_policies
-);
--- Existing rows were always posted. Preserve their replay and policy versions.
-ALTER TABLE accounting_events ADD COLUMN IF NOT EXISTS action text NOT NULL DEFAULT 'POST';
-ALTER TABLE accounting_events ADD COLUMN IF NOT EXISTS decision_rule text NOT NULL DEFAULT '';
-ALTER TABLE accounting_events ADD COLUMN IF NOT EXISTS reason text NOT NULL DEFAULT '';
-CREATE INDEX IF NOT EXISTS accounting_events_transaction_idx
- ON accounting_events(entity,book,(payload->>'transaction_id'),accounting_date);
+-- OpenSubledger accounting core, schema version 1. There are no migrations
+-- before the first release: recreate development databases on changes.
+CREATE TABLE osl_schema_version (version integer NOT NULL);
+INSERT INTO osl_schema_version VALUES (1);
 
-CREATE TABLE IF NOT EXISTS journal_entries (
- entity text NOT NULL, book text NOT NULL, source text NOT NULL, event_id text NOT NULL,
- subject text NOT NULL, purpose text NOT NULL, rule_id text NOT NULL, ordinal integer NOT NULL,
- postings jsonb NOT NULL CHECK(jsonb_typeof(postings)='array' AND jsonb_array_length(postings)>=2),
- PRIMARY KEY(entity,book,subject,purpose),
- UNIQUE(entity,book,source,event_id,ordinal),
- FOREIGN KEY(entity,book,source,event_id,subject) REFERENCES accounting_events(entity,book,source,event_id,subject)
-);
-
--- One immutable row contains the entire journal, including both sides.
-CREATE OR REPLACE FUNCTION osl_check_journal() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE
- line jsonb;
- balance numeric := 0;
-BEGIN
- FOR line IN SELECT * FROM jsonb_array_elements(NEW.postings) LOOP
-  IF (line->>'side' IN ('debit','credit') AND length(line->>'account')>0
-      AND jsonb_typeof(line->'yen')='number' AND (line->>'yen')::bigint>0) IS NOT TRUE THEN
-   RAISE EXCEPTION 'invalid posting';
-  END IF;
-  balance := balance + CASE WHEN line->>'side'='debit' THEN 1 ELSE -1 END * (line->>'yen')::numeric;
- END LOOP;
- IF balance <> 0 THEN RAISE EXCEPTION 'unbalanced journal'; END IF;
- RETURN NEW;
-END $$;
-CREATE OR REPLACE FUNCTION osl_immutable() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION osl_immutable() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN RAISE EXCEPTION '% is append-only', TG_TABLE_NAME; END $$;
 
--- NULL identifies legacy decisions without a frozen journal plan.
-ALTER TABLE accounting_events ADD COLUMN IF NOT EXISTS expected_entries jsonb
- CHECK(jsonb_typeof(expected_entries)='array');
-CREATE INDEX IF NOT EXISTS accounting_events_period_idx ON accounting_events(entity,book,accounting_date);
+-- Serializes intake, allocation and closing within one legal entity, also
+-- for writers that bypass the application and use SQL directly.
+CREATE FUNCTION osl_lock_entity(ent text) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+ PERFORM 1 FROM accounting_entities WHERE entity=ent FOR UPDATE;
+ IF NOT FOUND THEN RAISE EXCEPTION 'unknown entity %', ent; END IF;
+END $$;
 
-CREATE TABLE IF NOT EXISTS held_events (
- entity text NOT NULL, book text NOT NULL, source text NOT NULL, event_id text NOT NULL,
- accounting_date date NOT NULL, payload jsonb NOT NULL, received_at timestamptz NOT NULL DEFAULT clock_timestamp(),
- closed_through date NOT NULL,
- PRIMARY KEY(entity,book,source,event_id),
- FOREIGN KEY(entity,book,closed_through) REFERENCES accounting_closes
+CREATE TABLE currencies (
+ code text PRIMARY KEY CHECK (code ~ '^[A-Z]{3}$'),
+ exponent integer NOT NULL CHECK (exponent BETWEEN 0 AND 4)
 );
-CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE ON held_events FOR EACH ROW EXECUTE FUNCTION osl_immutable();
+INSERT INTO currencies VALUES ('JPY',0);
 
--- The first close establishes the start. Never absorb an earlier open month.
-CREATE OR REPLACE FUNCTION osl_can_close(ent text,bk text,target date) RETURNS boolean LANGUAGE sql AS $$
+CREATE FUNCTION osl_amount(minor numeric, cur text) RETURNS text LANGUAGE sql STABLE AS $$
+ SELECT round(minor / 10::numeric ^ exponent, exponent)::text FROM currencies WHERE code=cur
+$$;
+
+CREATE TABLE accounting_entities (entity text PRIMARY KEY);
+CREATE TABLE accounting_books (
+ entity text NOT NULL REFERENCES accounting_entities, book text NOT NULL,
+ timezone text NOT NULL, currency text NOT NULL REFERENCES currencies,
+ PRIMARY KEY (entity,book)
+);
+CREATE TABLE accounting_policies (
+ entity text NOT NULL, book text NOT NULL, version bigint NOT NULL CHECK (version>0),
+ effective_from date NOT NULL, definition jsonb NOT NULL, digest text NOT NULL,
+ applied_at timestamptz NOT NULL DEFAULT now(), applied_by text NOT NULL DEFAULT current_user,
+ PRIMARY KEY (entity,book,version), UNIQUE (entity,book,effective_from),
+ FOREIGN KEY (entity,book) REFERENCES accounting_books
+);
+
+-- Facts, shared by every book of the entity. raw keeps the bytes received.
+CREATE TABLE accounting_events (
+ entity text NOT NULL REFERENCES accounting_entities, source text NOT NULL, event_id text NOT NULL,
+ event_type text NOT NULL, occurred_at timestamptz NOT NULL, transaction_id text,
+ payload jsonb NOT NULL, raw bytea NOT NULL, digest text NOT NULL,
+ received_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ PRIMARY KEY (entity,source,event_id)
+);
+CREATE INDEX accounting_events_transaction_idx ON accounting_events(entity,transaction_id) WHERE transaction_id IS NOT NULL;
+CREATE TABLE event_references (
+ entity text NOT NULL, source text NOT NULL, event_id text NOT NULL, ordinal integer NOT NULL,
+ relation text NOT NULL, ref_type text NOT NULL, ref_source text, ref_id text NOT NULL, ref_digest text,
+ PRIMARY KEY (entity,source,event_id,ordinal),
+ FOREIGN KEY (entity,source,event_id) REFERENCES accounting_events
+);
+CREATE INDEX event_references_target_idx ON event_references(entity,ref_type,ref_source,ref_id);
+
+-- Processing status per book, separate from the accounting decision. HELD
+-- needs a person; it produces no decision.
+CREATE TABLE event_processing (
+ entity text NOT NULL, source text NOT NULL, event_id text NOT NULL, book text NOT NULL,
+ status text NOT NULL CHECK (status IN ('COMPLETED','HELD')),
+ hold jsonb CHECK ((status='HELD') = (hold IS NOT NULL)),
+ accounting_date date NOT NULL,
+ processed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ PRIMARY KEY (entity,source,event_id,book),
+ FOREIGN KEY (entity,source,event_id) REFERENCES accounting_events,
+ FOREIGN KEY (entity,book) REFERENCES accounting_books
+);
+CREATE INDEX event_processing_held_idx ON event_processing(entity,book,accounting_date) WHERE status='HELD';
+
+CREATE TABLE accounting_closes (
+ entity text NOT NULL, book text NOT NULL, period date NOT NULL CHECK (extract(day FROM period)=1),
+ closed_at timestamptz NOT NULL DEFAULT now(), closed_by text NOT NULL DEFAULT current_user,
+ PRIMARY KEY (entity,book,period), FOREIGN KEY (entity,book) REFERENCES accounting_books
+);
+
+CREATE TABLE accounting_decisions (
+ entity text NOT NULL, book text NOT NULL, source text NOT NULL, event_id text NOT NULL,
+ policy_version bigint NOT NULL, evaluator text NOT NULL CHECK (btrim(evaluator)<>''),
+ outcome text NOT NULL CHECK (outcome IN ('RECOGNIZE','NO_POSTING_REQUIRED')),
+ rule_id text, reason text,
+ accounting_date date NOT NULL,
+ plan jsonb NOT NULL CHECK (jsonb_typeof(plan)='array'),
+ created_xact xid8 NOT NULL,
+ decided_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ CHECK ((outcome='NO_POSTING_REQUIRED') = (rule_id IS NOT NULL AND btrim(reason)<>'')),
+ CHECK (outcome='NO_POSTING_REQUIRED' OR (rule_id IS NULL AND reason IS NULL)),
+ PRIMARY KEY (entity,book,source,event_id),
+ FOREIGN KEY (entity,source,event_id,book) REFERENCES event_processing,
+ FOREIGN KEY (entity,book,policy_version) REFERENCES accounting_policies
+);
+CREATE INDEX accounting_decisions_period_idx ON accounting_decisions(entity,book,accounting_date);
+
+CREATE TABLE accounting_recognitions (
+ id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ entity text NOT NULL, book text NOT NULL, source text NOT NULL, event_id text NOT NULL,
+ ordinal integer NOT NULL CHECK (ordinal>=0), purpose text NOT NULL, rule_id text NOT NULL,
+ coverage_mode text NOT NULL CHECK (coverage_mode IN ('item','scope')), namespace text NOT NULL,
+ coverage_count bigint, coverage_total bigint,
+ CHECK ((coverage_mode='scope') = (coverage_count>=1 AND coverage_total>=0)),
+ CHECK (coverage_mode='scope' OR (coverage_count IS NULL AND coverage_total IS NULL)),
+ currency text NOT NULL REFERENCES currencies, amount bigint NOT NULL CHECK (amount>0),
+ UNIQUE (entity,book,source,event_id,ordinal), UNIQUE (id,entity,book,purpose), UNIQUE (id,entity,book,currency),
+ FOREIGN KEY (entity,book,source,event_id) REFERENCES accounting_decisions
+);
+-- The Registry. One row per purpose and key per book: the final guard
+-- against recognizing the same object twice, whatever the arrival order.
+CREATE TABLE recognition_coverage (
+ entity text NOT NULL, book text NOT NULL, purpose text NOT NULL, key text NOT NULL,
+ recognition_id bigint NOT NULL,
+ PRIMARY KEY (entity,book,purpose,key),
+ FOREIGN KEY (recognition_id,entity,book,purpose) REFERENCES accounting_recognitions(id,entity,book,purpose)
+);
+
+CREATE TABLE journal_entries (
+ id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ recognition_id bigint NOT NULL UNIQUE,
+ entity text NOT NULL, book text NOT NULL, currency text NOT NULL, accounting_date date NOT NULL,
+ UNIQUE (id,entity,book),
+ FOREIGN KEY (recognition_id,entity,book,currency) REFERENCES accounting_recognitions(id,entity,book,currency)
+);
+CREATE TABLE journal_lines (
+ entry_id bigint NOT NULL, line_no integer NOT NULL CHECK (line_no>=0),
+ entity text NOT NULL, book text NOT NULL,
+ account text NOT NULL, side text NOT NULL CHECK (side IN ('debit','credit')),
+ amount bigint NOT NULL CHECK (amount>0), field text NOT NULL,
+ party text, item text CHECK (item IN ('open','settle')),
+ dimensions jsonb CHECK (jsonb_typeof(dimensions)='object' AND dimensions<>'{}'),
+ CHECK (item IS NULL OR party IS NOT NULL),
+ PRIMARY KEY (entry_id,line_no),
+ FOREIGN KEY (entry_id,entity,book) REFERENCES journal_entries(id,entity,book)
+);
+CREATE INDEX journal_lines_open_idx ON journal_lines(entity,book,account,party) WHERE item='open';
+CREATE TABLE allocations (
+ entry_id bigint NOT NULL, line_no integer NOT NULL, ordinal integer NOT NULL,
+ item text NOT NULL, purpose text NOT NULL,
+ target_entry_id bigint NOT NULL, target_line_no integer NOT NULL,
+ amount bigint NOT NULL CHECK (amount>0),
+ PRIMARY KEY (entry_id,line_no,ordinal), UNIQUE (entry_id,line_no,item,purpose),
+ FOREIGN KEY (entry_id,line_no) REFERENCES journal_lines,
+ FOREIGN KEY (target_entry_id,target_line_no) REFERENCES journal_lines
+);
+CREATE INDEX allocations_target_idx ON allocations(target_entry_id,target_line_no);
+
+CREATE TABLE accounting_snapshots (
+ entity text NOT NULL, book text NOT NULL, period date NOT NULL,
+ report jsonb NOT NULL, journal_csv bytea NOT NULL,
+ PRIMARY KEY (entity,book,period),
+ FOREIGN KEY (entity,book,period) REFERENCES accounting_closes
+);
+CREATE TABLE close_reviews (
+ run_id text PRIMARY KEY, entity text NOT NULL, book text NOT NULL, period date NOT NULL,
+ summary jsonb NOT NULL, requested_at timestamptz NOT NULL DEFAULT now(),
+ FOREIGN KEY (entity,book) REFERENCES accounting_books
+);
+CREATE TABLE close_decisions (
+ run_id text PRIMARY KEY REFERENCES close_reviews, reviewer text NOT NULL CHECK (btrim(reviewer)<>''),
+ outcome text NOT NULL CHECK (outcome IN ('CLOSED','REJECTED','STALE')),
+ decided_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE counterparties (
+ entity text NOT NULL REFERENCES accounting_entities, id text NOT NULL, name text NOT NULL CHECK (btrim(name)<>''),
+ PRIMARY KEY (entity,id)
+);
+CREATE TABLE counterparty_roles (
+ entity text NOT NULL, party text NOT NULL, role text NOT NULL,
+ PRIMARY KEY (entity,party,role), FOREIGN KEY (entity,party) REFERENCES counterparties
+);
+CREATE TABLE counterparty_refs (
+ entity text NOT NULL, party text NOT NULL, role text NOT NULL,
+ system_id text NOT NULL, external_id text NOT NULL,
+ PRIMARY KEY (entity,party,role,system_id), UNIQUE (entity,system_id,role,external_id),
+ FOREIGN KEY (entity,party,role) REFERENCES counterparty_roles
+);
+
+-- Every accounting record is append-only, including TRUNCATE.
+DO $$
+DECLARE t text;
+BEGIN
+ FOREACH t IN ARRAY ARRAY['currencies','accounting_entities','accounting_books','accounting_policies',
+  'accounting_events','event_references','event_processing','accounting_closes','accounting_decisions',
+  'accounting_recognitions','recognition_coverage','journal_entries','journal_lines','allocations',
+  'accounting_snapshots','close_reviews','close_decisions','counterparties','counterparty_roles','counterparty_refs'] LOOP
+  EXECUTE format('CREATE TRIGGER immutable BEFORE UPDATE OR DELETE ON %I FOR EACH ROW EXECUTE FUNCTION osl_immutable()', t);
+  EXECUTE format('CREATE TRIGGER immutable_truncate BEFORE TRUNCATE ON %I FOR EACH STATEMENT EXECUTE FUNCTION osl_immutable()', t);
+ END LOOP;
+END $$;
+
+-- A month is open if it is after the latest close. The first close fixes the
+-- start: no decision may precede it.
+CREATE FUNCTION osl_closed_through(ent text, bk text) RETURNS date LANGUAGE sql STABLE AS $$
+ SELECT max(period) FROM accounting_closes WHERE entity=ent AND book=bk
+$$;
+CREATE FUNCTION osl_can_close(ent text, bk text, target date) RETURNS boolean LANGUAGE sql STABLE AS $$
  WITH history AS (
-  SELECT min(period) first_month,max(period) last_month,count(*) n FROM accounting_closes
+  SELECT min(period) first_month, max(period) last_month, count(*) n FROM accounting_closes
   WHERE entity=ent AND book=bk
  )
- SELECT NOT EXISTS(SELECT FROM accounting_events WHERE entity=ent AND book=bk
-                   AND accounting_date<coalesce(first_month,target))
+ SELECT NOT EXISTS (SELECT FROM accounting_decisions WHERE entity=ent AND book=bk
+                    AND accounting_date<coalesce(first_month,target))
  AND (n=0 OR (target=last_month+interval '1 month'
       AND n=12*(extract(year FROM target)-extract(year FROM first_month))
              +extract(month FROM target)-extract(month FROM first_month)))
  FROM history
 $$;
-CREATE OR REPLACE FUNCTION osl_close_order() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION osl_check_close() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
- PERFORM 1 FROM accounting_books WHERE entity=NEW.entity AND book=NEW.book FOR UPDATE;
+ PERFORM osl_lock_entity(NEW.entity);
  IF NOT osl_can_close(NEW.entity,NEW.book,NEW.period) THEN
-  RAISE EXCEPTION 'non-contiguous close %',NEW.period;
+  RAISE EXCEPTION 'non-contiguous close %', NEW.period;
  END IF;
  RETURN NEW;
 END $$;
-CREATE OR REPLACE TRIGGER close_order BEFORE INSERT ON accounting_closes FOR EACH ROW EXECUTE FUNCTION osl_close_order();
-
-CREATE OR REPLACE FUNCTION osl_open_period() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE d date;
+CREATE TRIGGER close_order BEFORE INSERT ON accounting_closes FOR EACH ROW EXECUTE FUNCTION osl_check_close();
+CREATE FUNCTION osl_require_snapshot() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
- PERFORM 1 FROM accounting_books WHERE entity=NEW.entity AND book=NEW.book FOR UPDATE;
- IF TG_TABLE_NAME='accounting_events' THEN
-  IF EXISTS(SELECT FROM held_events WHERE (entity,book,source,event_id)=(NEW.entity,NEW.book,NEW.source,NEW.event_id)) THEN
-   RAISE EXCEPTION 'event already held';
-  END IF;
-  IF NOT ((NEW.action='POST' AND NEW.decision_rule='' AND NEW.reason='')
-      OR (NEW.action='NO_POSTING' AND NEW.decision_rule<>'' AND btrim(NEW.reason)<>'')) THEN
-    RAISE EXCEPTION 'invalid accounting decision';
-  END IF;
-  d := NEW.accounting_date;
+ IF NOT EXISTS (SELECT FROM accounting_snapshots WHERE (entity,book,period)=(NEW.entity,NEW.book,NEW.period)) THEN
+  RAISE EXCEPTION 'close % requires a snapshot in the same transaction', NEW.period;
+ END IF;
+ RETURN NULL;
+END $$;
+CREATE CONSTRAINT TRIGGER snapshot AFTER INSERT ON accounting_closes DEFERRABLE INITIALLY DEFERRED
+ FOR EACH ROW EXECUTE FUNCTION osl_require_snapshot();
+
+CREATE FUNCTION osl_check_processing() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ PERFORM osl_lock_entity(NEW.entity);
+ IF NEW.status='COMPLETED' AND NEW.accounting_date <= osl_closed_through(NEW.entity,NEW.book)
+    + interval '1 month' - interval '1 day' THEN
+  RAISE EXCEPTION 'closed period %', NEW.accounting_date;
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER check_processing BEFORE INSERT ON event_processing FOR EACH ROW EXECUTE FUNCTION osl_check_processing();
+CREATE FUNCTION osl_require_decision() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF NEW.status='COMPLETED' AND NOT EXISTS (SELECT FROM accounting_decisions
+    WHERE (entity,book,source,event_id)=(NEW.entity,NEW.book,NEW.source,NEW.event_id)) THEN
+  RAISE EXCEPTION 'completed processing without a decision';
+ END IF;
+ RETURN NULL;
+END $$;
+CREATE CONSTRAINT TRIGGER decided AFTER INSERT ON event_processing DEFERRABLE INITIALLY DEFERRED
+ FOR EACH ROW EXECUTE FUNCTION osl_require_decision();
+
+-- A decision is written once, with the policy version in force on its date,
+-- in the same transaction as everything recognized under it.
+CREATE FUNCTION osl_check_decision() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ NEW.created_xact := pg_current_xact_id();
+ IF NOT EXISTS (SELECT FROM event_processing p WHERE (p.entity,p.book,p.source,p.event_id)=(NEW.entity,NEW.book,NEW.source,NEW.event_id)
+    AND p.status='COMPLETED' AND p.accounting_date=NEW.accounting_date) THEN
+  RAISE EXCEPTION 'decision requires completed processing on the same date';
+ END IF;
+ IF NEW.policy_version IS DISTINCT FROM (SELECT version FROM accounting_policies
+    WHERE entity=NEW.entity AND book=NEW.book AND effective_from<=NEW.accounting_date
+    ORDER BY effective_from DESC LIMIT 1) THEN
+  RAISE EXCEPTION 'policy version % is not in force on %', NEW.policy_version, NEW.accounting_date;
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER check_decision BEFORE INSERT ON accounting_decisions FOR EACH ROW EXECUTE FUNCTION osl_check_decision();
+
+CREATE FUNCTION osl_require_current(ent text, bk text, src text, ev text) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+ IF NOT EXISTS (SELECT FROM accounting_decisions WHERE (entity,book,source,event_id)=(ent,bk,src,ev)
+    AND created_xact=pg_current_xact_id()) THEN
+  RAISE EXCEPTION 'decided records are immutable: % %/%', bk, src, ev;
+ END IF;
+END $$;
+CREATE FUNCTION osl_check_recognition() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ PERFORM osl_require_current(NEW.entity,NEW.book,NEW.source,NEW.event_id);
+ RETURN NEW;
+END $$;
+CREATE TRIGGER current_decision BEFORE INSERT ON accounting_recognitions FOR EACH ROW EXECUTE FUNCTION osl_check_recognition();
+CREATE FUNCTION osl_check_child() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE r accounting_recognitions;
+BEGIN
+ IF TG_TABLE_NAME='recognition_coverage' THEN
+  SELECT * INTO STRICT r FROM accounting_recognitions WHERE id=NEW.recognition_id;
+ ELSIF TG_TABLE_NAME='journal_entries' THEN
+  SELECT * INTO STRICT r FROM accounting_recognitions WHERE id=NEW.recognition_id;
+  NEW.accounting_date := (SELECT accounting_date FROM accounting_decisions
+   WHERE (entity,book,source,event_id)=(r.entity,r.book,r.source,r.event_id));
  ELSE
-  SELECT accounting_date INTO STRICT d FROM accounting_events
-   WHERE entity=NEW.entity AND book=NEW.book AND source=NEW.source AND event_id=NEW.event_id AND action='POST';
+  SELECT r2.* INTO STRICT r FROM journal_entries j JOIN accounting_recognitions r2 ON r2.id=j.recognition_id WHERE j.id=NEW.entry_id;
  END IF;
- IF EXISTS(SELECT 1 FROM accounting_closes WHERE entity=NEW.entity AND book=NEW.book
-           AND period>=date_trunc('month',d)::date) THEN RAISE EXCEPTION 'closed period %',d; END IF;
+ PERFORM osl_require_current(r.entity,r.book,r.source,r.event_id);
  RETURN NEW;
 END $$;
-CREATE OR REPLACE TRIGGER check_journal BEFORE INSERT ON journal_entries FOR EACH ROW EXECUTE FUNCTION osl_check_journal();
-CREATE OR REPLACE TRIGGER open_period BEFORE INSERT ON accounting_events FOR EACH ROW EXECUTE FUNCTION osl_open_period();
-CREATE OR REPLACE TRIGGER open_period BEFORE INSERT ON journal_entries FOR EACH ROW EXECUTE FUNCTION osl_open_period();
-CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE ON journal_entries FOR EACH ROW EXECUTE FUNCTION osl_immutable();
-CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE ON accounting_events FOR EACH ROW EXECUTE FUNCTION osl_immutable();
-CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE ON accounting_policies FOR EACH ROW EXECUTE FUNCTION osl_immutable();
-CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE ON accounting_closes FOR EACH ROW EXECUTE FUNCTION osl_immutable();
+CREATE TRIGGER current_decision BEFORE INSERT ON recognition_coverage FOR EACH ROW EXECUTE FUNCTION osl_check_child();
+CREATE TRIGGER current_decision BEFORE INSERT ON journal_entries FOR EACH ROW EXECUTE FUNCTION osl_check_child();
+CREATE TRIGGER current_decision BEFORE INSERT ON journal_lines FOR EACH ROW EXECUTE FUNCTION osl_check_child();
+CREATE TRIGGER current_decision BEFORE INSERT ON allocations FOR EACH ROW EXECUTE FUNCTION osl_check_child();
 
--- Read models are derived from the same immutable journals used for replay.
-CREATE OR REPLACE VIEW osl_lines AS
-SELECT j.entity,j.book,j.subject,j.purpose,j.source,j.event_id,j.rule_id,
-       e.accounting_date,e.version,j.ordinal,l.line_no,
-       l.p->>'account' AS account,l.p->>'side' AS side,(l.p->>'yen')::bigint AS yen,
-       l.p->>'item' AS item,l.p->>'party' AS party,l.p->'allocations' AS allocations
-FROM journal_entries j JOIN accounting_events e USING(entity,book,source,event_id)
-CROSS JOIN LATERAL jsonb_array_elements(j.postings) WITH ORDINALITY AS l(p,line_no);
-
-CREATE OR REPLACE VIEW osl_allocations AS
-SELECT l.entity,l.book,l.account,l.party,l.accounting_date,l.source,l.event_id,
-       a->>'subject' AS subject,a->>'purpose' AS purpose,(a->>'yen')::bigint AS yen
-FROM osl_lines l CROSS JOIN LATERAL jsonb_array_elements(l.allocations) a
-WHERE l.item='settle';
-
--- The book row is locked by Post before insertion. The trigger also takes
--- that lock for writers using SQL directly. Never mutate the original item.
-CREATE OR REPLACE FUNCTION osl_check_items() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE
- line jsonb;
- part jsonb;
- d date;
- available numeric;
- remaining numeric;
+-- The recognition and journal exactly as stored, in the shape of the plan.
+CREATE FUNCTION osl_recognition_json(rid bigint) RETURNS jsonb LANGUAGE sql STABLE AS $$
+ SELECT jsonb_strip_nulls(jsonb_build_object(
+  'purpose',r.purpose,'rule',r.rule_id,'currency',r.currency,
+  'coverage',jsonb_build_object('mode',r.coverage_mode,'namespace',r.namespace,
+    'keys',(SELECT jsonb_agg(c.key ORDER BY c.key COLLATE "C") FROM recognition_coverage c WHERE c.recognition_id=r.id),
+    'count',r.coverage_count,'total',osl_amount(r.coverage_total,r.currency)),
+  'amount',osl_amount(r.amount,r.currency),
+  'lines',(SELECT jsonb_agg(jsonb_build_object('account',l.account,'side',l.side,'amount',osl_amount(l.amount,r.currency),
+     'field',l.field,'party',l.party,'item',l.item,'dimensions',l.dimensions,
+     'allocations',(SELECT jsonb_agg(jsonb_build_object('item',a.item,'purpose',a.purpose,'amount',osl_amount(a.amount,r.currency))
+       ORDER BY a.ordinal) FROM allocations a WHERE (a.entry_id,a.line_no)=(l.entry_id,l.line_no)))
+     ORDER BY l.line_no) FROM journal_entries j JOIN journal_lines l ON l.entry_id=j.id WHERE j.recognition_id=r.id)))
+ FROM accounting_recognitions r WHERE r.id=rid
+$$;
+CREATE FUNCTION osl_decision_matches(ent text, bk text, src text, ev text) RETURNS boolean LANGUAGE sql STABLE AS $$
+ SELECT d.plan = coalesce((SELECT jsonb_agg(osl_recognition_json(r.id) ORDER BY r.ordinal) FROM accounting_recognitions r
+   WHERE (r.entity,r.book,r.source,r.event_id)=(d.entity,d.book,d.source,d.event_id)),'[]')
+  AND (d.outcome='RECOGNIZE') = (jsonb_array_length(d.plan)>0)
+ FROM accounting_decisions d WHERE (d.entity,d.book,d.source,d.event_id)=(ent,bk,src,ev)
+$$;
+-- At commit: each entry balanced with both sides, each recognition amount
+-- equal to one side, settlements fully allocated, and the whole journal
+-- equal to the frozen plan.
+CREATE FUNCTION osl_check_journal() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
- PERFORM 1 FROM accounting_books WHERE entity=NEW.entity AND book=NEW.book FOR UPDATE;
- SELECT accounting_date INTO STRICT d FROM accounting_events
- WHERE entity=NEW.entity AND book=NEW.book AND source=NEW.source AND event_id=NEW.event_id;
- IF EXISTS (SELECT FROM jsonb_array_elements(NEW.postings) p WHERE p ? 'item'
-            GROUP BY p->>'account' HAVING count(*)>1) THEN
-   RAISE EXCEPTION 'duplicate tracked account';
+ IF EXISTS (SELECT FROM accounting_recognitions r LEFT JOIN journal_entries j ON j.recognition_id=r.id
+   LEFT JOIN journal_lines l ON l.entry_id=j.id
+   WHERE (r.entity,r.book,r.source,r.event_id)=(NEW.entity,NEW.book,NEW.source,NEW.event_id)
+   GROUP BY r.id,r.amount
+   HAVING count(l.*)<2 OR sum(l.amount) FILTER (WHERE l.side='debit') IS DISTINCT FROM r.amount
+       OR sum(l.amount) FILTER (WHERE l.side='credit') IS DISTINCT FROM r.amount) THEN
+  RAISE EXCEPTION 'unbalanced or incomplete journal for %/%', NEW.source, NEW.event_id;
  END IF;
- FOR line IN SELECT * FROM jsonb_array_elements(NEW.postings) LOOP
-  IF NOT (line ? 'item') THEN CONTINUE; END IF;
-  IF (length(line->>'party')>0 AND line->>'item' IN ('open','settle')) IS NOT TRUE THEN
-   RAISE EXCEPTION 'invalid tracked line';
-  END IF;
-  IF line->>'item'='open' THEN CONTINUE; END IF;
-  remaining := (line->>'yen')::bigint;
-  IF EXISTS (SELECT FROM jsonb_array_elements(line->'allocations') a
-             GROUP BY a->>'subject',a->>'purpose' HAVING count(*)>1) THEN
-   RAISE EXCEPTION 'duplicate allocation';
-  END IF;
-  FOR part IN SELECT * FROM jsonb_array_elements(line->'allocations') LOOP
-   SELECT o.yen - COALESCE((SELECT sum(a.yen) FROM osl_allocations a
-      WHERE (a.entity,a.book,a.subject,a.purpose,a.account)=
-            (o.entity,o.book,o.subject,o.purpose,o.account)),0)
-   INTO available FROM osl_lines o
-   WHERE o.entity=NEW.entity AND o.book=NEW.book AND o.item='open'
-    AND o.subject=part->>'subject' AND o.purpose=part->>'purpose'
-    AND o.account=line->>'account' AND o.party=line->>'party'
-    AND o.side<>line->>'side' AND o.accounting_date<=d;
-   IF ((part->>'yen')::bigint BETWEEN 1 AND available) IS NOT TRUE THEN
-    RAISE EXCEPTION 'unmatched or excessive allocation for %/%',part->>'subject',part->>'purpose';
-   END IF;
-   remaining := remaining - (part->>'yen')::bigint;
-  END LOOP;
-  IF remaining<>0 THEN RAISE EXCEPTION 'allocation sum mismatch'; END IF;
- END LOOP;
- RETURN NEW;
+ IF EXISTS (SELECT FROM journal_lines l JOIN journal_entries j ON j.id=l.entry_id
+   JOIN accounting_recognitions r ON r.id=j.recognition_id
+   WHERE (r.entity,r.book,r.source,r.event_id)=(NEW.entity,NEW.book,NEW.source,NEW.event_id) AND l.item='settle'
+   AND l.amount IS DISTINCT FROM (SELECT sum(a.amount) FROM allocations a WHERE (a.entry_id,a.line_no)=(l.entry_id,l.line_no))) THEN
+  RAISE EXCEPTION 'settlement not fully allocated for %/%', NEW.source, NEW.event_id;
+ END IF;
+ IF NOT osl_decision_matches(NEW.entity,NEW.book,NEW.source,NEW.event_id) THEN
+  RAISE EXCEPTION 'journal differs from the decision plan for %/%', NEW.source, NEW.event_id;
+ END IF;
+ RETURN NULL;
 END $$;
-CREATE OR REPLACE TRIGGER validate_items BEFORE INSERT ON journal_entries FOR EACH ROW EXECUTE FUNCTION osl_check_items();
+CREATE CONSTRAINT TRIGGER journal AFTER INSERT ON accounting_decisions DEFERRABLE INITIALLY DEFERRED
+ FOR EACH ROW EXECUTE FUNCTION osl_check_journal();
 
-CREATE TABLE IF NOT EXISTS accounting_snapshots (
- entity text NOT NULL, book text NOT NULL, period date NOT NULL,
- report jsonb NOT NULL,
- journal_csv bytea NOT NULL,
- PRIMARY KEY(entity,book,period),
- FOREIGN KEY(entity,book,period) REFERENCES accounting_closes
-);
-CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE ON accounting_snapshots
-FOR EACH ROW EXECUTE FUNCTION osl_immutable();
-
-CREATE TABLE IF NOT EXISTS close_reviews (
- run_id text PRIMARY KEY, entity text NOT NULL, book text NOT NULL, period date NOT NULL,
- summary jsonb NOT NULL, requested_at timestamptz NOT NULL DEFAULT now(),
- FOREIGN KEY(entity,book) REFERENCES accounting_books
-);
-CREATE TABLE IF NOT EXISTS close_decisions (
- run_id text PRIMARY KEY REFERENCES close_reviews, reviewer text NOT NULL CHECK(btrim(reviewer)<>''),
- outcome text NOT NULL CHECK(outcome IN ('CLOSED','REJECTED','STALE')),
- decided_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE ON close_reviews FOR EACH ROW EXECUTE FUNCTION osl_immutable();
-CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE ON close_decisions FOR EACH ROW EXECUTE FUNCTION osl_immutable();
-
-CREATE TABLE IF NOT EXISTS counterparties (
- entity text NOT NULL, id text NOT NULL, name text NOT NULL CHECK(btrim(name)<>''),
- PRIMARY KEY(entity,id)
-);
-CREATE TABLE IF NOT EXISTS counterparty_roles (
- entity text NOT NULL, party text NOT NULL, role text NOT NULL,
- PRIMARY KEY(entity,party,role), FOREIGN KEY(entity,party) REFERENCES counterparties
-);
-CREATE TABLE IF NOT EXISTS counterparty_refs (
- entity text NOT NULL, party text NOT NULL, role text NOT NULL,
- system_id text NOT NULL, external_id text NOT NULL,
- PRIMARY KEY(entity,party,role,system_id), UNIQUE(entity,system_id,role,external_id),
- FOREIGN KEY(entity,party,role) REFERENCES counterparty_roles
-);
-CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE ON counterparties FOR EACH ROW EXECUTE FUNCTION osl_immutable();
-CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE ON counterparty_roles FOR EACH ROW EXECUTE FUNCTION osl_immutable();
-CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE ON counterparty_refs FOR EACH ROW EXECUTE FUNCTION osl_immutable();
-
--- Resolve requirements from the event's pinned policy, including direct SQL inserts.
-CREATE OR REPLACE FUNCTION osl_check_counterparty() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE chart jsonb; line jsonb; acct jsonb; required_role text;
+-- Accounts and counterparties resolve against the decision's pinned policy.
+CREATE FUNCTION osl_check_line() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE acct jsonb; required_role text;
 BEGIN
- SELECT p.definition->'Accounts' INTO STRICT chart FROM accounting_events e
- JOIN accounting_policies p USING(entity,book,version)
- WHERE e.entity=NEW.entity AND e.book=NEW.book AND e.source=NEW.source AND e.event_id=NEW.event_id;
- FOR line IN SELECT * FROM jsonb_array_elements(NEW.postings) LOOP
-  SELECT a INTO STRICT acct FROM jsonb_array_elements(chart) a WHERE a->>'Code'=line->>'account';
-  IF (acct->>'openItemManagement')::boolean AND coalesce(line->>'item','') NOT IN ('open','settle') THEN
-   RAISE EXCEPTION 'account % requires open item management',line->>'account';
+ SELECT a INTO acct FROM journal_entries j JOIN accounting_recognitions r ON r.id=j.recognition_id
+  JOIN accounting_decisions d ON (d.entity,d.book,d.source,d.event_id)=(r.entity,r.book,r.source,r.event_id)
+  JOIN accounting_policies p ON (p.entity,p.book,p.version)=(d.entity,d.book,d.policy_version)
+  CROSS JOIN LATERAL jsonb_array_elements(p.definition->'accounts') a
+  WHERE j.id=NEW.entry_id AND a->>'code'=NEW.account;
+ IF acct IS NULL THEN RAISE EXCEPTION 'unknown account %', NEW.account; END IF;
+ IF (acct->>'openItemManagement')::boolean AND NEW.item IS NULL THEN
+  RAISE EXCEPTION 'account % requires open item management', NEW.account;
+ END IF;
+ IF (acct#>>'{counterparty,required}')::boolean THEN
+  required_role := acct#>>'{counterparty,role}';
+  IF NOT EXISTS (SELECT FROM counterparty_roles c WHERE c.entity=NEW.entity AND c.party=NEW.party
+     AND (required_role IS NULL OR c.role=required_role)) THEN
+   RAISE EXCEPTION 'unknown counterparty or missing role for account %', NEW.account;
   END IF;
-  IF (acct#>>'{counterparty,required}')::boolean THEN
-   required_role:=acct#>>'{counterparty,role}';
-   IF NOT EXISTS(SELECT FROM counterparty_roles r WHERE r.entity=NEW.entity AND r.party=line->>'party'
-      AND (required_role IS NULL OR r.role=required_role)) THEN
-    RAISE EXCEPTION 'unknown counterparty or missing role for account %',line->>'account';
-   END IF;
-  END IF;
- END LOOP;
+ END IF;
+ IF NEW.item IS NOT NULL AND EXISTS (SELECT FROM journal_lines WHERE entry_id=NEW.entry_id
+    AND account=NEW.account AND item IS NOT NULL) THEN
+  RAISE EXCEPTION 'duplicate tracked account %', NEW.account;
+ END IF;
  RETURN NEW;
 END $$;
-CREATE OR REPLACE TRIGGER validate_counterparty BEFORE INSERT ON journal_entries FOR EACH ROW EXECUTE FUNCTION osl_check_counterparty();
+CREATE TRIGGER check_line BEFORE INSERT ON journal_lines FOR EACH ROW EXECUTE FUNCTION osl_check_line();
+
+-- An allocation settles an earlier open line of the same entity, book,
+-- account and party on the opposite side, never beyond its remainder.
+CREATE FUNCTION osl_check_allocation() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE s journal_lines; o journal_lines; s_date date; o_date date; available numeric;
+BEGIN
+ SELECT * INTO STRICT s FROM journal_lines WHERE (entry_id,line_no)=(NEW.entry_id,NEW.line_no);
+ PERFORM osl_lock_entity(s.entity);
+ SELECT * INTO o FROM journal_lines WHERE (entry_id,line_no)=(NEW.target_entry_id,NEW.target_line_no);
+ SELECT accounting_date INTO s_date FROM journal_entries WHERE id=s.entry_id;
+ SELECT accounting_date INTO o_date FROM journal_entries WHERE id=o.entry_id;
+ IF s.item IS DISTINCT FROM 'settle' OR o.item IS DISTINCT FROM 'open'
+    OR (o.entity,o.book,o.account,o.party) IS DISTINCT FROM (s.entity,s.book,s.account,s.party)
+    OR o.side=s.side OR o_date>s_date
+    OR NOT EXISTS (SELECT FROM recognition_coverage c JOIN journal_entries j ON j.recognition_id=c.recognition_id
+       WHERE (c.entity,c.book,c.purpose,c.key)=(s.entity,s.book,NEW.purpose,NEW.item) AND j.id=o.entry_id) THEN
+  RAISE EXCEPTION 'allocation target %/% does not match the settlement line', NEW.item, NEW.purpose;
+ END IF;
+ available := o.amount - coalesce((SELECT sum(amount) FROM allocations
+  WHERE (target_entry_id,target_line_no)=(NEW.target_entry_id,NEW.target_line_no)),0);
+ IF NEW.amount > available THEN
+  RAISE EXCEPTION 'allocation exceeds the remainder of %/%', NEW.item, NEW.purpose;
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER check_allocation BEFORE INSERT ON allocations FOR EACH ROW EXECUTE FUNCTION osl_check_allocation();
+
+-- Read model derived from the immutable journal.
+CREATE VIEW osl_lines AS
+SELECT j.entity,j.book,j.accounting_date,j.currency,r.source,r.event_id,r.purpose,r.rule_id,r.ordinal,
+       d.policy_version,l.entry_id,l.line_no,l.account,l.side,l.amount,l.party,l.item,
+       (SELECT array_agg(c.key ORDER BY c.key COLLATE "C") FROM recognition_coverage c WHERE c.recognition_id=r.id) AS keys
+FROM journal_lines l JOIN journal_entries j ON j.id=l.entry_id
+JOIN accounting_recognitions r ON r.id=j.recognition_id
+JOIN accounting_decisions d ON (d.entity,d.book,d.source,d.event_id)=(r.entity,r.book,r.source,r.event_id);

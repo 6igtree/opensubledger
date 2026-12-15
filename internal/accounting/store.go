@@ -1,39 +1,95 @@
 package accounting
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
+	"time"
 
+	"github.com/6igtree/opensubledger/internal/money"
 	"github.com/jackc/pgx/v5"
 )
 
 //go:embed schema.sql
 var schema string
 
-func Init(ctx context.Context, c *pgx.Conn) error {
-	_, err := c.Exec(ctx, schema)
+const schemaVersion = 1
+
+// DB is satisfied by *pgx.Conn and *pgxpool.Pool. Every operation in this
+// package runs in its own transaction, so the CLI, the close worker and a
+// future API share the same application service.
+type DB interface {
+	Begin(ctx context.Context) (pgx.Tx, error)
+	BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error)
+}
+
+var (
+	ErrConflictingEvent = errors.New("event id already received with different contents")
+	ErrReplayMismatch   = errors.New("replay differs from the recorded decision")
+)
+
+// Init creates the schema in an empty database. Before the first release a
+// schema change means recreating the database; there are no migrations.
+func Init(ctx context.Context, db DB) error {
+	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(7413)"); err != nil {
+			return err
+		}
+		var exists bool
+		if err := tx.QueryRow(ctx, "SELECT to_regclass('osl_schema_version') IS NOT NULL").Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			_, err := tx.Exec(ctx, schema)
+			return err
+		}
+		var v int
+		if err := tx.QueryRow(ctx, "SELECT version FROM osl_schema_version").Scan(&v); err != nil {
+			return err
+		}
+		if v != schemaVersion {
+			return fmt.Errorf("database schema v%d, this build needs v%d: recreate the development database", v, schemaVersion)
+		}
+		return nil
+	})
+}
+
+// lock serializes all accounting writes of the entity after checking the book.
+func lock(ctx context.Context, tx pgx.Tx, entity, book string) error {
+	var one int
+	if err := tx.QueryRow(ctx, "SELECT 1 FROM accounting_books WHERE entity=$1 AND book=$2", entity, book).Scan(&one); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, "SELECT osl_lock_entity($1)", entity)
 	return err
 }
 
-// Serialize policy changes, posting and closing within a book only.
-func lock(ctx context.Context, tx pgx.Tx, entity, book string) error {
-	var one int
-	return tx.QueryRow(ctx, "SELECT 1 FROM accounting_books WHERE entity=$1 AND book=$2 FOR UPDATE", entity, book).Scan(&one)
-}
-
-func Apply(ctx context.Context, c *pgx.Conn, p Policy) error {
+func Apply(ctx context.Context, db DB, p Policy) error {
 	if err := p.Validate(); err != nil {
 		return err
 	}
-	return pgx.BeginFunc(ctx, c, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "INSERT INTO accounting_books VALUES($1,$2) ON CONFLICT DO NOTHING", p.Entity, p.Book); err != nil {
+	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "INSERT INTO accounting_entities VALUES($1) ON CONFLICT DO NOTHING", p.Entity); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "INSERT INTO accounting_books VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING", p.Entity, p.Book, p.Timezone, p.Currency); err != nil {
 			return err
 		}
 		if err := lock(ctx, tx, p.Entity, p.Book); err != nil {
 			return err
+		}
+		var tz, cur string
+		if err := tx.QueryRow(ctx, "SELECT timezone,currency FROM accounting_books WHERE entity=$1 AND book=$2", p.Entity, p.Book).Scan(&tz, &cur); err != nil {
+			return err
+		}
+		if tz != p.Timezone || cur != p.Currency {
+			return fmt.Errorf("book timezone and currency are fixed: %s, %s", tz, cur)
 		}
 		var same bool
 		err := tx.QueryRow(ctx, "SELECT definition=$4::jsonb FROM accounting_policies WHERE entity=$1 AND book=$2 AND version=$3", p.Entity, p.Book, p.Version, p).Scan(&same)
@@ -46,13 +102,29 @@ func Apply(ctx context.Context, c *pgx.Conn, p Policy) error {
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
-		tag, err := tx.Exec(ctx, `INSERT INTO accounting_policies(entity,book,version,effective_from,definition)
- SELECT $1,$2,$3,$4::text::date,$5::jsonb
+		rows, err := tx.Query(ctx, "SELECT definition FROM accounting_policies WHERE entity=$1 AND book=$2", p.Entity, p.Book)
+		if err != nil {
+			return err
+		}
+		prior, err := pgx.CollectRows(rows, pgx.RowTo[Policy])
+		if err != nil {
+			return err
+		}
+		for _, old := range prior {
+			for _, was := range old.Recognition {
+				if now, ok := p.recognizing(was.Purpose); ok && !reflect.DeepEqual(now, was) {
+					return fmt.Errorf("recognition coverage of %s cannot change", was.Purpose)
+				}
+			}
+		}
+		tag, err := tx.Exec(ctx, `INSERT INTO accounting_policies(entity,book,version,effective_from,definition,digest)
+ SELECT $1,$2,$3,$4::text::date,$5::jsonb,$6
  WHERE NOT EXISTS (SELECT FROM accounting_policies WHERE entity=$1 AND book=$2 AND (version >= $3 OR effective_from >= $4::text::date))
- AND NOT EXISTS (SELECT FROM accounting_events WHERE entity=$1 AND book=$2 AND accounting_date >= $4::text::date)
- AND NOT EXISTS (SELECT FROM accounting_closes WHERE entity=$1 AND book=$2 AND period >= date_trunc('month',$4::text::date)::date)`, p.Entity, p.Book, p.Version, p.EffectiveFrom, p)
+ AND NOT EXISTS (SELECT FROM event_processing WHERE entity=$1 AND book=$2 AND accounting_date >= $4::text::date)
+ AND NOT EXISTS (SELECT FROM accounting_closes WHERE entity=$1 AND book=$2 AND period >= date_trunc('month',$4::text::date)::date)`,
+			p.Entity, p.Book, p.Version, p.EffectiveFrom, p, p.Digest())
 		if err == nil && tag.RowsAffected() != 1 {
-			return fmt.Errorf("version and effective date must advance without changing posted or closed history")
+			return fmt.Errorf("version and effective date must advance without changing processed or closed history")
 		}
 		return err
 	})
@@ -65,92 +137,452 @@ func ValidatePeriod(entity, book, month string) error {
 	return nil
 }
 
-func load(ctx context.Context, tx pgx.Tx, e Event) (Result, error) {
-	var result Result
-	err := tx.QueryRow(ctx, "SELECT payload,version,action,decision_rule,reason FROM accounting_events WHERE entity=$1 AND book=$2 AND source=$3 AND event_id=$4", e.Entity, e.Book, e.Source, e.ID).Scan(&result.Event, &result.Version, &result.Action, &result.DecisionRule, &result.Reason)
-	if err != nil {
-		return Result{}, err
-	}
-	rows, err := tx.Query(ctx, "SELECT rule_id,purpose,postings FROM journal_entries WHERE entity=$1 AND book=$2 AND source=$3 AND event_id=$4 ORDER BY ordinal", e.Entity, e.Book, e.Source, e.ID)
-	if err != nil {
-		return Result{}, err
-	}
-	result.Entries, err = pgx.CollectRows(rows, pgx.RowToStructByPos[Entry])
-	return result, err
+// Submission is the stored outcome of one event: the fact and, per book that
+// handles its type, the processing status and decision.
+type Submission struct {
+	Event      Event        `json:"event"`
+	ReceivedAt time.Time    `json:"received_at"`
+	Books      []BookResult `json:"books"`
 }
 
-func Lookup(ctx context.Context, c *pgx.Conn, e Event) (Result, error) {
-	var out Result
-	err := pgx.BeginTxFunc(ctx, c, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+type BookResult struct {
+	Book           string    `json:"book"`
+	Status         string    `json:"status"`
+	AccountingDate string    `json:"accounting_date"`
+	Hold           *Hold     `json:"hold,omitempty"`
+	Decision       *Decision `json:"decision,omitempty"`
+}
+
+const (
+	StatusCompleted = "COMPLETED"
+	StatusHeld      = "HELD"
+
+	HoldClosedPeriod     = "CLOSED_PERIOD"
+	HoldCoverageConflict = "COVERAGE_CONFLICT"
+)
+
+// Hold explains why a person must look at an event before a book decides.
+type Hold struct {
+	Reason        string     `json:"reason"`
+	ClosedThrough string     `json:"closed_through,omitempty"`
+	Conflicts     []Conflict `json:"conflicts,omitempty"`
+}
+type Conflict struct {
+	Purpose string `json:"purpose"`
+	Key     string `json:"key"`
+	Source  string `json:"source"`
+	EventID string `json:"event_id"`
+}
+
+func (s Submission) Book(book string) *BookResult {
+	for i := range s.Books {
+		if s.Books[i].Book == book {
+			return &s.Books[i]
+		}
+	}
+	return nil
+}
+
+func load(ctx context.Context, tx pgx.Tx, entity, source, id string) (Submission, error) {
+	var s Submission
+	err := tx.QueryRow(ctx, "SELECT payload,received_at FROM accounting_events WHERE entity=$1 AND source=$2 AND event_id=$3", entity, source, id).Scan(&s.Event, &s.ReceivedAt)
+	if err != nil {
+		return Submission{}, err
+	}
+	rows, err := tx.Query(ctx, `SELECT p.book,p.status,to_char(p.accounting_date,'YYYY-MM-DD'),p.hold,
+ d.outcome,coalesce(d.policy_version,0),coalesce(d.evaluator,''),coalesce(d.rule_id,''),coalesce(d.reason,''),
+ (SELECT coalesce(jsonb_agg(osl_recognition_json(r.id) ORDER BY r.ordinal),'[]') FROM accounting_recognitions r
+  WHERE (r.entity,r.book,r.source,r.event_id)=(p.entity,p.book,p.source,p.event_id))
+ FROM event_processing p LEFT JOIN accounting_decisions d USING (entity,book,source,event_id)
+ WHERE p.entity=$1 AND p.source=$2 AND p.event_id=$3 ORDER BY p.book`, entity, source, id)
+	if err != nil {
+		return Submission{}, err
+	}
+	s.Books, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (BookResult, error) {
+		var b BookResult
+		var outcome *string
+		var d Decision
+		err := row.Scan(&b.Book, &b.Status, &b.AccountingDate, &b.Hold, &outcome, &d.PolicyVersion, &d.Evaluator, &d.Rule, &d.Reason, &d.Recognitions)
+		if outcome != nil {
+			d.Outcome, d.AccountingDate = *outcome, b.AccountingDate
+			b.Decision = &d
+		}
+		return b, err
+	})
+	return s, err
+}
+
+// Lookup returns a received event with every book's status and decision.
+func Lookup(ctx context.Context, db DB, entity, source, id string) (Submission, error) {
+	var out Submission
+	err := pgx.BeginTxFunc(ctx, db, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		var err error
-		out, err = load(ctx, tx, e)
+		out, err = load(ctx, tx, entity, source, id)
 		return err
 	})
 	return out, err
 }
 
-func Post(ctx context.Context, c *pgx.Conn, e Event) (Result, error) {
-	results, err := PostBatch(ctx, c, []Event{e})
-	if err != nil {
-		return Result{}, err
+// SplitEvents reads a JSON value stream, such as JSON Lines, keeping the
+// bytes of each value as received.
+func SplitEvents(data []byte) ([]json.RawMessage, error) {
+	var raws []json.RawMessage
+	d := json.NewDecoder(bytes.NewReader(data))
+	for d.More() {
+		var raw json.RawMessage
+		if err := d.Decode(&raw); err != nil {
+			return nil, err
+		}
+		raws = append(raws, raw)
 	}
-	return results[0], nil
+	if len(raws) == 0 {
+		return nil, errors.New("no events")
+	}
+	return raws, nil
 }
 
-// postLocked runs under the book lock held by PostBatch.
-func postLocked(ctx context.Context, tx pgx.Tx, e Event, cutoff *string) (Result, error) {
-	old, err := load(ctx, tx, e)
+// Submit receives a small batch of one entity atomically. Retries return the
+// stored outcome. Explicit allocation targets within the batch, not source
+// timestamps or transaction IDs, decide the processing order.
+func Submit(ctx context.Context, db DB, raws ...json.RawMessage) ([]Submission, error) {
+	if len(raws) == 0 {
+		return nil, errors.New("no events")
+	}
+	events := make([]Event, len(raws))
+	pending := make([]int, len(raws))
+	for i, raw := range raws {
+		e, err := DecodeEvent(raw)
+		if err != nil {
+			return nil, fmt.Errorf("event %d: %w", i+1, err)
+		}
+		if e.Entity != events[0].Entity && i > 0 {
+			return nil, fmt.Errorf("mixed entities")
+		}
+		events[i], pending[i] = e, i
+	}
+	entity := events[0].Entity
+	results := make([]Submission, len(events))
+	err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		var known bool
+		if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM accounting_entities WHERE entity=$1)", entity).Scan(&known); err != nil {
+			return err
+		}
+		if !known {
+			return fmt.Errorf("unknown entity %q: apply a policy first", entity)
+		}
+		if _, err := tx.Exec(ctx, "SELECT osl_lock_entity($1)", entity); err != nil {
+			return err
+		}
+		books, err := loadBooks(ctx, tx, entity)
+		if err != nil {
+			return err
+		}
+		for len(pending) > 0 {
+			var next []int
+			for _, i := range pending {
+				e := events[i]
+				if len(events) > 1 && len(e.Allocations) > 0 {
+					var waiting bool
+					err := tx.QueryRow(ctx, `SELECT NOT EXISTS(SELECT FROM accounting_events WHERE entity=$1 AND source=$2 AND event_id=$3)
+ AND EXISTS (SELECT FROM jsonb_to_recordset($4::jsonb) a(item text,purpose text) WHERE NOT EXISTS (
+  SELECT FROM recognition_coverage c WHERE c.entity=$1 AND c.purpose=a.purpose AND c.key=a.item))`, entity, e.Source, e.ID, e.Allocations).Scan(&waiting)
+					if err != nil {
+						return err
+					}
+					if waiting {
+						next = append(next, i)
+						continue
+					}
+				}
+				s, err := receive(ctx, tx, books, e, raws[i])
+				if err != nil {
+					return fmt.Errorf("%s/%s: %w", e.Source, e.ID, err)
+				}
+				results[i] = s
+			}
+			if len(next) == len(pending) {
+				e := events[next[0]]
+				return fmt.Errorf("%s/%s: missing or cyclic allocation dependency", e.Source, e.ID)
+			}
+			pending = next
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+// book holds a book's policy versions, newest effective date first.
+type book struct {
+	name     string
+	policies []Policy
+}
+
+func loadBooks(ctx context.Context, tx pgx.Tx, entity string) ([]book, error) {
+	rows, err := tx.Query(ctx, "SELECT book,definition FROM accounting_policies WHERE entity=$1 ORDER BY book,effective_from DESC", entity)
+	if err != nil {
+		return nil, err
+	}
+	var books []book
+	var name string
+	var p Policy
+	_, err = pgx.ForEachRow(rows, []any{&name, &p}, func() error {
+		if len(books) == 0 || books[len(books)-1].name != name {
+			books = append(books, book{name: name})
+		}
+		books[len(books)-1].policies = append(books[len(books)-1].policies, p)
+		return nil
+	})
+	return books, err
+}
+
+// effective returns the policy in force on the event's book-local date, if
+// the book handles the event type at all.
+func (b book) effective(e Event) (Policy, string, bool, error) {
+	date, err := b.policies[0].AccountingDate(e)
+	if err != nil {
+		return Policy{}, "", false, err
+	}
+	for _, p := range b.policies {
+		if p.EffectiveFrom <= date {
+			return p, date, p.handles(e.Type), nil
+		}
+	}
+	return Policy{}, "", false, nil
+}
+
+func receive(ctx context.Context, tx pgx.Tx, books []book, e Event, raw json.RawMessage) (Submission, error) {
+	old, err := load(ctx, tx, e.Entity, e.Source, e.ID)
 	if err == nil {
 		if !reflect.DeepEqual(old.Event, e) {
-			return Result{}, fmt.Errorf("conflicting event id %s", e.ID)
+			return Submission{}, ErrConflictingEvent
 		}
 		return old, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		return Result{}, err
+		return Submission{}, err
 	}
-	if cutoff != nil && e.Date[:7] <= *cutoff {
-		return hold(ctx, tx, e, *cutoff)
+	type target struct {
+		book   string
+		policy Policy
+		date   string
 	}
-	var p Policy
-	err = tx.QueryRow(ctx, `SELECT definition FROM accounting_policies WHERE entity=$1 AND book=$2 AND effective_from <= $3::text::date ORDER BY effective_from DESC LIMIT 1`, e.Entity, e.Book, e.Date).Scan(&p)
-	if err != nil {
-		return Result{}, fmt.Errorf("select effective policy: %w", err)
-	}
-	result, err := p.Evaluate(e)
-	if err != nil {
-		return Result{}, err
-	}
-	_, err = tx.Exec(ctx, `INSERT INTO accounting_events(entity,book,source,event_id,subject,accounting_date,version,payload,action,decision_rule,reason,expected_entries) VALUES($1,$2,$3,$4,$5,$6::text::date,$7,$8,$9,$10,$11,$12)`, e.Entity, e.Book, e.Source, e.ID, e.Subject, e.Date, p.Version, e, result.Action, result.DecisionRule, result.Reason, result.Entries)
-	if err != nil {
-		return Result{}, err
-	}
-	for i, j := range result.Entries {
-		_, err = tx.Exec(ctx, `INSERT INTO journal_entries(entity,book,source,event_id,subject,purpose,rule_id,ordinal,postings) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`, e.Entity, e.Book, e.Source, e.ID, e.Subject, j.Purpose, j.Rule, i, j.Postings)
+	var targets []target
+	for _, b := range books {
+		p, date, ok, err := b.effective(e)
 		if err != nil {
-			return Result{}, fmt.Errorf("post %s/%s: %w", e.Subject, j.Purpose, err)
+			return Submission{}, err
+		}
+		if ok {
+			targets = append(targets, target{b.name, p, date})
 		}
 	}
-	return result, nil
+	if len(targets) == 0 {
+		return Submission{}, fmt.Errorf("no book of %s handles %s at that date", e.Entity, e.Type)
+	}
+	var txn *string
+	if e.TransactionID != "" {
+		txn = &e.TransactionID
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO accounting_events(entity,source,event_id,event_type,occurred_at,transaction_id,payload,raw,digest)
+ VALUES($1,$2,$3,$4,$5::text::timestamptz,$6,$7,$8,$9)`, e.Entity, e.Source, e.ID, e.Type, e.OccurredAt, txn, e, []byte(raw), fmt.Sprintf("sha256:%x", sha256.Sum256(raw)))
+	if err != nil {
+		return Submission{}, err
+	}
+	for i, r := range e.References {
+		_, err = tx.Exec(ctx, `INSERT INTO event_references VALUES($1,$2,$3,$4,$5,$6,NULLIF($7,''),$8,NULLIF($9,''))`,
+			e.Entity, e.Source, e.ID, i, r.Relation, r.Type, r.Source, r.ID, r.Digest)
+		if err != nil {
+			return Submission{}, err
+		}
+	}
+	for _, t := range targets {
+		if err := decide(ctx, tx, t.book, t.policy, t.date, e); err != nil {
+			return Submission{}, fmt.Errorf("book %s: %w", t.book, err)
+		}
+	}
+	return load(ctx, tx, e.Entity, e.Source, e.ID)
 }
 
-// Replay verifies a posted event against the original policy without writing.
-func Replay(ctx context.Context, c *pgx.Conn, key Event) (Result, error) {
-	old, err := Lookup(ctx, c, key)
+func holdEvent(ctx context.Context, tx pgx.Tx, bk, date string, e Event, h Hold) error {
+	_, err := tx.Exec(ctx, "INSERT INTO event_processing(entity,source,event_id,book,status,hold,accounting_date) VALUES($1,$2,$3,$4,'HELD',$5,$6::text::date)",
+		e.Entity, e.Source, e.ID, bk, h, date)
+	return err
+}
+
+// decide runs under the entity lock. Closed periods and registry conflicts
+// hold the event for the book; input and configuration errors abort.
+func decide(ctx context.Context, tx pgx.Tx, bk string, p Policy, date string, e Event) error {
+	var closed *string
+	if err := tx.QueryRow(ctx, "SELECT to_char(osl_closed_through($1,$2),'YYYY-MM')", e.Entity, bk).Scan(&closed); err != nil {
+		return err
+	}
+	if closed != nil && date[:7] <= *closed {
+		return holdEvent(ctx, tx, bk, date, e, Hold{Reason: HoldClosedPeriod, ClosedThrough: *closed})
+	}
+	d, err := p.Evaluate(e)
 	if err != nil {
-		return Result{}, err
+		return err
+	}
+	var purposes, keys []string
+	for _, r := range d.Recognitions {
+		for _, k := range r.Coverage.Keys {
+			purposes, keys = append(purposes, r.Purpose), append(keys, k)
+		}
+	}
+	rows, err := tx.Query(ctx, `SELECT c.purpose,c.key,r.source,r.event_id FROM recognition_coverage c
+ JOIN accounting_recognitions r ON r.id=c.recognition_id
+ JOIN unnest($3::text[],$4::text[]) AS w(purpose,key) ON (w.purpose,w.key)=(c.purpose,c.key)
+ WHERE c.entity=$1 AND c.book=$2 ORDER BY c.purpose,c.key COLLATE "C"`, e.Entity, bk, purposes, keys)
+	if err != nil {
+		return err
+	}
+	conflicts, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Conflict])
+	if err != nil {
+		return err
+	}
+	if len(conflicts) > 0 {
+		return holdEvent(ctx, tx, bk, date, e, Hold{Reason: HoldCoverageConflict, Conflicts: conflicts})
+	}
+	_, err = tx.Exec(ctx, "INSERT INTO event_processing(entity,source,event_id,book,status,accounting_date) VALUES($1,$2,$3,$4,'COMPLETED',$5::text::date)", e.Entity, e.Source, e.ID, bk, date)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO accounting_decisions(entity,book,source,event_id,policy_version,evaluator,outcome,rule_id,reason,accounting_date,plan)
+ VALUES($1,$2,$3,$4,$5,$6,$7,NULLIF($8,''),NULLIF($9,''),$10::text::date,$11)`, e.Entity, bk, e.Source, e.ID, d.PolicyVersion, d.Evaluator, d.Outcome, d.Rule, d.Reason, date, d.Recognitions)
+	if err != nil {
+		return err
+	}
+	cur, _ := money.Lookup(p.Currency)
+	minor := func(s string) int64 { n, _ := money.Parse(cur, s); return n.Minor }
+	for i, r := range d.Recognitions {
+		var count, total *int64
+		if r.Coverage.Mode == CoverageScope {
+			t := minor(r.Coverage.Total)
+			count, total = &r.Coverage.Count, &t
+		}
+		var rid, entry int64
+		err = tx.QueryRow(ctx, `INSERT INTO accounting_recognitions(entity,book,source,event_id,ordinal,purpose,rule_id,coverage_mode,namespace,coverage_count,coverage_total,currency,amount)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id`, e.Entity, bk, e.Source, e.ID, i, r.Purpose, r.Rule, r.Coverage.Mode, r.Coverage.Namespace, count, total, r.Currency, minor(r.Amount)).Scan(&rid)
+		if err != nil {
+			return err
+		}
+		for _, k := range r.Coverage.Keys {
+			if _, err = tx.Exec(ctx, "INSERT INTO recognition_coverage VALUES($1,$2,$3,$4,$5)", e.Entity, bk, r.Purpose, k, rid); err != nil {
+				return err
+			}
+		}
+		err = tx.QueryRow(ctx, "INSERT INTO journal_entries(recognition_id,entity,book,currency) VALUES($1,$2,$3,$4) RETURNING id", rid, e.Entity, bk, r.Currency).Scan(&entry)
+		if err != nil {
+			return err
+		}
+		for n, l := range r.Lines {
+			var dims any
+			if len(l.Dimensions) > 0 {
+				dims = l.Dimensions
+			}
+			_, err = tx.Exec(ctx, `INSERT INTO journal_lines VALUES($1,$2,$3,$4,$5,$6,$7,$8,NULLIF($9,''),NULLIF($10,''),$11)`,
+				entry, n, e.Entity, bk, l.Account, l.Side, minor(l.Amount), l.Field, l.Party, l.Item, dims)
+			if err != nil {
+				return err
+			}
+			for k, a := range l.Allocations {
+				tag, err := tx.Exec(ctx, `INSERT INTO allocations(entry_id,line_no,ordinal,item,purpose,target_entry_id,target_line_no,amount)
+ SELECT $1,$2,$3,$4,$5,o.entry_id,o.line_no,$6 FROM recognition_coverage c
+ JOIN journal_entries j ON j.recognition_id=c.recognition_id JOIN journal_lines o ON o.entry_id=j.id
+ WHERE (c.entity,c.book,c.purpose,c.key)=($7,$8,$5,$4) AND o.item='open' AND o.account=$9`,
+					entry, n, k, a.Item, a.Purpose, minor(a.Amount), e.Entity, bk, l.Account)
+				if err != nil {
+					return err
+				}
+				if tag.RowsAffected() != 1 {
+					return fmt.Errorf("no open %s item for %s/%s", l.Account, a.Item, a.Purpose)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// Replay re-evaluates a recorded decision with its pinned policy version and
+// checks the result is identical. A decision recorded by another evaluator
+// version cannot be replayed by this build and is reported as such.
+func Replay(ctx context.Context, db DB, entity, bk, source, id string) (Decision, error) {
+	s, err := Lookup(ctx, db, entity, source, id)
+	if err != nil {
+		return Decision{}, err
+	}
+	b := s.Book(bk)
+	if b == nil || b.Decision == nil {
+		return Decision{}, fmt.Errorf("no decision for %s/%s in book %s", source, id, bk)
+	}
+	if b.Decision.Evaluator != Evaluator {
+		return Decision{}, fmt.Errorf("decided by %s; this build runs %s", b.Decision.Evaluator, Evaluator)
 	}
 	var p Policy
-	err = c.QueryRow(ctx, "SELECT definition FROM accounting_policies WHERE entity=$1 AND book=$2 AND version=$3", key.Entity, key.Book, old.Version).Scan(&p)
+	err = pgx.BeginTxFunc(ctx, db, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, "SELECT definition FROM accounting_policies WHERE entity=$1 AND book=$2 AND version=$3", entity, bk, b.Decision.PolicyVersion).Scan(&p)
+	})
 	if err != nil {
-		return Result{}, err
+		return Decision{}, err
 	}
-	got, err := p.Evaluate(old.Event)
+	got, err := p.Evaluate(s.Event)
 	if err != nil {
-		return Result{}, err
+		return Decision{}, err
 	}
-	if !reflect.DeepEqual(got, old) {
-		return Result{}, fmt.Errorf("replay mismatch for %s/%s", key.Source, key.ID)
+	if !reflect.DeepEqual(got, *b.Decision) {
+		return Decision{}, fmt.Errorf("%w: %s/%s", ErrReplayMismatch, source, id)
 	}
 	return got, nil
+}
+
+func listEvents(ctx context.Context, db DB, bk, query string, args ...any) ([]Submission, error) {
+	var out []Submission
+	err := pgx.BeginTxFunc(ctx, db, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		type key struct{ Entity, Source, ID string }
+		keys, err := pgx.CollectRows(rows, pgx.RowToStructByPos[key])
+		if err != nil {
+			return err
+		}
+		out = make([]Submission, 0, len(keys))
+		for _, k := range keys {
+			s, err := load(ctx, tx, k.Entity, k.Source, k.ID)
+			if err != nil {
+				return err
+			}
+			s.Books = slices.DeleteFunc(s.Books, func(b BookResult) bool { return b.Book != bk })
+			out = append(out, s)
+		}
+		return nil
+	})
+	return out, err
+}
+
+// Trace follows a correlation ID through one book, including events with no
+// journal and events held for review.
+func Trace(ctx context.Context, db DB, entity, bk, transaction string) ([]Submission, error) {
+	if !token.MatchString(transaction) {
+		return nil, fmt.Errorf("invalid transaction_id")
+	}
+	return listEvents(ctx, db, bk, `SELECT e.entity,e.source,e.event_id FROM accounting_events e
+ JOIN event_processing p ON (p.entity,p.source,p.event_id,p.book)=(e.entity,e.source,e.event_id,$2)
+ WHERE e.entity=$1 AND e.transaction_id=$3 ORDER BY e.occurred_at,e.received_at,e.source,e.event_id`, entity, bk, transaction)
+}
+
+// Held lists events a book holds for review whose book-local date falls in
+// the month.
+func Held(ctx context.Context, db DB, entity, bk, month string) ([]Submission, error) {
+	if err := ValidatePeriod(entity, bk, month); err != nil {
+		return nil, err
+	}
+	return listEvents(ctx, db, bk, `SELECT p.entity,p.source,p.event_id FROM event_processing p JOIN accounting_events e USING (entity,source,event_id)
+ WHERE p.entity=$1 AND p.book=$2 AND p.status='HELD'
+ AND p.accounting_date >= $3::text::date AND p.accounting_date < $3::text::date + interval '1 month'
+ ORDER BY e.received_at,p.source,p.event_id`, entity, bk, month+"-01")
 }

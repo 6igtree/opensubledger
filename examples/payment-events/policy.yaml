@@ -2,6 +2,8 @@ entity: services
 book: primary
 version: 1
 effectiveFrom: "2026-01-01"
+timezone: Asia/Tokyo
+currency: JPY
 accounts:
   - {code: ar, name: 売掛金, type: asset}
   - {code: revenue, name: 役務売上, type: revenue}
@@ -9,6 +11,10 @@ accounts:
   - {code: bank, name: 普通預金, type: asset}
   - {code: fee, name: 支払手数料, type: expense}
   - {code: advance, name: 前受金, type: liability}
+recognition:
+  - {purpose: service, coverage: item, namespace: services}
+  - {purpose: capture, coverage: item, namespace: payments}
+  - {purpose: settlement, coverage: item, namespace: bank}
 rules:
   - id: service-revenue
     event: service.completed
@@ -20,12 +26,12 @@ rules:
   - id: unsuccessful-attempt
     event: payment.failed
     purpose: attempt
-    action: NO_POSTING
+    outcome: NO_POSTING_REQUIRED
     reason: 決済失敗で債権の金額に変更なし
   - id: retries-ended
     event: payment.retry_exhausted
     purpose: recovery
-    action: NO_POSTING
+    outcome: NO_POSTING_REQUIRED
     reason: 再試行終了時点では債権の放棄・貸倒は未確定
   - id: capture-receivable
     event: payment.captured

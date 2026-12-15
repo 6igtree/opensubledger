@@ -32,9 +32,9 @@ td small{white-space:normal;min-width:200px}article{min-width:160px}.kpis{flex-w
 {{with .Note}}<aside>{{.}}</aside>{{end}}
 <section><div class="heading"><h2>取引明細</h2><small>金額は{{(index .Columns 0).Name}}</small></div>
 {{range .Groups}}{{$name := .Name}}{{range .Events}}{{$event:=.Event}}
-<details><summary><b>{{with index .Event.Attributes $.Headline}}{{.}}{{else}}{{.Event.Subject}}{{end}}<small>{{.Event.Date}}　{{.Event.Subject}}</small></b><span>{{$name}}<small>{{range $.Detail}}{{index $event.Attributes .}}　{{end}}</small></span><strong>{{yen (index .Event.Amounts (index $.Columns 0).Amount)}}</strong></summary>
+<details><summary><b>{{with index .Event.Attributes $.Headline}}{{.}}{{else}}{{.Subject}}{{end}}<small>{{.Decision.AccountingDate}}　{{.Subject}}</small></b><span>{{$name}}<small>{{range $.Detail}}{{index $event.Attributes .}}　{{end}}</small></span><strong>{{yen (index .Event.Amounts (index $.Columns 0).Amount).Value}}</strong></summary>
 <div class="scroll"><table><thead><tr><th>適用ルール</th><th>金額の参照元</th><th>勘定科目</th><th>借方</th><th>貸方</th></tr></thead><tbody>
-{{range .Entries}}{{$rule:=.Rule}}{{range .Postings}}<tr><td><code>{{$rule}} · v{{$.Version}}</code></td><td><code>{{.Field}}</code></td><td>{{index $.Names .Account}}</td><td>{{if eq .Side "debit"}}{{yen .Yen}}{{else}}—{{end}}</td><td>{{if eq .Side "credit"}}{{yen .Yen}}{{else}}—{{end}}</td></tr>{{end}}{{end}}
+{{range .Decision.Recognitions}}{{$rule:=.Rule}}{{range .Lines}}<tr><td><code>{{$rule}} · v{{$.Version}}</code></td><td><code>{{.Field}}</code></td><td>{{index $.Names .Account}}</td><td>{{if eq .Side "debit"}}{{yen .Amount}}{{else}}—{{end}}</td><td>{{if eq .Side "credit"}}{{yen .Amount}}{{else}}—{{end}}</td></tr>{{end}}{{end}}
 </tbody></table></div></details>
 {{end}}{{end}}</section>
 <small>入力ファイルを使った試算です。帳簿への登録や送金は行いません。</small>

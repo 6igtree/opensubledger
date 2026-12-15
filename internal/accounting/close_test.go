@@ -3,11 +3,10 @@ package accounting
 import (
 	"context"
 	"errors"
-	"github.com/jackc/pgx/v5"
 	"testing"
 )
 
-func closeForTest(ctx context.Context, c *pgx.Conn, entity, book, month string) error {
+func closeForTest(ctx context.Context, c DB, entity, book, month string) error {
 	r := Request{entity, book, month, "test-" + month}
 	closed, err := r.Prepare(ctx, c)
 	if err != nil || closed {
@@ -30,7 +29,7 @@ func TestApproval(t *testing.T) {
 	p := paymentPolicy(t)
 	must(Apply(ctx, c, p))
 	events := paymentExample(t, "service")
-	_, err := Post(ctx, c, events[0])
+	_, err := post(ctx, c, events[0])
 	must(err)
 	r := Request{p.Entity, p.Book, "2026-12", "first"}
 	check := func(want string, approve bool) {
@@ -43,7 +42,7 @@ func TestApproval(t *testing.T) {
 	}
 	_, err = r.Prepare(ctx, c)
 	must(err)
-	_, err = Post(ctx, c2, events[1])
+	_, err = post(ctx, c2, events[1])
 	must(err)
 	_, err = r.Prepare(ctx, c)
 	must(err)
@@ -65,22 +64,7 @@ func TestApproval(t *testing.T) {
 	check("CLOSED", true)
 	report, err = MonthEnd(ctx, c, p.Entity, p.Book, r.Month)
 	must(err)
-	if !report.Closed || len(report.Items) != 1 {
+	if !report.Closed || len(report.Items) != 1 || report.Items[0].Remaining != "10000" {
 		t.Fatal(report)
-	}
-}
-func TestMissingJournal(t *testing.T) {
-	ctx, c, _ := testDB(t)
-	p := paymentPolicy(t)
-	if err := Apply(ctx, c, p); err != nil {
-		t.Fatal(err)
-	}
-	_, err := c.Exec(ctx, `INSERT INTO accounting_events(entity,book,source,event_id,subject,accounting_date,version,payload) VALUES('services','primary','product','missing','s','2026-12-15',1,'{}')`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := Request{p.Entity, p.Book, "2026-12", "test"}
-	if _, err = r.Prepare(ctx, c); !errors.Is(err, ErrReconcile) {
-		t.Fatal(err)
 	}
 }

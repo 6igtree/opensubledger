@@ -4,17 +4,17 @@
 
 ## 共通コアの実装確認
 
-2026-12-16、コード e5de137 を対象に確認。独立した配送デモの機能は含めない。
+2026-12-16、Phase 1 完了時点のコードを対象に確認。独立した配送デモの機能は含めない。
 
 | 原則 | 現在の根拠 | 制約・残課題 |
 |---|---|---|
-| ① 業種非依存 | [ルール評価](internal/accounting/rules.go)は属性と金額を参照し、[異業種の例](internal/accounting/rules_test.go)を同じ経路で処理する | 配送専用処理は別の試作。正式画面への統合は未完了 |
-| ② 会計イベント駆動 | [登録処理](internal/accounting/store.go)は1入力に対して仕訳不要または複数仕訳を保存する | 独立した会計イベント、多対多の根拠、個別と集計の重複排除は未実装。JSONLの一括取込は個々の入力を処理する |
-| ③ 責務分離 | [入力と計上](internal/accounting/rules.go)は上流が算出した金額を使う | 税計算結果の来歴やERP転記結果との照合は今後の対象 |
-| ④ 発生主義 | [後払い・前払いテスト](internal/accounting/batch_test.go)で決済失敗後の債権維持と前受金振替を検証 | 認識日は入力の会計日と方針に依存。適切な方針の選択は導入側が担う |
-| ⑤ 整合性 | [DB制約](internal/accounting/schema.sql)で貸借一致、キーの一意性、更新・削除拒否、消込上限、期間ロックを検査 | JPYのみ。異なる識別子で届く同一事象には共通の認識キーが必要 |
-| ⑥ 監査可能性 | [再評価](internal/accounting/store.go)と[追跡](internal/accounting/batch.go)で入力・ルール版・仕訳不要の理由を確認可能 | 正規化済み入力を保存。原証憑、旧評価器、汎用訂正履歴、ERPまでの追跡は未完了 |
-| ⑦ 継続実行 | [月次締め](internal/closing/closing.go)はTemporalで承認を待ち、[判断と締め結果](internal/accounting/close.go)をPostgreSQLに保存 | 取込・仕訳はDBトランザクション。別取込をまたぐ到着待ちと再開は未実装 |
+| ① 業種非依存 | [評価器](internal/accounting/evaluate.go)は属性・金額・役割を参照するだけで、[8つのユースケース](internal/accounting/scenario_test.go)を同じ経路で処理する | 配送専用処理は別の試作。正式画面への統合は未完了 |
+| ② 会計イベント駆動 | [公開スキーマ](spec/accounting-event.v1.schema.json)の1入力から帳簿ごとに判断し、0件以上の認識を作る。集計は scope、個別は item で Registry に登録する | 判断の更新（再認識）と別取込間の依存待ちは Phase 2 |
+| ③ 責務分離 | 金額・税額は上流の計算結果を受け取り、[税内訳](DOMAIN.md)は参照と形式のみ検証する | ERP転記結果との照合は Phase 4 |
+| ④ 発生主義 | [決済失敗・前払いのテスト](internal/accounting/batch_test.go)で債権の維持と前受金の振替を検証 | 認識時点の方針選択は導入側が担う |
+| ⑤ 整合性 | [DB制約とトリガー](internal/accounting/schema.sql)で貸借一致、Registry の一意性、期待仕訳との一致、追記のみ、期間ロック、消込上限、法人・帳簿の参照整合をコミット時まで検査 | DBロールの分離は Phase 2。現行は所有者権限で接続するため、所有者はトリガーを無効化できる（締め時に再照合して検出） |
+| ⑥ 監査可能性 | [再評価](internal/accounting/store.go)で方針版・評価器版が同じなら同じ判断を再現する。原本バイト列とハッシュ、参照関係、保留理由を保存 | 旧評価器の実行は不可（版の不一致として報告）。汎用訂正履歴、ERPまでの追跡は未完了 |
+| ⑦ 継続実行 | [月次締め](internal/closing/closing.go)はTemporalで承認を待ち、[判断と締め結果](internal/accounting/close.go)をPostgreSQLに保存 | 取込・仕訳は同期のDBトランザクション |
 
 ## 目標構成
 
@@ -38,33 +38,48 @@ Goのモジュラーモノリス内の論理境界を示す。配置単位やリ
 
 ### 実行経路
 
-現行はCLIと締めWorker。APIとWorkerの分離、Connect RPCとReactは計画段階。単純な記帳は同期トランザクションで完結できる。依存イベント待ち、承認、外部検証、大量取込の進行、繰延、締め、ERP連携と障害復旧は必要に応じてTemporalで制御する。イベントごとのWorkflowは必須にしない。履歴にはID、期間、結果を渡し、明細はDBからActivityが読み取る。同期・非同期とも同じコアで確定する。
+現行はCLIと締めWorker。どちらも [internal/accounting](internal/accounting/store.go) のアプリケーション関数（Submit、Lookup、Trace、Held、Replay、MonthEnd、締めの Prepare・Decide 等）を呼ぶ。関数は `*pgx.Conn` と接続プールの両方を受け付け、1呼び出しを1トランザクションで完結する。Phase 3 の Connect RPC API は同じ関数を公開するだけの層とし、会計判断を持たない。Reactの画面は Phase 4。単純な記帳は同期トランザクションで完結できる。依存イベント待ち、承認、外部検証、大量取込の進行、繰延、締め、ERP連携と障害復旧は必要に応じてTemporalで制御する。イベントごとのWorkflowは必須にしない。履歴にはID、期間、結果を渡し、明細はDBからActivityが読み取る。同期・非同期とも同じコアで確定する。
 
 現行の[締めWorkflow](internal/closing/closing.go)は実行期限が7日で、期限切れ時にDBの申請が未決のまま残り得る。今後はRun IDでDBと実行状態を突合し、停止と期限切れを区別する。確定済み結果を優先し、未決の終了案件だけに失効履歴を追加する。再申請時は再照合し、旧Runへの承認を流用しない。
 
-### 永続化（目標）
+### 永続化
 
-イベント識別情報、判断、認識、Registry・Coverage、仕訳・明細、未消込・配賦、期間、締めスナップショットの識別情報と対象、ERP出力対応はリレーショナルに管理する。入力ペイロード、拡張属性、ルールの定義スナップショット、外部応答・検証の詳細にはJSONBを使える。バイト単位の原本が必要なら正規化済みJSONと別に保持する。
+イベント識別情報、処理状態、判断、認識、Registry、仕訳・明細・配賦、締めとスナップショットはリレーショナルに管理する。入力の正規化済み内容、拡張属性、方針の定義スナップショット、期待仕訳はJSONBに置き、入力は受信したバイト列とハッシュも保存する。正式リリース前は移行を作らず、スキーマ版が異なるDBの `init` は失敗する。
 
-現行は[仕訳1行のJSONB配列](internal/accounting/schema.sql)を検査する。正規化後は明細の追加も含めて確定後の変更を拒否する。認識キー確保、認識・仕訳ヘッダー・全明細、関連する未消込項目・配賦を同一トランザクションで確定する。行単位の制約に加え、確定時にDBで空仕訳、片側欠落、貸借不一致、期待仕訳との差を検査する。移行前後で明細順、残高、消込、確定CSVを突合する。
+判断、認識、Registry、仕訳ヘッダー、全明細、配賦は同じトランザクションでのみ作成できる（判断の作成トランザクションIDで検査）。コミット時に空仕訳、片側欠落、貸借不一致、認識額との差、配賦の不足、期待仕訳との差を検査する。全表で UPDATE・DELETE・TRUNCATE を拒否する。
 
+### DB レベルの整合性と権限
+
+会計上の不変条件は、Goのドメイン検証（入力と方針）、DBの制約・トリガー（直接SQLを含む全書込み）、トランザクションと法人単位のロック（同時実行）、締め時の再照合（多重防御）の組み合わせで守る。
+
+| 不変条件 | 主な防御 |
+|---|---|
+| 貸借一致・期待仕訳との一致 | コミット時の制約トリガー。締め時に再照合 |
+| 認識の重複防止 | Registry の一意制約。事前照会で衝突を保留に回し、一意制約を最終判定とする |
+| 確定記録の不変性 | 全表の更新・削除・TRUNCATE 拒否。確定済みの仕訳への明細・配賦の追加拒否 |
+| 期間ロック | 処理状態の作成時に最新の締め月以前を拒否。締めは連続月のみ |
+| 消込上限 | 配賦の作成時に法人ロックの下で残額を検査 |
+| 法人・帳簿の分離 | 複合外部キー（認識・Registry・仕訳・明細が同じ法人・帳簿を参照） |
+| 締めとスナップショット | 締めと同じトランザクションでのスナップショット作成を必須にする |
+
+トリガーは表の所有者やスーパーユーザーなら無効化できる。Phase 2 で所有者（スキーマ作成）とアプリケーション用ロールを分け、アプリケーションと拡張は会計表を直接更新できない権限で接続する。
 
 ```mermaid
 erDiagram
   TRANSACTION }o--o{ BUSINESS_EVENT : groups
   BUSINESS_EVENT }o--o{ ACCOUNTING_EVENT : supports
-  AGGREGATE_INPUT }o--o{ ACCOUNTING_EVENT : supports
-  ACCOUNTING_EVENT ||--o{ ACCOUNTING_DECISION : evaluated
+  ACCOUNTING_EVENT ||--o{ EVENT_PROCESSING : "status per book"
+  EVENT_PROCESSING ||--o| ACCOUNTING_DECISION : completes
   ACCOUNTING_BOOK ||--o{ ACCOUNTING_DECISION : governs
   ACCOUNTING_DECISION ||--o{ ACCOUNTING_RECOGNITION : confirms
   ACCOUNTING_RECOGNITION ||--|{ JOURNAL_ENTRY : generates
-  JOURNAL_ENTRY ||--|{ POSTING : contains
-  POSTING ||--o| OPEN_ITEM : creates
-  OPEN_ITEM ||--o{ ALLOCATION : applies
-  SETTLEMENT_LINE ||--o{ ALLOCATION : funds
+  ACCOUNTING_RECOGNITION ||--|{ RECOGNITION_COVERAGE : claims
+  JOURNAL_ENTRY ||--|{ JOURNAL_LINE : contains
+  JOURNAL_LINE ||--o{ ALLOCATION : "settles (open item)"
+  JOURNAL_LINE ||--o{ ALLOCATION : "funds (settle line)"
   ACCOUNTING_PERIOD ||--o{ CLOSING_RUN : versions
   CLOSING_RUN ||--o{ SNAPSHOT_ITEM : freezes
-  JOURNAL_ENTRY ||--o{ SNAPSHOT_ITEM : included
+  JOURNAL_LINE }o--o{ SNAPSHOT_ITEM : included
   SNAPSHOT_ITEM }o--o{ EXPORT_ITEM : mapped
 ```
 
@@ -82,4 +97,4 @@ erDiagram
 
 ## 会計上の整合性
 
-[4つの検証軸](VISION.md)のうち、現行の会計コアはイベント登録と同じトランザクションで期待仕訳を固定する。月次締めは帳簿をロックして期間順序と当月の仕訳集合を準備時・承認時に検証する。将来は期待仕訳を帳簿別の Accounting Decision に関連付け、認識ID単位で照合する。[上流照合](docs/audit.md)と[ERP向けの仕訳集約](docs/integrations.md)は別工程として計画している。
+[4つの検証軸](VISION.md)のうち、現行の会計コアは帳簿別の Accounting Decision に期待仕訳を固定し、コミット時と月次締めの準備時・承認時に認識単位で照合する。[上流照合](docs/audit.md)と[ERP向けの仕訳集約](docs/integrations.md)は別工程として計画している。

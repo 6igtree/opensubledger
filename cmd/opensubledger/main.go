@@ -3,8 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	temporallog "go.temporal.io/sdk/log"
 	"io"
 	"log"
 	"log/slog"
@@ -14,30 +14,28 @@ import (
 	"github.com/6igtree/opensubledger/internal/closing"
 	"github.com/jackc/pgx/v5"
 	"go.temporal.io/sdk/client"
+	temporallog "go.temporal.io/sdk/log"
 )
 
 const usage = `opensubledger init
 opensubledger parties apply DIRECTORY.yaml
-opensubledger held ENTITY BOOK YYYY-MM
-opensubledger party-balances ENTITY BOOK YYYY-MM
 opensubledger party-code ENTITY PARTY ROLE SYSTEM
 opensubledger rules validate|apply POLICY.yaml
 opensubledger preview POLICY.yaml EVENT.json
-opensubledger post EVENT.json
-opensubledger batch EVENTS.jsonl
+opensubledger submit EVENTS.json|EVENTS.jsonl
+opensubledger show ENTITY SOURCE EVENT_ID
+opensubledger replay ENTITY BOOK SOURCE EVENT_ID
 opensubledger trace ENTITY BOOK TRANSACTION_ID
-opensubledger show|replay ENTITY BOOK SOURCE EVENT_ID
-opensubledger balances|journal ENTITY BOOK YYYY-MM
-opensubledger close ENTITY BOOK YYYY-MM [--async]
+opensubledger held ENTITY BOOK YYYY-MM
+opensubledger balances|journal|party-balances ENTITY BOOK YYYY-MM
+opensubledger close ENTITY BOOK YYYY-MM
 opensubledger review RUN_ID
 opensubledger approve|reject RUN_ID REVIEWER`
 
-func readEvent(path string) (accounting.Event, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return accounting.Event{}, err
-	}
-	return accounting.DecodeEvent(data)
+// arity lists the argument count of each command, including its name.
+var arity = map[string]int{
+	"init": 1, "parties": 3, "party-code": 5, "rules": 3, "preview": 3, "submit": 2, "show": 4, "replay": 5,
+	"trace": 4, "held": 4, "balances": 4, "journal": 4, "party-balances": 4, "close": 4, "review": 2, "approve": 3, "reject": 3,
 }
 
 func run(ctx context.Context, args []string, w io.Writer) error {
@@ -46,175 +44,149 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 		return err
 	}
 	op := args[0]
-	var policy accounting.Policy
-	var event accounting.Event
-	var events []accounting.Event
-	var err error
+	if n, ok := arity[op]; !ok || len(args) != n || op == "rules" && args[1] != "validate" && args[1] != "apply" || op == "parties" && args[1] != "apply" {
+		return fmt.Errorf("usage: %s", usage)
+	}
 	out := json.NewEncoder(w)
 	out.SetIndent("", "  ")
+	// Offline commands need neither the database nor Temporal.
 	switch {
-	case len(args) == 3 && (op == "preview" || op == "rules" && (args[1] == "validate" || args[1] == "apply")):
+	case op == "preview" || op == "rules":
 		path := args[2]
 		if op == "preview" {
 			path = args[1]
 		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		policy, err = accounting.Parse(data)
+		policy, err := readPolicy(path)
 		if err != nil {
 			return err
 		}
 		if op == "preview" {
-			event, err = readEvent(args[2])
+			data, err := os.ReadFile(args[2])
 			if err != nil {
 				return err
 			}
-			result, err := policy.Evaluate(event)
+			e, err := accounting.DecodeEvent(data)
 			if err != nil {
 				return err
 			}
-			return out.Encode(result)
+			d, err := policy.Evaluate(e)
+			if err != nil {
+				return err
+			}
+			return out.Encode(d)
 		}
 		if args[1] == "validate" {
 			_, err = fmt.Fprintf(w, "valid: %s/%s v%d (%d rules)\n", policy.Entity, policy.Book, policy.Version, len(policy.Rules))
 			return err
 		}
-	case op == "batch" && len(args) == 2:
-		f, err := os.Open(args[1])
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		events, err = accounting.DecodeBatch(f)
-		if err != nil {
-			return err
-		}
-	case op == "post" && len(args) == 2:
-		event, err = readEvent(args[1])
-		if err != nil {
-			return err
-		}
-	case op == "close" && (len(args) == 4 || len(args) == 5 && args[4] == "--async"):
-		p := closing.Period{Entity: args[1], Book: args[2], Month: args[3]}
-		client, err := temporalClient(ctx)
-		if err != nil {
-			return err
-		}
-		defer client.Close()
-		execution, err := closing.Start(ctx, client, p)
-		if err != nil {
-			return err
-		}
-		return out.Encode(map[string]string{"workflow_id": execution.GetID(), "run_id": execution.GetRunID()})
-	case op == "review" && len(args) == 2, (op == "approve" || op == "reject") && len(args) == 3:
-	case op == "parties" && len(args) == 3 && args[1] == "apply", op == "party-code" && len(args) == 5:
-	case (op == "held" || op == "party-balances" || op == "balances" || op == "journal" || op == "trace") && len(args) == 4, op == "init" && len(args) == 1, (op == "show" || op == "replay") && len(args) == 5:
-	default:
-		return fmt.Errorf("usage: %s", usage)
-	}
-	url := os.Getenv("OPENSUBLEDGER_DATABASE_URL")
-	if url == "" {
-		return fmt.Errorf("set OPENSUBLEDGER_DATABASE_URL")
-	}
-	c, err := pgx.Connect(ctx, url)
-	if err != nil {
-		return err
-	}
-	defer c.Close(ctx)
-	var result accounting.Result
-	switch op {
-	case "parties":
-		data, err := os.ReadFile(args[2])
-		if err != nil {
-			return err
-		}
-		return accounting.ImportParties(ctx, c, data)
-	case "party-code":
-		var code string
-		err = c.QueryRow(ctx, "SELECT external_id FROM counterparty_refs WHERE entity=$1 AND party=$2 AND role=$3 AND system_id=$4", args[1], args[2], args[3], args[4]).Scan(&code)
-		if err != nil {
-			return fmt.Errorf("counterparty mapping unavailable: %w", err)
-		}
-		return out.Encode(map[string]string{"code": code})
-	case "held":
-		r, err := accounting.Held(ctx, c, args[1], args[2], args[3])
-		if err != nil {
-			return err
-		}
-		return out.Encode(r)
-	case "party-balances":
-		r, err := accounting.PartyBalances(ctx, c, args[1], args[2], args[3])
-		if err != nil {
-			return err
-		}
-		return out.Encode(r)
-	case "init":
-		return accounting.Init(ctx, c)
-	case "rules":
-		return accounting.Apply(ctx, c, policy)
-	case "trace":
-		results, err := accounting.Trace(ctx, c, args[1], args[2], args[3])
-		if err != nil {
-			return err
-		}
-		return out.Encode(results)
-	case "batch":
-		results, err := accounting.PostBatch(ctx, c, events)
-		if err != nil {
-			return err
-		}
-		return out.Encode(results)
-	case "journal":
-		return accounting.JournalCSV(ctx, c, args[1], args[2], args[3], w)
-	case "balances":
-		report, err := accounting.MonthEnd(ctx, c, args[1], args[2], args[3])
-		if err != nil {
-			return err
-		}
-		return out.Encode(report)
-	case "review", "approve", "reject":
-		var p closing.Period
-		var summary accounting.Review
-		var state, reviewer string
-		err = c.QueryRow(ctx, `SELECT entity,book,to_char(period,'YYYY-MM'),summary,coalesce(outcome,'PENDING'),coalesce(reviewer,'')
- FROM close_reviews LEFT JOIN close_decisions USING(run_id) WHERE run_id=$1`, args[1]).Scan(&p.Entity, &p.Book, &p.Month, &summary, &state, &reviewer)
-		if err == pgx.ErrNoRows {
-			return fmt.Errorf("review unavailable: check workflow status and run ID")
-		}
-		if err != nil {
-			return err
-		}
-		if op == "review" {
-			return out.Encode(map[string]any{"period": p, "run_id": args[1], "summary": summary, "decision": state, "reviewer": reviewer})
-		}
-		if state != "PENDING" {
-			return fmt.Errorf("already decided: %s", state)
-		}
-		if !accounting.ValidReviewer(args[2]) {
-			return fmt.Errorf("invalid reviewer ID")
-		}
+	case op == "close":
 		tc, err := temporalClient(ctx)
 		if err != nil {
 			return err
 		}
 		defer tc.Close()
-		if err = tc.SignalWorkflow(ctx, p.ID(), args[1], closing.Signal, closing.Decision{Action: op, Reviewer: args[2]}); err != nil {
+		execution, err := closing.Start(ctx, tc, closing.Period{Entity: args[1], Book: args[2], Month: args[3]})
+		if err != nil {
 			return err
 		}
-		return out.Encode(map[string]string{"submitted": op, "run_id": args[1]})
-	case "replay":
-		result, err = accounting.Replay(ctx, c, accounting.Event{Entity: args[1], Book: args[2], Source: args[3], ID: args[4]})
-	case "show":
-		result, err = accounting.Lookup(ctx, c, accounting.Event{Entity: args[1], Book: args[2], Source: args[3], ID: args[4]})
-	case "post":
-		result, err = accounting.Post(ctx, c, event)
+		return out.Encode(map[string]string{"workflow_id": execution.GetID(), "run_id": execution.GetRunID()})
 	}
+	url := os.Getenv("OPENSUBLEDGER_DATABASE_URL")
+	if url == "" {
+		return fmt.Errorf("set OPENSUBLEDGER_DATABASE_URL")
+	}
+	db, err := pgx.Connect(ctx, url)
 	if err != nil {
 		return err
 	}
+	defer db.Close(ctx)
+	result, err := execute(ctx, db, args, w)
+	if err != nil || result == nil {
+		return err
+	}
 	return out.Encode(result)
+}
+
+// execute calls the same application functions a future API exposes.
+func execute(ctx context.Context, db accounting.DB, args []string, w io.Writer) (any, error) {
+	switch args[0] {
+	case "init":
+		return nil, accounting.Init(ctx, db)
+	case "rules":
+		p, err := readPolicy(args[2])
+		if err != nil {
+			return nil, err
+		}
+		return nil, accounting.Apply(ctx, db, p)
+	case "parties":
+		data, err := os.ReadFile(args[2])
+		if err != nil {
+			return nil, err
+		}
+		return nil, accounting.ImportParties(ctx, db, data)
+	case "party-code":
+		code, err := accounting.PartyCode(ctx, db, args[1], args[2], args[3], args[4])
+		if err != nil {
+			return nil, fmt.Errorf("counterparty mapping unavailable: %w", err)
+		}
+		return map[string]string{"code": code}, nil
+	case "submit":
+		data, err := os.ReadFile(args[1])
+		if err != nil {
+			return nil, err
+		}
+		raws, err := accounting.SplitEvents(data)
+		if err != nil {
+			return nil, err
+		}
+		return accounting.Submit(ctx, db, raws...)
+	case "show":
+		return accounting.Lookup(ctx, db, args[1], args[2], args[3])
+	case "replay":
+		return accounting.Replay(ctx, db, args[1], args[2], args[3], args[4])
+	case "trace":
+		return accounting.Trace(ctx, db, args[1], args[2], args[3])
+	case "held":
+		return accounting.Held(ctx, db, args[1], args[2], args[3])
+	case "balances":
+		return accounting.MonthEnd(ctx, db, args[1], args[2], args[3])
+	case "party-balances":
+		return accounting.PartyBalances(ctx, db, args[1], args[2], args[3])
+	case "journal":
+		return nil, accounting.JournalCSV(ctx, db, args[1], args[2], args[3], w)
+	}
+	// review, approve, reject
+	review, err := accounting.LoadReview(ctx, db, args[1])
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("review unavailable: check workflow status and run ID")
+	}
+	if err != nil || args[0] == "review" {
+		return review, err
+	}
+	if review.Decision != "PENDING" {
+		return nil, fmt.Errorf("already decided: %s", review.Decision)
+	}
+	if !accounting.ValidReviewer(args[2]) {
+		return nil, fmt.Errorf("invalid reviewer ID")
+	}
+	tc, err := temporalClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tc.Close()
+	p := closing.Period{Entity: review.Request.Entity, Book: review.Request.Book, Month: review.Request.Month}
+	if err = tc.SignalWorkflow(ctx, p.ID(), args[1], closing.Signal, closing.Decision{Action: args[0], Reviewer: args[2]}); err != nil {
+		return nil, err
+	}
+	return map[string]string{"submitted": args[0], "run_id": args[1]}, nil
+}
+
+func readPolicy(path string) (accounting.Policy, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return accounting.Policy{}, err
+	}
+	return accounting.Parse(data)
 }
 
 func main() {

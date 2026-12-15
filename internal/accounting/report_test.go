@@ -28,7 +28,7 @@ func TestAllocationAmounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, a := range [][]Allocation{nil, {{"a", "b", 0}}, {{"a", "b", 11999}}, {{"a", "b", 12001}}, {{"a", "b", 10000}, {"a", "b", 2000}}} {
+	for _, a := range [][]Allocation{nil, {{"a", "b", "0"}}, {{"a", "b", "11999"}}, {{"a", "b", "12001"}}, {{"a", "b", "10000"}, {"a", "b", "2000"}}, {{"a", "b", "12000.5"}}} {
 		e.Allocations = a
 		if _, err := p.Evaluate(e); err == nil {
 			t.Fatal(a)
@@ -52,7 +52,7 @@ func TestMonthEnd(t *testing.T) {
 		must(err)
 		return e
 	}
-	post := func(e Event) { t.Helper(); _, err := Post(ctx, c, e); must(err) }
+	mustPost := func(e Event) { t.Helper(); _, err := post(ctx, c, e); must(err) }
 	report := func(month string) Report {
 		t.Helper()
 		r, err := MonthEnd(ctx, c, p.Entity, p.Book, month)
@@ -61,34 +61,34 @@ func TestMonthEnd(t *testing.T) {
 	}
 	closeMonth := func(month string) { must(closeForTest(ctx, c, p.Entity, p.Book, month)) }
 	delivery := read("delivery")
-	post(delivery)
+	mustPost(delivery)
 	early := read("receipt")
-	early.Date = "2026-11-30"
-	if _, err := Post(ctx, c, early); err == nil {
+	early.OccurredAt = "2026-12-14T10:00:00+09:00"
+	if _, err := post(ctx, c, early); err == nil {
 		t.Fatal("allocated before recognition")
 	}
 	closeMonth("2026-12")
 	dec := report("2026-12")
-	if !dec.Closed || len(dec.Items) != 2 || dec.Items[0].Remaining != 15000 || dec.Items[1].Remaining != 20000 {
+	if !dec.Closed || len(dec.Items) != 2 || dec.Items[0].Remaining != "20000" || dec.Items[1].Remaining != "15000" {
 		t.Fatal(dec)
 	}
 	payment := read("payment")
-	post(payment)
-	post(payment)
+	mustPost(payment)
+	mustPost(payment)
 	for _, change := range []func(*Event){
-		func(e *Event) { e.Attributes["customer"] = "other" },
+		func(e *Event) { e.Parties[0].ID = "other" },
 		func(e *Event) { e.Allocations[0].Purpose = "outsourcing" },
 
 		func(e *Event) {
-			e.Allocations = []Allocation{{"order:1", "service", 11000}, {"missing", "service", 1000}}
+			e.Allocations = []Allocation{{"order:1", "service", "11000"}, {"missing", "service", "1000"}}
 		},
 	} {
 		bad := read("receipt")
 		change(&bad)
-		if _, err := Post(ctx, c, bad); err == nil {
+		if _, err := post(ctx, c, bad); err == nil {
 			t.Fatal(bad)
 		}
-		if _, err := Lookup(ctx, c, bad); err == nil {
+		if _, err := Lookup(ctx, c, bad.Entity, bad.Source, bad.ID); err == nil {
 			t.Fatal("partially committed")
 		}
 	}
@@ -97,16 +97,16 @@ func TestMonthEnd(t *testing.T) {
 		e := read("receipt")
 		if n == 1 {
 			e.ID = "alt"
-			e.Subject = "deposit:alt"
+			e.Coverage = &Coverage{Items: []string{"deposit:alt"}}
 		}
-		go func() { _, err := Post(ctx, db, e); errs <- err }()
+		go func() { _, err := post(ctx, db, e); errs <- err }()
 	}
 	a, b := <-errs, <-errs
 	if (a == nil) == (b == nil) {
 		t.Fatalf("expected one winner: %v %v", a, b)
 	}
 	jan := report("2027-01")
-	if jan.Closed || len(jan.Items) != 1 || jan.Items[0].Remaining != 8000 {
+	if jan.Closed || len(jan.Items) != 1 || jan.Items[0].Remaining != "8000" {
 		t.Fatal(jan)
 	}
 	want := []Balance{{"ap", "15000", "15000", "0"}, {"ar", "20000", "12000", "8000"}, {"bank", "12000", "15000", "-3000"}, {"expense", "15000", "0", "15000"}, {"revenue", "0", "20000", "-20000"}}
@@ -128,28 +128,28 @@ func TestMonthEnd(t *testing.T) {
 	if !bytes.Equal(before.Bytes(), csv.Bytes()) {
 		t.Fatal("CSV changed on close")
 	}
-	if strings.Count(csv.String(), "\n") != 5 || !strings.Contains(csv.String(), "transfer-1,transfer:1,payment,payout,1,ap,debit,15000,carrier:1") {
+	if strings.Count(csv.String(), "\n") != 5 || !strings.Contains(csv.String(), "2027-01-20,bank,transfer-1,payment,payout,1,ap,debit,15000,JPY,carrier:1") {
 		t.Fatal(csv.String())
 	}
 	delivery.ID = "second"
-	delivery.Subject = "order:2"
-	delivery.Date = "2027-02-01"
-	post(delivery)
+	delivery.Coverage = &Coverage{Items: []string{"order:2"}}
+	delivery.OccurredAt = "2027-02-01T10:00:00+09:00"
+	mustPost(delivery)
 	final := read("receipt")
-	final.Subject = "deposit:final"
+	final.Coverage = &Coverage{Items: []string{"deposit:final"}}
 	final.ID = "final"
-	final.Date = "2027-02-02"
-	final.Allocations = []Allocation{{"order:1", "service", 8000}, {"order:2", "service", 4000}}
-	post(final)
-	post(final)
-	if _, err := Replay(ctx, c, final); err != nil {
+	final.OccurredAt = "2027-02-02T10:00:00+09:00"
+	final.Allocations = []Allocation{{"order:1", "service", "8000"}, {"order:2", "service", "4000"}}
+	mustPost(final)
+	mustPost(final)
+	if _, err := Replay(ctx, c, final.Entity, p.Book, final.Source, final.ID); err != nil {
 		t.Fatal(err)
 	}
 	feb := report("2027-02")
-	if len(feb.Items) != 2 || feb.Items[1].Subject != "order:2" || feb.Items[1].Remaining != 16000 {
+	if len(feb.Items) != 2 || feb.Items[0].Keys[0] != "order:2" || feb.Items[0].Remaining != "16000" || feb.Items[1].Account != "ap" {
 		t.Fatal(feb)
 	}
-	if report("2027-01").Items[0].Remaining != 8000 {
+	if report("2027-01").Items[0].Remaining != "8000" {
 		t.Fatal("changed January")
 	}
 }

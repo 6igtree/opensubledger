@@ -2,10 +2,14 @@ entity: sample
 book: jpy
 version: 1
 effectiveFrom: "2026-01-01"
+timezone: Asia/Tokyo
+currency: JPY
 accounts:
   - {code: psp, name: PSP未収入金, type: asset}
   - {code: ap, name: 事業者未払金, type: liability}
   - {code: commission, name: 手数料売上, type: revenue}
+recognition:
+  - {purpose: agency_sale, coverage: item, namespace: orders}
 rules:
   - id: agency-sale
     event: transaction.recognized

@@ -2,6 +2,8 @@ entity: demo
 book: primary
 version: 1
 effectiveFrom: "2026-01-01"
+timezone: Asia/Tokyo
+currency: JPY
 accounts:
   - {code: ar, name: 売掛金, type: asset}
   - {code: ap, name: 未払金, type: liability}
@@ -9,6 +11,10 @@ accounts:
   - {code: expense, name: 外注費, type: expense}
   - {code: psp, name: PSP未収入金, type: asset}
   - {code: commission, name: 手数料売上, type: revenue}
+recognition:
+  - {purpose: service_revenue, coverage: item, namespace: orders}
+  - {purpose: subcontracting_cost, coverage: item, namespace: orders}
+  - {purpose: agency_sale, coverage: item, namespace: orders}
 rules:
   - id: delivery-revenue
     event: delivery.completed

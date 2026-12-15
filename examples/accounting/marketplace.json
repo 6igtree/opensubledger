@@ -1,6 +1,12 @@
 {
-  "entity":"demo", "book":"primary", "source":"shop", "id":"e2",
-  "type":"transaction.recognized", "subject":"order:456",
-  "date":"2026-12-15", "currency":"JPY", "attributes":{"model":"agency"},
-  "amounts":{"gross":10000,"merchant_net":9000,"commission":1000}
+  "schema": "opensubledger.accounting-event.v1",
+  "entity": "demo",
+  "source": "shop",
+  "id": "e2",
+  "type": "transaction.recognized",
+  "occurred_at": "2026-12-15T10:00:00+09:00",
+  "currency": "JPY",
+  "amounts": {"gross": {"value": "10000"}, "merchant_net": {"value": "9000"}, "commission": {"value": "1000"}},
+  "coverage": {"items": ["order:456"]},
+  "attributes": {"model": "agency"}
 }

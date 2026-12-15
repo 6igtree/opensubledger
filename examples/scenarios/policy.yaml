@@ -1,0 +1,79 @@
+# One book that handles eight unrelated use cases through the same schema and
+# evaluator. Everything business-specific lives here and in the events.
+entity: demo
+book: primary
+version: 1
+effectiveFrom: "2026-01-01"
+timezone: Asia/Tokyo
+currency: JPY
+accounts:
+  - {code: ar, name: 売掛金, type: asset, openItemManagement: true}
+  - {code: ap, name: 未払金, type: liability, openItemManagement: true}
+  - {code: revenue, name: 役務売上, type: revenue}
+  - {code: expense, name: 外注費, type: expense}
+  - {code: promotion, name: 販売促進費, type: expense}
+  - {code: rebate_payable, name: 未払還元金, type: liability, openItemManagement: true}
+  - {code: psp, name: PSP未収入金, type: asset, openItemManagement: true}
+  - {code: merchant_payable, name: 事業者未払金, type: liability, openItemManagement: true}
+  - {code: commission, name: 手数料売上, type: revenue}
+  - {code: bank, name: 普通預金, type: asset}
+  - {code: tax_received, name: 仮受消費税等, type: liability}
+recognition:
+  - {purpose: sales, coverage: item, namespace: deliveries}
+  - {purpose: subcontracting, coverage: item, namespace: deliveries}
+  - {purpose: campaign_rebate, coverage: scope, namespace: campaign_awards, dimensions: [beneficiary, campaign_id], period: month}
+  - {purpose: agency_sale, coverage: item, namespace: orders}
+  - {purpose: collection, coverage: item, namespace: bank}
+  - {purpose: sales_adjustment, coverage: item, namespace: adjustments}
+  - {purpose: invoiced_sales, coverage: item, namespace: invoices}
+rules:
+  - id: delivery-sales
+    event: delivery.completed
+    purpose: sales
+    postings:
+      - {account: ar, side: debit, amount: fare, item: open, party: customer}
+      - {account: revenue, side: credit, amount: fare}
+  - id: delivery-cost
+    event: delivery.completed
+    purpose: subcontracting
+    conditions: {cost_status: finalized}
+    postings:
+      - {account: expense, side: debit, amount: cost}
+      - {account: ap, side: credit, amount: cost, item: open, party: supplier}
+  - id: campaign-rebate
+    event: campaign.rebate_confirmed
+    purpose: campaign_rebate
+    postings:
+      - {account: promotion, side: debit, amount: total}
+      - {account: rebate_payable, side: credit, amount: total, item: open, party: beneficiary}
+  - id: marketplace-order
+    event: marketplace.order_settled
+    purpose: agency_sale
+    postings:
+      - {account: psp, side: debit, amount: gross, item: open, party: processor}
+      - {account: merchant_payable, side: credit, amount: merchant_net, item: open, party: seller}
+      - {account: commission, side: credit, amount: commission}
+  - id: payment-failed
+    event: payment.failed
+    purpose: collection_attempt
+    outcome: NO_POSTING_REQUIRED
+    reason: 決済の失敗では債権の金額も回収可能性の判断も変わらない
+  - id: bank-received
+    event: bank.received
+    purpose: collection
+    postings:
+      - {account: bank, side: debit, amount: amount}
+      - {account: ar, side: credit, amount: amount, item: settle, party: customer}
+  - id: sales-reduced
+    event: sales.amount_reduced
+    purpose: sales_adjustment
+    postings:
+      - {account: revenue, side: debit, amount: reduction}
+      - {account: ar, side: credit, amount: reduction, item: settle, party: customer}
+  - id: invoiced-with-tax
+    event: sales.invoiced
+    purpose: invoiced_sales
+    postings:
+      - {account: ar, side: debit, amount: gross, item: open, party: customer}
+      - {account: revenue, side: credit, amount: net}
+      - {account: tax_received, side: credit, amount: consumption_tax}

@@ -23,5 +23,5 @@ table{width:100%;border-collapse:collapse;white-space:nowrap}td,th{text-align:le
 {{if .Month}}<h2>{{.Month}}　<span>{{if .Closed}}締め確定{{else}}未締め・暫定{{end}}</span></h2>
 <section>{{if .Rows}}<table><thead><tr><th>取引先</th><th>科目</th><th>貸借</th><th>未消込明細</th><th>残高</th></tr></thead>
 <tbody>{{range .Rows}}<tr><td>{{if .Name}}{{.Name}}{{else}}名称未登録{{end}}<small>{{.Party}}</small></td><td>{{if .AccountName}}{{.AccountName}}<small>{{.Account}}</small>{{else}}{{.Account}}{{end}}</td><td>{{if eq .Side "debit"}}借方{{else}}貸方{{end}}</td>
-<td><details><summary>{{len .Items}} 件</summary>{{range .Items}}<p>{{.Subject}} · {{.Purpose}}<small>発生 {{yen .Original}} ／ 残り {{yen .Remaining}}</small></p>{{end}}</details></td><td>{{amount .Remaining}}</td></tr>{{end}}</tbody></table>{{else}}未消込明細はありません。{{end}}</section>{{end}}
+<td><details><summary>{{len .Items}} 件</summary>{{range .Items}}<p>{{index .Keys 0}} · {{.Purpose}}<small>発生 {{yen .Original}} ／ 残り {{yen .Remaining}}</small></p>{{end}}</details></td><td>{{yen .Remaining}}</td></tr>{{end}}</tbody></table>{{else}}未消込明細はありません。{{end}}</section>{{end}}
 </main></html>

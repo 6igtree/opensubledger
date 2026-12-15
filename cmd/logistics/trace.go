@@ -17,7 +17,7 @@ var tracePage = template.Must(template.New("trace").Funcs(template.FuncMap{"yen"
 
 type traceReport struct {
 	Entity, Book, Transaction string
-	Events                    []accounting.Result
+	Events                    []accounting.Submission
 	Names                     map[string]string
 }
 
@@ -44,10 +44,15 @@ func transactionReport(ctx context.Context, c *pgx.Conn, w http.ResponseWriter, 
 		p.Events = rows
 		var ids []string
 		for _, v := range rows {
-			for _, e := range v.Entries {
-				for _, l := range e.Postings {
-					if l.Party != "" {
-						ids = append(ids, l.Party)
+			for _, b := range v.Books {
+				if b.Decision == nil {
+					continue
+				}
+				for _, r := range b.Decision.Recognitions {
+					for _, l := range r.Lines {
+						if l.Party != "" {
+							ids = append(ids, l.Party)
+						}
 					}
 				}
 			}
@@ -63,12 +68,7 @@ func transactionReport(ctx context.Context, c *pgx.Conn, w http.ResponseWriter, 
 //go:embed parties.html
 var partiesHTML string
 
-var partiesPage = template.Must(template.New("parties").Funcs(template.FuncMap{"yen": yen, "amount": func(s string) string {
-	for i := len(s) - 3; i > 0; i -= 3 {
-		s = s[:i] + "," + s[i:]
-	}
-	return s + " 円"
-}}).Parse(partiesHTML))
+var partiesPage = template.Must(template.New("parties").Funcs(template.FuncMap{"yen": yen}).Parse(partiesHTML))
 
 func partyReport(ctx context.Context, c *pgx.Conn, w http.ResponseWriter, r *http.Request) error {
 	q := r.URL.Query()

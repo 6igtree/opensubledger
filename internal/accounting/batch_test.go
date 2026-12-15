@@ -1,7 +1,7 @@
 package accounting
 
 import (
-	"bytes"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -9,7 +9,11 @@ import (
 
 func paymentExample(t *testing.T, name string) []Event {
 	t.Helper()
-	events, err := DecodeBatch(bytes.NewReader(example(t, "../payment-events/"+name+".jsonl")))
+	data, err := os.ReadFile("../../examples/payment-events/" + name + ".jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, err := DecodeEvents(data)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -17,7 +21,11 @@ func paymentExample(t *testing.T, name string) []Event {
 }
 func paymentPolicy(t *testing.T) Policy {
 	t.Helper()
-	p, err := Parse(example(t, "../payment-events/policy.yaml"))
+	data, err := os.ReadFile("../../examples/payment-events/policy.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := Parse(data)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +36,7 @@ func TestNoPostingRules(t *testing.T) {
 	p := paymentPolicy(t)
 	e := paymentExample(t, "service")[1]
 	out, err := p.Evaluate(e)
-	if err != nil || out.Action != ActionSkip || out.Reason == "" || out.DecisionRule != "unsuccessful-attempt" || len(out.Entries) != 0 {
+	if err != nil || out.Outcome != OutcomeNoPosting || out.Reason == "" || out.Rule != "unsuccessful-attempt" || len(out.Recognitions) != 0 {
 		t.Fatal(out, err)
 	}
 	e.Type = "payment.unknown"
@@ -37,7 +45,7 @@ func TestNoPostingRules(t *testing.T) {
 	}
 	for _, change := range []func(*Policy){
 		func(p *Policy) { p.Rules[1].Reason = " " },
-		func(p *Policy) { p.Rules[1].Action = "skip" },
+		func(p *Policy) { p.Rules[1].Outcome = "skip" },
 		func(p *Policy) { p.Rules[1].Postings = p.Rules[0].Postings },
 		func(p *Policy) { p.Rules[0].Event = p.Rules[1].Event },
 	} {
@@ -49,6 +57,8 @@ func TestNoPostingRules(t *testing.T) {
 	}
 }
 
+// A failed payment changes neither revenue nor the receivable. Payment and
+// bank events are traced through the same correlation ID across months.
 func TestPaymentIndependence(t *testing.T) {
 	ctx, c, c2 := testDB(t)
 	must := func(err error) {
@@ -66,37 +76,33 @@ func TestPaymentIndependence(t *testing.T) {
 		must(err)
 		return r
 	}
-	before, err := PostBatch(ctx, c, dec)
+	before, err := postAll(ctx, c, dec...)
 	must(err)
-	if before[1].Action != ActionSkip || before[2].Action != ActionSkip {
+	if before[1].Books[0].Decision.Outcome != OutcomeNoPosting || before[2].Books[0].Decision.Outcome != OutcomeNoPosting {
 		t.Fatal(before)
 	}
 	snap := report("2026-12")
-	if len(snap.Items) != 1 || snap.Items[0].Remaining != 10000 || snap.Items[0].Account != "ar" {
+	if len(snap.Items) != 1 || snap.Items[0].Remaining != "10000" || snap.Items[0].Account != "ar" {
 		t.Fatal(snap)
-	}
-	_, err = c.Exec(ctx, `INSERT INTO journal_entries VALUES('services','primary','openpayment','fail1','attempt:1','x','r',0,'[{"account":"ar","side":"debit","yen":1},{"account":"revenue","side":"credit","yen":1}]')`)
-	if err == nil {
-		t.Fatal("journal on NO_POSTING event")
 	}
 	must(closeForTest(ctx, c, p.Entity, p.Book, "2026-12"))
 	p.Version = 2
 	p.EffectiveFrom = "2027-01-01"
 	p.Rules[1].Reason = "new"
 	must(Apply(ctx, c, p))
-	retry, err := PostBatch(ctx, c2, dec)
+	retry, err := postAll(ctx, c2, dec...)
 	must(err)
 	if !reflect.DeepEqual(before, retry) {
 		t.Fatal(retry)
 	}
-	got, err := Replay(ctx, c2, dec[1])
+	got, err := Replay(ctx, c2, p.Entity, p.Book, dec[1].Source, dec[1].ID)
 	must(err)
-	if !reflect.DeepEqual(got, before[1]) {
+	if !reflect.DeepEqual(got, *before[1].Books[0].Decision) {
 		t.Fatal(got)
 	}
-	after, err := PostBatch(ctx, c, jan)
+	after, err := postAll(ctx, c, jan...)
 	must(err)
-	if after[0].Event.ID != "bank1" || after[1].Version != 2 {
+	if after[0].Event.ID != "bank1" || after[1].Books[0].Decision.PolicyVersion != 2 {
 		t.Fatal(after)
 	}
 	r := report("2027-01")
@@ -130,18 +136,18 @@ func TestBatchAtomicity(t *testing.T) {
 	}
 	dec := paymentExample(t, "service")
 	jan := paymentExample(t, "collection")
-	if _, err := PostBatch(ctx, c, append(dec, jan[0])); err == nil || !strings.Contains(err.Error(), "dependency") {
+	if _, err := postAll(ctx, c, append(dec, jan[0])...); err == nil || !strings.Contains(err.Error(), "dependency") {
 		t.Fatal(err)
 	}
 	got, err := Trace(ctx, c, p.Entity, p.Book, "order:42")
 	if err != nil || len(got) > 0 {
 		t.Fatal(got, err)
 	}
-	if _, err := PostBatch(ctx, c, append(jan, dec...)); err != nil {
+	if _, err := postAll(ctx, c, append(jan, dec...)...); err != nil {
 		t.Fatal(err)
 	}
-	dec[1].Subject = "changed"
-	if _, err := PostBatch(ctx, c, dec); err == nil {
+	dec[1].Attributes = map[string]string{"changed": "yes"}
+	if _, err := postAll(ctx, c, dec...); err == nil {
 		t.Fatal("conflicting retry")
 	}
 }
@@ -153,11 +159,11 @@ func TestAdvance(t *testing.T) {
 		t.Fatal(err)
 	}
 	events := paymentExample(t, "prepaid")
-	results, err := PostBatch(ctx, c, []Event{events[1], events[0]})
+	results, err := postAll(ctx, c, events[1], events[0])
 	if err != nil {
 		t.Fatal(err)
 	}
-	if results[1].Entries[0].Postings[1].Account != "advance" || results[0].Entries[0].Postings[1].Account != "revenue" {
+	if results[1].Books[0].Decision.Recognitions[0].Lines[1].Account != "advance" || results[0].Books[0].Decision.Recognitions[0].Lines[1].Account != "revenue" {
 		t.Fatal(results)
 	}
 	r, err := MonthEnd(ctx, c, p.Entity, p.Book, "2026-12")

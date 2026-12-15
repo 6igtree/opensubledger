@@ -18,10 +18,10 @@ count_closes() {
 docker compose up -d --wait db temporal worker
 core init
 core rules apply examples/accounting/policy.yaml
-core post examples/accounting/delivery.json >/dev/null
+core submit examples/accounting/delivery.json >/dev/null
 docker compose stop worker
-first=$(core close demo primary 2026-12 --async)
-second=$(core close demo primary 2026-12 --async)
+first=$(core close demo primary 2026-12)
+second=$(core close demo primary 2026-12)
 echo "$first"
 test "$first" = "$second"
 test "$(count_closes)" = 0

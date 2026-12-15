@@ -1,23 +1,27 @@
 # 会計コアの受入テスト
 
-[PostgreSQL のテスト](../internal/accounting/acceptance_test.go) と [Temporal の障害試験](../scripts/test-temporal.sh) で現行の保証範囲を確認する。[認識ポリシーの目標仕様](adr/0004-recognition-policy.md) に対して不足している条件は別途検証する。
+[PostgreSQL のテスト](../internal/accounting/acceptance_test.go) と [Temporal の障害試験](../scripts/test-temporal.sh) で現行の保証範囲を確認する。[認識ポリシー](adr/0004-recognition-policy.md) のうち Phase 2 以降の条件は「残る条件」に記す。
 
 | ケース | テストと合格条件 | 残る条件 |
 |---|---|---|
-| 同じイベントを100回送信 | Retry100。2接続で交互に同じ結果を受け取り、入力・仕訳・売掛明細は各1件、残高は10,000円 | 1入力から意図的に複数仕訳を作る場合、比較単位は仕訳集合 |
-| 同じ認識対象を並行処理 | ConcurrentRecognition。異なる発行元とIDで同時開始し、片方だけ成功。もう片方は認識キーの一意制約違反で入力もロールバック | 異なる対象キー間の重複は検出しない |
-| DB確定直後のWorker停止 | test-temporal.sh。承認結果のコミット後、Activity応答前に[試験専用Worker](../cmd/worker/crash_test.go)が終了。通常Workerで同じRunを完了し、締め・判断・スナップショット各1件、元の仕訳2件 | 対象は月次締め。仕訳登録は同期処理 |
-| 翌月に同じ集計を再送 | StableScopeSubject。12月分を別IDで1月に送っても未払金は100万円のまま | 上流が同じ subject を提供する前提。範囲の自動生成、部分重複、保留は未対応 |
-| YAML変更 | YAMLChange。新版の科目を新規計上に適用し、過去の入力は旧版で同じ仕訳を再現 | 旧評価器自体の再現は対象外 |
-| 決済結果が先着 | CaptureBeforeSale。消込元がなければ登録せず、逆順バッチの再送後に12月売掛金、1月PSP未収が各10,000円 | 別リクエスト間の永続待機は未対応 |
+| 8つのユースケース | Scenarios。配送、月次還元金、マーケットプレイス、決済失敗、部分入金、減額訂正、締め後の遅着、外部計算済み税額を同じスキーマ・評価器・帳簿で処理し、残高と保留を確認 | 訂正の上限と承認は Phase 2 |
+| 同じイベントを100回送信 | Retry100。2接続で交互に同じ結果を受け取り、判断・仕訳は各1件、残高は10,000円 | — |
+| 同じ認識対象を並行処理 | ConcurrentRecognition。異なる発行元とIDで同時開始し、片方が完了、もう片方は COVERAGE_CONFLICT で保留 | — |
+| 部分重複 | PartialOverlap。1〜5の認識後、4〜8は全体を保留し、6〜8を消費しない。後から6〜8は認識できる | 保留の解決は Phase 2 |
+| 範囲の再送 | ScopeCoverage。12月分を別IDで1月に送っても保留し、未払金は100万円のまま。部分月・軸の欠落・方式違いは拒否 | — |
+| YAML変更 | YAMLChange。新版の科目を新規計上に適用し、過去の判断は旧版で同じ結果を再現。認識方式の変更は拒否 | 旧評価器の実行は対象外（版の不一致を報告） |
+| 決済結果が先着 | CaptureBeforeSale。消込元がなければ登録せず、逆順バッチの再送後に12月売掛金、1月PSP未収が各10,000円 | 別リクエスト間の永続待機は Phase 2 |
 | 承認待ち中の追加計上 | PostingDuringReview。変更前の申請は STALE、スナップショット0件。再申請後に新規明細を含めて確定 | 未受信イベントは上流照合が必要 |
-| 訂正・取消・再認識 | AppendOnlyHistory。10万→8万→0→8万円。各操作を再送し、4件の履歴と初回キーを保持 | 差額・対象IDは入力側が指定。原認識の強制参照、過剰取消防止、再認識の承認は未対応 |
+| 訂正・取消・再認識 | AppendOnlyHistory。10万→8万→0→8万円。各操作は原イベントを参照する新しい認識。再送で履歴は不変、初回キーの再利用は保留 | 原認識の強制参照、過剰取消防止、承認は Phase 2 |
+| DB確定直後のWorker停止 | test-temporal.sh。承認結果のコミット後、Activity応答前に[試験専用Worker](../cmd/worker/crash_test.go)が終了。通常Workerで同じRunを完了し、締め・判断・スナップショット各1件、元の仕訳2件 | 対象は月次締め。仕訳登録は同期処理 |
 
-## [月次締めの回帰試験](../internal/accounting/integrity_test.go)
+## [整合性の回帰試験](../internal/accounting/integrity_test.go)
 
-- TestPeriodBoundary は1月締め後に12月分100万円を再送し、保留1件、確定残高と再計算残高の一致、直接SQLによる遡及登録の拒否を確認する。
-- TestPeriodOrderDuringReview は初回審査中の過去月登録で申請が STALE になり、直接SQLでも先に1月を締められないことを確認する。
-- TestJournalPlan は貸借の一致した欠落、余分な仕訳、同件数の金額差、審査中の欠落、旧データの検証を扱う。
+- TestPeriodBoundary は1月締め後に12月分を再送して保留を確認し、確定残高と再計算残高の一致、直接SQLによる遡及登録とスナップショットなしの締めの拒否を確認する。
+- TestPeriodOrderDuringReview は初回審査中の過去月登録で申請が STALE になり、先に1月を締められないことを確認する。
+- TestCommitChecks は直接SQLで、明細の追加、余分な認識、仕訳のない判断、仕訳不要の判断への仕訳、有効でない方針版、残額を超える配賦をコミットできないことを確認する。
+- TestCloseDetectsBypassedTriggers はスーパーユーザーがトリガーを止めて明細を足した場合に、締めの再照合で検出することを確認する。
+- [スキーマの試験](../internal/accounting/event_test.go)は全サンプルの適合と、帳簿・会計日の混入、整数の金額、通貨なしの金額、範囲なしの scope、送信元なしのイベント参照等の拒否を確認する。
 
 ## 実行方法
 
@@ -25,7 +29,7 @@
 
 ```sh
 export OPENSUBLEDGER_TEST_URL='postgres://postgres:test@localhost:5432/postgres?sslmode=disable'
-go test -race -count=1 -v -run '^TestAcceptance' ./internal/accounting
+go test -race -count=1 -v -run '^(TestAcceptance|TestScenarios)' ./internal/accounting
 docker compose build app
 sh scripts/test-temporal.sh
 ```

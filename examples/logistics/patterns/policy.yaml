@@ -2,12 +2,17 @@ entity: sample
 book: jpy
 version: 1
 effectiveFrom: "2026-01-01"
+timezone: Asia/Tokyo
+currency: JPY
 accounts:
   - {code: ar, name: 売掛金, type: asset}
   - {code: ap, name: 未払金, type: liability}
   - {code: revenue, name: 運送売上, type: revenue}
   - {code: expense, name: 外注費, type: expense}
   - {code: contract, name: 業務委託費, type: expense}
+recognition:
+  - {purpose: service, coverage: item, namespace: deliveries}
+  - {purpose: supplier_cost, coverage: item, namespace: deliveries}
 rules:
   - id: delivery-revenue
     event: delivery.completed

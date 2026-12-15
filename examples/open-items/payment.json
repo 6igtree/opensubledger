@@ -1,6 +1,13 @@
 {
-  "entity":"example", "book":"operations", "source":"bank", "id":"transfer-1",
-  "subject":"transfer:1", "type":"bank.paid", "date":"2027-01-20", "currency":"JPY",
-  "attributes":{"supplier":"carrier:1"}, "amounts":{"amount":15000},
-  "allocations":[{"subject":"order:1","purpose":"outsourcing","yen":15000}]
+  "schema": "opensubledger.accounting-event.v1",
+  "entity": "example",
+  "source": "bank",
+  "id": "transfer-1",
+  "type": "bank.paid",
+  "occurred_at": "2027-01-20T10:00:00+09:00",
+  "currency": "JPY",
+  "amounts": {"amount": {"value": "15000"}},
+  "parties": [{"role": "supplier", "id": "carrier:1"}],
+  "coverage": {"items": ["transfer:1"]},
+  "allocations": [{"item": "order:1", "purpose": "outsourcing", "amount": "15000"}]
 }

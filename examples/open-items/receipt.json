@@ -1,6 +1,13 @@
 {
-  "entity":"example", "book":"operations", "source":"bank", "id":"deposit-1",
-  "subject":"deposit:1", "type":"bank.received", "date":"2027-01-31", "currency":"JPY",
-  "attributes":{"customer":"buyer:1"}, "amounts":{"amount":12000},
-  "allocations":[{"subject":"order:1","purpose":"service","yen":12000}]
+  "schema": "opensubledger.accounting-event.v1",
+  "entity": "example",
+  "source": "bank",
+  "id": "deposit-1",
+  "type": "bank.received",
+  "occurred_at": "2027-01-31T10:00:00+09:00",
+  "currency": "JPY",
+  "amounts": {"amount": {"value": "12000"}},
+  "parties": [{"role": "customer", "id": "buyer:1"}],
+  "coverage": {"items": ["deposit:1"]},
+  "allocations": [{"item": "order:1", "purpose": "service", "amount": "12000"}]
 }

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	_ "embed"
 	"fmt"
 	"html/template"
@@ -11,22 +10,40 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/6igtree/opensubledger/internal/accounting"
+	"github.com/6igtree/opensubledger/internal/money"
 	"go.yaml.in/yaml/v3"
 )
 
 //go:embed patterns.html
 var patternsHTML string
 
-func yen(n int64) string {
-	s := strconv.FormatInt(n, 10)
+// yen groups the digits of an integer or decimal JPY amount.
+func yen(v any) string {
+	s := fmt.Sprint(v)
+	sign := ""
+	if strings.HasPrefix(s, "-") {
+		sign, s = "-", s[1:]
+	}
 	for i := len(s) - 3; i > 0; i -= 3 {
 		s = s[:i] + "," + s[i:]
 	}
-	return s + " 円"
+	return sign + s + " 円"
+}
+
+// row is one previewed event with the decision the policy would make.
+type row struct {
+	Event    accounting.Event
+	Decision accounting.Decision
+}
+
+func (r row) Subject() string {
+	if c := r.Event.Coverage; c != nil && len(c.Items) > 0 {
+		return c.Items[0]
+	}
+	return r.Event.ID
 }
 
 var patternPage = template.Must(template.New("patterns").Funcs(template.FuncMap{"yen": yen}).Parse(patternsHTML))
@@ -41,9 +58,9 @@ type layout struct {
 type pattern struct {
 	Key               string `yaml:"id"`
 	Name, Description string
-	Labels            map[string]string   `yaml:",inline"`
-	Totals            []int64             `yaml:"-"`
-	Events            []accounting.Result `yaml:"-"`
+	Labels            map[string]string `yaml:",inline"`
+	Totals            []int64           `yaml:"-"`
+	Events            []row             `yaml:"-"`
 }
 type dashboard struct {
 	layout
@@ -119,14 +136,18 @@ func loadPatterns(dir string) (dashboard, error) {
 		return d, err
 	}
 	defer f.Close()
-	scanner := bufio.NewScanner(f)
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return d, err
+	}
+	events, err := accounting.DecodeEvents(data)
+	if err != nil {
+		return d, err
+	}
+	jpy, _ := money.Lookup("JPY")
 	seen := map[[2]string]bool{}
 	recognized := map[[2]string]bool{}
-	for scanner.Scan() {
-		e, err := accounting.DecodeEvent(scanner.Bytes())
-		if err != nil {
-			return d, err
-		}
+	for _, e := range events {
 		g := groups[e.Attributes[d.GroupBy]]
 		if g == nil {
 			return d, fmt.Errorf("unknown pattern for %s", e.ID)
@@ -140,17 +161,27 @@ func loadPatterns(dir string) (dashboard, error) {
 		if err != nil {
 			return d, err
 		}
-		for _, j := range result.Entries {
-			k := [2]string{e.Subject, j.Purpose}
-			if recognized[k] {
-				return d, fmt.Errorf("duplicate recognition %s/%s", k[0], k[1])
+		for _, r := range result.Recognitions {
+			for _, key := range r.Coverage.Keys {
+				k := [2]string{key, r.Purpose}
+				if recognized[k] {
+					return d, fmt.Errorf("duplicate recognition %s/%s", k[0], k[1])
+				}
+				recognized[k] = true
 			}
-			recognized[k] = true
 		}
 		for i, col := range d.Columns {
-			n, ok := e.Amounts[col.Amount]
+			fact, ok := e.Amounts[col.Amount]
 			if i == 0 && !ok {
 				return d, fmt.Errorf("missing primary amount %s", col.Amount)
+			}
+			var n int64
+			if ok {
+				amount, err := money.Parse(jpy, fact.Value)
+				if err != nil {
+					return d, err
+				}
+				n = amount.Minor
 			}
 			if n > math.MaxInt64-d.Totals[i] {
 				return d, fmt.Errorf("total overflow for %s", col.Amount)
@@ -158,10 +189,10 @@ func loadPatterns(dir string) (dashboard, error) {
 			d.Totals[i] += n
 			g.Totals[i] += n
 		}
-		g.Events = append(g.Events, result)
+		g.Events = append(g.Events, row{e, result})
 		d.Count++
 	}
-	return d, scanner.Err()
+	return d, nil
 }
 
 func showPatterns(w http.ResponseWriter, r *http.Request) {
