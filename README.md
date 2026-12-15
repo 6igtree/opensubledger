@@ -4,9 +4,14 @@ The accounting infrastructure between your product and your ERP.
 
 [日本語](README.ja.md) · [Architecture & design (日本語)](ARCHITECTURE.md) · [Roadmap (日本語)](ROADMAP.md)
 
+![Language: Go](https://img.shields.io/badge/Language-Go-00ADD8?logo=go&logoColor=white)
+![Workflow: Temporal](https://img.shields.io/badge/Workflow-Temporal-4B5563)
+![Database: PostgreSQL](https://img.shields.io/badge/Database-PostgreSQL-4169E1?logo=postgresql&logoColor=white)
+![Status: Early developer preview](https://img.shields.io/badge/Status-Early%20developer%20preview-orange)
+
 OpenSubledger is a self-hosted subledger project for turning business events into traceable accounting records. It connects the events your application understands, such as a completed delivery or a marketplace sale, to the journal entries your finance team needs.
 
-**Early developer preview.** You can define accounting policies in YAML, post JPY entries to PostgreSQL, replay past decisions, and lock a month through Temporal. The [roadmap](ROADMAP.md) separates working features from planned modules. The project is not ready for production.
+**Project status: early developer preview.** The badges describe the project's stack and current maturity. Implemented features include YAML accounting policies, JPY journal posting to PostgreSQL, open-item allocations, transaction tracing, and month locking through Temporal. Review the [roadmap](ROADMAP.md) for planned work. The project is not ready for production.
 
 ## Why OpenSubledger?
 
