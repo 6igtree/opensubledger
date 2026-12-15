@@ -1,0 +1,114 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"os"
+
+	"github.com/6igtree/opensubledger/internal/accounting"
+	"github.com/jackc/pgx/v5"
+)
+
+const usage = `opensubledger init
+opensubledger rules validate|apply POLICY.yaml
+opensubledger preview POLICY.yaml EVENT.json
+opensubledger post EVENT.json
+opensubledger show|replay ENTITY BOOK SOURCE EVENT_ID
+opensubledger close ENTITY BOOK YYYY-MM`
+
+func readEvent(path string) (accounting.Event, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return accounting.Event{}, err
+	}
+	return accounting.DecodeEvent(data)
+}
+
+func run(ctx context.Context, args []string, w io.Writer) error {
+	if len(args) == 0 || args[0] == "--help" {
+		_, err := fmt.Fprintln(w, usage)
+		return err
+	}
+	op := args[0]
+	var policy accounting.Policy
+	var event accounting.Event
+	var err error
+	out := json.NewEncoder(w)
+	out.SetIndent("", "  ")
+	switch {
+	case len(args) == 3 && (op == "preview" || op == "rules" && (args[1] == "validate" || args[1] == "apply")):
+		path := args[2]
+		if op == "preview" {
+			path = args[1]
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		policy, err = accounting.Parse(data)
+		if err != nil {
+			return err
+		}
+		if op == "preview" {
+			event, err = readEvent(args[2])
+			if err != nil {
+				return err
+			}
+			result, err := policy.Evaluate(event)
+			if err != nil {
+				return err
+			}
+			return out.Encode(result)
+		}
+		if args[1] == "validate" {
+			_, err = fmt.Fprintf(w, "valid: %s/%s v%d (%d rules)\n", policy.Entity, policy.Book, policy.Version, len(policy.Rules))
+			return err
+		}
+	case op == "post" && len(args) == 2:
+		event, err = readEvent(args[1])
+		if err != nil {
+			return err
+		}
+	case op == "init" && len(args) == 1, op == "close" && len(args) == 4, (op == "show" || op == "replay") && len(args) == 5:
+	default:
+		return fmt.Errorf("usage: %s", usage)
+	}
+	url := os.Getenv("OPENSUBLEDGER_DATABASE_URL")
+	if url == "" {
+		return fmt.Errorf("set OPENSUBLEDGER_DATABASE_URL")
+	}
+	c, err := pgx.Connect(ctx, url)
+	if err != nil {
+		return err
+	}
+	defer c.Close(ctx)
+	var result accounting.Result
+	switch op {
+	case "init":
+		return accounting.Init(ctx, c)
+	case "rules":
+		return accounting.Apply(ctx, c, policy)
+	case "close":
+		return accounting.Close(ctx, c, args[1], args[2], args[3])
+	case "replay":
+		result, err = accounting.Replay(ctx, c, accounting.Event{Entity: args[1], Book: args[2], Source: args[3], ID: args[4]})
+	case "show":
+		result, err = accounting.Lookup(ctx, c, accounting.Event{Entity: args[1], Book: args[2], Source: args[3], ID: args[4]})
+	case "post":
+		result, err = accounting.Post(ctx, c, event)
+	}
+	if err != nil {
+		return err
+	}
+	return out.Encode(result)
+}
+
+func main() {
+	log.SetFlags(0)
+	if err := run(context.Background(), os.Args[1:], os.Stdout); err != nil {
+		log.Fatal(err)
+	}
+}

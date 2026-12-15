@@ -1,0 +1,216 @@
+// Package accounting evaluates versioned, industry-independent JPY policies.
+package accounting
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"regexp"
+	"strings"
+	"time"
+
+	"go.yaml.in/yaml/v3"
+)
+
+// A policy is a complete, immutable chart and rule set for one book.
+type Policy struct {
+	Entity        string
+	Book          string
+	Version       int
+	EffectiveFrom string `yaml:"effectiveFrom"`
+	Accounts      []Account
+	Rules         []Rule
+}
+type Account struct{ Code, Name, Type string }
+type Rule struct {
+	ID, Event, Purpose string
+	Conditions         map[string]string
+	Postings           []Line
+}
+type Line struct{ Account, Side, Amount string }
+
+type Event struct {
+	Entity     string            `json:"entity"`
+	Book       string            `json:"book"`
+	Source     string            `json:"source"`
+	ID         string            `json:"id"`
+	Type       string            `json:"type"`
+	Subject    string            `json:"subject"`
+	Date       string            `json:"date"`
+	Currency   string            `json:"currency"`
+	Attributes map[string]string `json:"attributes"`
+	Amounts    map[string]int64  `json:"amounts"`
+}
+type Posting struct {
+	Account string `json:"account"`
+	Side    string `json:"side"`
+	Field   string `json:"field"`
+	Yen     int64  `json:"yen"`
+}
+type Entry struct {
+	Rule     string    `json:"rule"`
+	Purpose  string    `json:"purpose"`
+	Postings []Posting `json:"postings"`
+}
+type Result struct {
+	Event   Event   `json:"event"`
+	Version int     `json:"policy_version"`
+	Entries []Entry `json:"entries"`
+}
+
+var token = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$`)
+
+func validDate(s string) bool {
+	t, err := time.Parse("2006-01-02", s)
+	return err == nil && t.Year() > 0
+}
+
+func Parse(data []byte) (Policy, error) {
+	var p Policy
+	d := yaml.NewDecoder(bytes.NewReader(data))
+	d.KnownFields(true)
+	if err := d.Decode(&p); err != nil {
+		return Policy{}, err
+	}
+	if d.Decode(new(any)) != io.EOF {
+		return Policy{}, fmt.Errorf("expected a single YAML document")
+	}
+	return p, p.Validate()
+}
+
+func (p Policy) Validate() error {
+	if !token.MatchString(p.Entity) || !token.MatchString(p.Book) || p.Version < 1 || !validDate(p.EffectiveFrom) || len(p.Rules) == 0 {
+		return fmt.Errorf("expected entity, book, positive version, effectiveFrom and rules")
+	}
+	accounts := map[string]bool{}
+	for _, a := range p.Accounts {
+		if !token.MatchString(a.Code) || accounts[a.Code] || strings.TrimSpace(a.Name) == "" {
+			return fmt.Errorf("invalid or duplicate account %q", a.Code)
+		}
+		switch a.Type {
+		case "asset", "liability", "equity", "revenue", "expense":
+		default:
+			return fmt.Errorf("invalid account type %q", a.Type)
+		}
+		accounts[a.Code] = true
+	}
+	ids := map[string]bool{}
+	for i, r := range p.Rules {
+		if !token.MatchString(r.ID) || ids[r.ID] || !token.MatchString(r.Event) || !token.MatchString(r.Purpose) {
+			return fmt.Errorf("invalid or duplicate rule %q", r.ID)
+		}
+		ids[r.ID] = true
+		for k, v := range r.Conditions {
+			if !token.MatchString(k) || v == "" {
+				return fmt.Errorf("%s: invalid condition", r.ID)
+			}
+		}
+		for _, prior := range p.Rules[:i] {
+			if prior.Event == r.Event && prior.Purpose == r.Purpose && overlap(prior.Conditions, r.Conditions) {
+				return fmt.Errorf("ambiguous recognition: %s and %s", prior.ID, r.ID)
+			}
+		}
+		var debit, credit bool
+		for _, l := range r.Postings {
+			if !accounts[l.Account] || !token.MatchString(l.Amount) {
+				return fmt.Errorf("%s: unknown account or invalid amount field %q/%q", r.ID, l.Account, l.Amount)
+			}
+			switch l.Side {
+			case "debit":
+				debit = true
+			case "credit":
+				credit = true
+			default:
+				return fmt.Errorf("%s: invalid side", r.ID)
+			}
+		}
+		if !debit || !credit {
+			return fmt.Errorf("%s: both debit and credit required", r.ID)
+		}
+	}
+	return nil
+}
+
+// Two sets of equality conditions overlap unless they disagree on a shared key.
+func overlap(a, b map[string]string) bool {
+	for k, v := range a {
+		if w, ok := b[k]; ok && v != w {
+			return false
+		}
+	}
+	return true
+}
+
+func (e Event) Validate() error {
+	for _, id := range []string{e.Entity, e.Book, e.Source, e.ID, e.Type, e.Subject} {
+		if !token.MatchString(id) {
+			return fmt.Errorf("invalid or missing identifier %q", id)
+		}
+	}
+	if !validDate(e.Date) || e.Currency != "JPY" {
+		return fmt.Errorf("expected YYYY-MM-DD and JPY")
+	}
+	for k, n := range e.Amounts {
+		if !token.MatchString(k) || n <= 0 {
+			return fmt.Errorf("invalid amount %q", k)
+		}
+	}
+	return nil
+}
+
+func (p Policy) Evaluate(e Event) (Result, error) {
+	if err := p.Validate(); err != nil {
+		return Result{}, err
+	}
+	if err := e.Validate(); err != nil {
+		return Result{}, err
+	}
+	if p.Entity != e.Entity || p.Book != e.Book || p.EffectiveFrom > e.Date {
+		return Result{}, fmt.Errorf("policy does not cover this entity, book or date")
+	}
+	out := Result{Event: e, Version: p.Version}
+rules:
+	for _, r := range p.Rules {
+		if r.Event != e.Type {
+			continue
+		}
+		for key, value := range r.Conditions {
+			if e.Attributes[key] != value {
+				continue rules
+			}
+		}
+		entry := Entry{Rule: r.ID, Purpose: r.Purpose}
+		sums := map[string]int64{}
+		for _, l := range r.Postings {
+			n, ok := e.Amounts[l.Amount]
+			if !ok || n > math.MaxInt64-sums[l.Side] {
+				return Result{}, fmt.Errorf("%s: missing amount or overflow at %s", r.ID, l.Amount)
+			}
+			sums[l.Side] += n
+			entry.Postings = append(entry.Postings, Posting{l.Account, l.Side, l.Amount, n})
+		}
+		if sums["debit"] != sums["credit"] {
+			return Result{}, fmt.Errorf("%s: unbalanced journal", r.ID)
+		}
+		out.Entries = append(out.Entries, entry)
+	}
+	if len(out.Entries) == 0 {
+		return Result{}, fmt.Errorf("no matching rule for %s", e.Type)
+	}
+	return out, nil
+}
+
+func DecodeEvent(data []byte) (Event, error) {
+	var e Event
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&e); err != nil {
+		return Event{}, err
+	}
+	if d.Decode(new(any)) != io.EOF {
+		return Event{}, fmt.Errorf("expected one JSON event")
+	}
+	return e, e.Validate()
+}

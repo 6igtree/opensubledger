@@ -1,0 +1,5 @@
+{
+  "entity":"demo", "book":"primary", "source":"projects", "id":"e3",
+  "type":"consulting.accepted", "subject":"project:789",
+  "date":"2026-12-16", "currency":"JPY", "amounts":{"fee":75000}
+}

@@ -33,5 +33,17 @@ services:
       app:
         condition: service_completed_successfully
     read_only: true
+  core:
+    profiles: ["tools"]
+    image: opensubledger-app:local
+    pull_policy: never
+    entrypoint: ["/opensubledger"]
+    command: ["--help"]
+    environment:
+      OPENSUBLEDGER_DATABASE_URL: postgres://subledger:localdev@db:5432/subledger?sslmode=disable
+    depends_on:
+      db:
+        condition: service_healthy
+    read_only: true
 volumes:
   pgdata:

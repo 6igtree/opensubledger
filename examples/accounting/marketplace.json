@@ -1,0 +1,6 @@
+{
+  "entity":"demo", "book":"primary", "source":"shop", "id":"e2",
+  "type":"transaction.recognized", "subject":"order:456",
+  "date":"2026-12-15", "currency":"JPY", "attributes":{"model":"agency"},
+  "amounts":{"gross":10000,"merchant_net":9000,"commission":1000}
+}

@@ -1,0 +1,7 @@
+{
+  "entity":"demo", "book":"primary", "source":"dispatch", "id":"e1",
+  "type":"delivery.completed", "subject":"delivery:123",
+  "date":"2026-12-15", "currency":"JPY",
+  "attributes":{"fare_status":"finalized","cost_status":"finalized"},
+  "amounts":{"fare":20000,"cost":15000}
+}

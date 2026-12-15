@@ -1,0 +1,40 @@
+entity: demo
+book: primary
+version: 1
+effectiveFrom: "2026-01-01"
+accounts:
+  - {code: ar, name: 売掛金, type: asset}
+  - {code: ap, name: 未払金, type: liability}
+  - {code: revenue, name: 役務売上, type: revenue}
+  - {code: expense, name: 外注費, type: expense}
+  - {code: psp, name: PSP未収入金, type: asset}
+  - {code: commission, name: 手数料売上, type: revenue}
+rules:
+  - id: delivery-revenue
+    event: delivery.completed
+    purpose: service_revenue
+    conditions: {fare_status: finalized}
+    postings:
+      - {account: ar, side: debit, amount: fare}
+      - {account: revenue, side: credit, amount: fare}
+  - id: delivery-expense
+    event: delivery.completed
+    purpose: subcontracting_cost
+    conditions: {cost_status: finalized}
+    postings:
+      - {account: expense, side: debit, amount: cost}
+      - {account: ap, side: credit, amount: cost}
+  - id: marketplace
+    event: transaction.recognized
+    purpose: agency_sale
+    conditions: {model: agency}
+    postings:
+      - {account: psp, side: debit, amount: gross}
+      - {account: ap, side: credit, amount: merchant_net}
+      - {account: commission, side: credit, amount: commission}
+  - id: consulting
+    event: consulting.accepted
+    purpose: service_revenue
+    postings:
+      - {account: ar, side: debit, amount: fee}
+      - {account: revenue, side: credit, amount: fee}
