@@ -24,6 +24,8 @@ docker compose run --rm core rules validate examples/accounting/policy.yaml
 docker compose run --rm core preview examples/accounting/policy.yaml examples/accounting/marketplace.json
 ```
 
+Compare [logistics](http://127.0.0.1:8096/patterns) and [marketplace](http://127.0.0.1:8096/marketplace) previews. [Dashboard settings (日本語)](docs/dashboard.md) define groups and displayed fields independently of accounting policies.
+
 Preview evaluates the policy without writing to the ledger. To store the policy, post a delivery, and check the result, use the sample book below.
 
 ```sh
@@ -37,6 +39,14 @@ docker compose run --rm core replay demo primary dispatch e1
 To lock December in the demo book, run `docker compose run --rm core close demo primary 2026-12`. This prevents further postings to that month. Reopening is currently unsupported. Follow the workflow in the [Temporal UI](http://127.0.0.1:8233/). Stop the services with `docker compose down`. Named volumes retain data.
 
 Use synthetic data only. The local development services use development credentials and unauthenticated review interfaces.
+
+### Track outstanding balances
+
+The [open items walkthrough](examples/open-items/README.md) shows how a JPY 20,000 receivable becomes JPY 8,000 after a partial payment. Use `core balances ENTITY BOOK YYYY-MM` to inspect month-end balances and `core journal ENTITY BOOK YYYY-MM` to export journal lines. Run `core init` after upgrading the CLI and worker to install the reporting schema.
+
+### Follow a transaction across systems
+
+The [payment events demo](examples/payment-events/README.md) follows a service through failed collection, successful capture and a bank deposit. The read-only [transaction history](http://127.0.0.1:8096/trace) shows why an event produced no entry. Payment execution and retries belong to an external system such as the proposed OpenPayment. OpenSubledger can run independently.
 
 ## One core, different business models
 
@@ -81,10 +91,10 @@ Go evaluates rules and writes journals in PostgreSQL transactions. A dedicated T
 
 | Stage | Scope |
 |---|---|
-| Available today | Policy validation, effective dates, journal posting, duplicate protection, historical replay, monthly locking |
-| Developer MVP | Shared balances and open items, reconciliation, adjustments, closing snapshots, CSV, review access, logistics integration |
+| Available today | Policy validation, effective dates, journal posting, duplicate protection, historical replay, partial allocations, balances, monthly snapshots and journal CSV |
+| Developer MVP | Reconciliation, adjustments, review access and full logistics integration |
 | Immediately after MVP | Merchant settlement, refunds across periods, recovery through subsequent payouts |
-| Planned extensions | Payment orchestration, billing, documents, ERP connectors, accountant review, parallel books and controls |
+| Planned extensions | Billing, documents, ERP connectors, accountant review, parallel books and controls |
 
 The goal is to let accountants and auditors follow a journal entry back to its evidence and forward to the ERP posting, even after aggregation. Approval workflows, ERP posting, Connect RPC and the React admin interface remain planned.
 

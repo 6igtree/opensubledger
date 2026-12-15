@@ -22,6 +22,13 @@ CREATE TABLE IF NOT EXISTS accounting_events (
  UNIQUE(entity,book,source,event_id,subject),
  FOREIGN KEY(entity,book,version) REFERENCES accounting_policies
 );
+-- Existing rows were always posted. Preserve their replay and policy versions.
+ALTER TABLE accounting_events ADD COLUMN IF NOT EXISTS action text NOT NULL DEFAULT 'POST';
+ALTER TABLE accounting_events ADD COLUMN IF NOT EXISTS decision_rule text NOT NULL DEFAULT '';
+ALTER TABLE accounting_events ADD COLUMN IF NOT EXISTS reason text NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS accounting_events_transaction_idx
+ ON accounting_events(entity,book,(payload->>'transaction_id'),accounting_date);
+
 CREATE TABLE IF NOT EXISTS journal_entries (
  entity text NOT NULL, book text NOT NULL, source text NOT NULL, event_id text NOT NULL,
  subject text NOT NULL, purpose text NOT NULL, rule_id text NOT NULL, ordinal integer NOT NULL,
@@ -55,10 +62,14 @@ DECLARE d date;
 BEGIN
  PERFORM 1 FROM accounting_books WHERE entity=NEW.entity AND book=NEW.book FOR UPDATE;
  IF TG_TABLE_NAME='accounting_events' THEN
+  IF NOT ((NEW.action='POST' AND NEW.decision_rule='' AND NEW.reason='')
+      OR (NEW.action='NO_POSTING' AND NEW.decision_rule<>'' AND btrim(NEW.reason)<>'')) THEN
+    RAISE EXCEPTION 'invalid accounting decision';
+  END IF;
   d := NEW.accounting_date;
  ELSE
   SELECT accounting_date INTO STRICT d FROM accounting_events
-   WHERE entity=NEW.entity AND book=NEW.book AND source=NEW.source AND event_id=NEW.event_id;
+   WHERE entity=NEW.entity AND book=NEW.book AND source=NEW.source AND event_id=NEW.event_id AND action='POST';
  END IF;
  IF EXISTS(SELECT 1 FROM accounting_closes WHERE entity=NEW.entity AND book=NEW.book
            AND period=date_trunc('month',d)::date) THEN RAISE EXCEPTION 'closed period %',d; END IF;
@@ -71,3 +82,76 @@ CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE ON journal_entries F
 CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE ON accounting_events FOR EACH ROW EXECUTE FUNCTION osl_immutable();
 CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE ON accounting_policies FOR EACH ROW EXECUTE FUNCTION osl_immutable();
 CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE ON accounting_closes FOR EACH ROW EXECUTE FUNCTION osl_immutable();
+
+-- Read models are derived from the same immutable journals used for replay.
+CREATE OR REPLACE VIEW osl_lines AS
+SELECT j.entity,j.book,j.subject,j.purpose,j.source,j.event_id,j.rule_id,
+       e.accounting_date,e.version,j.ordinal,l.line_no,
+       l.p->>'account' AS account,l.p->>'side' AS side,(l.p->>'yen')::bigint AS yen,
+       l.p->>'item' AS item,l.p->>'party' AS party,l.p->'allocations' AS allocations
+FROM journal_entries j JOIN accounting_events e USING(entity,book,source,event_id)
+CROSS JOIN LATERAL jsonb_array_elements(j.postings) WITH ORDINALITY AS l(p,line_no);
+
+CREATE OR REPLACE VIEW osl_allocations AS
+SELECT l.entity,l.book,l.account,l.party,l.accounting_date,l.source,l.event_id,
+       a->>'subject' AS subject,a->>'purpose' AS purpose,(a->>'yen')::bigint AS yen
+FROM osl_lines l CROSS JOIN LATERAL jsonb_array_elements(l.allocations) a
+WHERE l.item='settle';
+
+-- The book row is locked by Post before insertion. The trigger also takes
+-- that lock for writers using SQL directly. Never mutate the original item.
+CREATE OR REPLACE FUNCTION osl_check_items() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+ line jsonb;
+ part jsonb;
+ d date;
+ available numeric;
+ remaining numeric;
+BEGIN
+ PERFORM 1 FROM accounting_books WHERE entity=NEW.entity AND book=NEW.book FOR UPDATE;
+ SELECT accounting_date INTO STRICT d FROM accounting_events
+ WHERE entity=NEW.entity AND book=NEW.book AND source=NEW.source AND event_id=NEW.event_id;
+ IF EXISTS (SELECT FROM jsonb_array_elements(NEW.postings) p WHERE p ? 'item'
+            GROUP BY p->>'account' HAVING count(*)>1) THEN
+   RAISE EXCEPTION 'duplicate tracked account';
+ END IF;
+ FOR line IN SELECT * FROM jsonb_array_elements(NEW.postings) LOOP
+  IF NOT (line ? 'item') THEN CONTINUE; END IF;
+  IF (length(line->>'party')>0 AND line->>'item' IN ('open','settle')) IS NOT TRUE THEN
+   RAISE EXCEPTION 'invalid tracked line';
+  END IF;
+  IF line->>'item'='open' THEN CONTINUE; END IF;
+  remaining := (line->>'yen')::bigint;
+  IF EXISTS (SELECT FROM jsonb_array_elements(line->'allocations') a
+             GROUP BY a->>'subject',a->>'purpose' HAVING count(*)>1) THEN
+   RAISE EXCEPTION 'duplicate allocation';
+  END IF;
+  FOR part IN SELECT * FROM jsonb_array_elements(line->'allocations') LOOP
+   SELECT o.yen - COALESCE((SELECT sum(a.yen) FROM osl_allocations a
+      WHERE (a.entity,a.book,a.subject,a.purpose,a.account)=
+            (o.entity,o.book,o.subject,o.purpose,o.account)),0)
+   INTO available FROM osl_lines o
+   WHERE o.entity=NEW.entity AND o.book=NEW.book AND o.item='open'
+    AND o.subject=part->>'subject' AND o.purpose=part->>'purpose'
+    AND o.account=line->>'account' AND o.party=line->>'party'
+    AND o.side<>line->>'side' AND o.accounting_date<=d;
+   IF ((part->>'yen')::bigint BETWEEN 1 AND available) IS NOT TRUE THEN
+    RAISE EXCEPTION 'unmatched or excessive allocation for %/%',part->>'subject',part->>'purpose';
+   END IF;
+   remaining := remaining - (part->>'yen')::bigint;
+  END LOOP;
+  IF remaining<>0 THEN RAISE EXCEPTION 'allocation sum mismatch'; END IF;
+ END LOOP;
+ RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER validate_items BEFORE INSERT ON journal_entries FOR EACH ROW EXECUTE FUNCTION osl_check_items();
+
+CREATE TABLE IF NOT EXISTS accounting_snapshots (
+ entity text NOT NULL, book text NOT NULL, period date NOT NULL,
+ report jsonb NOT NULL,
+ journal_csv bytea NOT NULL,
+ PRIMARY KEY(entity,book,period),
+ FOREIGN KEY(entity,book,period) REFERENCES accounting_closes
+);
+CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE ON accounting_snapshots
+FOR EACH ROW EXECUTE FUNCTION osl_immutable();

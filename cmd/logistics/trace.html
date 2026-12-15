@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>取引の履歴 · OpenSubledger</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#172e40;font:15px/1.6 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+header{background:#112e40;color:white;font-size:19px;font-weight:700}header div,main{max-width:950px;margin:auto;padding:18px 20px}
+header span{float:right;color:#abe4da;font-size:13px;line-height:30px}h1{margin:10px 0 0;font-size:27px}p{margin:4px 0 15px;color:#526978}
+a{color:#05665d}form{display:flex;flex-wrap:wrap;align-items:end;gap:12px}label{flex:1;font-weight:600;font-size:13px}
+input,button{display:block;margin-top:5px;padding:10px 13px;border:1px solid #c8d7e0;border-radius:7px;font:15px system-ui;width:100%}button{width:auto;background:#076c63;color:white;cursor:pointer}
+article,form{background:white;border:1px solid #dce4eb;border-radius:12px;padding:16px 20px;margin-bottom:16px}
+h2{font-size:18px;margin:24px 0 12px}h3{margin:0;font-size:16px;overflow-wrap:anywhere}time,small{color:#526978;font-weight:400}small{display:block;margin:5px 0;overflow-wrap:anywhere}
+strong{float:right;font-size:13px;background:#e2f4ef;color:#006359;border-radius:6px;padding:2px 9px}.skip{background:#edf2f6;color:#445568}
+div.scroll{overflow:auto}table{width:100%;border-collapse:collapse;font-size:14px;white-space:nowrap}td,th{text-align:left;padding:7px 10px;border-top:1px solid #edf1f5}th{color:#526978;background:#f7f9fb}td:nth-last-child(-n+2),th:nth-last-child(-n+2){text-align:right}
+aside{margin-top:10px;border-left:3px solid #7092a3;padding-left:12px}summary{cursor:pointer;font-size:14px;color:#05665d}
+@media(max-width:600px){label{flex-basis:100%}button{width:100%}time{display:block}}
+</style>
+<header><div>OpenSubledger <span>会計コア · 読み取り専用</span></div></header>
+<main>
+<h1>取引の履歴</h1>
+<p>業務・決済・銀行のイベントと、そのときの会計判断を会計日順に表示します。</p>
+<form method="get" action="/trace">
+<label>法人<input name="entity" value="{{.Entity}}" required placeholder="services"></label>
+<label>帳簿<input name="book" value="{{.Book}}" required placeholder="primary"></label>
+<label>取引ID<input name="transaction" value="{{.Transaction}}" required placeholder="order:42"></label>
+<button>履歴を表示</button>
+</form>
+<p>サンプル取込後に確認　<a href="?entity=services&amp;book=primary&amp;transaction=order:42">後払いと決済失敗</a>　<a href="?entity=services&amp;book=primary&amp;transaction=order:43">前払いと役務提供</a></p>
+{{if .Transaction}}
+<h2>{{.Transaction}} · {{len .Events}} 件</h2>
+{{range .Events}}
+<article>
+{{if eq .Action "NO_POSTING"}}<strong class="skip">仕訳不要</strong>{{else}}<strong>計上済み</strong>{{end}}
+<h3><time>{{.Event.Date}}</time>　{{.Event.Type}}</h3>
+<small>発行元 {{.Event.Source}}　イベント {{.Event.ID}}　対象 {{.Event.Subject}}　適用版 v{{.Version}}</small>
+{{if eq .Action "NO_POSTING"}}<aside>{{.Reason}} <small>判定ルール {{.DecisionRule}}</small></aside>{{else}}
+<div class="scroll"><table><thead><tr><th>ルール</th><th>科目</th><th>参照金額</th><th>借方</th><th>貸方</th></tr></thead><tbody>
+{{range .Entries}}{{$rule:=.Rule}}{{range .Postings}}<tr><td>{{$rule}}</td><td>{{.Account}}</td><td>{{.Field}}</td><td>{{if eq .Side "debit"}}{{yen .Yen}}{{else}}—{{end}}</td><td>{{if eq .Side "credit"}}{{yen .Yen}}{{else}}—{{end}}</td></tr>{{end}}{{end}}
+</tbody></table></div>
+{{end}}
+{{if .Event.Allocations}}<details><summary>消込先を確認</summary>{{range .Event.Allocations}}<small>{{.Subject}} · {{.Purpose}}　{{yen .Yen}}</small>{{end}}</details>{{end}}
+</article>
+{{else}}<p>該当する履歴がありません。取引IDと取込状況を確認してください。</p>{{end}}
+{{end}}
+</main></html>

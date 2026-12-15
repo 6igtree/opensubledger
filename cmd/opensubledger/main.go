@@ -20,7 +20,10 @@ const usage = `opensubledger init
 opensubledger rules validate|apply POLICY.yaml
 opensubledger preview POLICY.yaml EVENT.json
 opensubledger post EVENT.json
+opensubledger batch EVENTS.jsonl
+opensubledger trace ENTITY BOOK TRANSACTION_ID
 opensubledger show|replay ENTITY BOOK SOURCE EVENT_ID
+opensubledger balances|journal ENTITY BOOK YYYY-MM
 opensubledger close ENTITY BOOK YYYY-MM [--async]`
 
 func readEvent(path string) (accounting.Event, error) {
@@ -39,6 +42,7 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 	op := args[0]
 	var policy accounting.Policy
 	var event accounting.Event
+	var events []accounting.Event
 	var err error
 	out := json.NewEncoder(w)
 	out.SetIndent("", "  ")
@@ -71,6 +75,16 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 			_, err = fmt.Fprintf(w, "valid: %s/%s v%d (%d rules)\n", policy.Entity, policy.Book, policy.Version, len(policy.Rules))
 			return err
 		}
+	case op == "batch" && len(args) == 2:
+		f, err := os.Open(args[1])
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		events, err = accounting.DecodeBatch(f)
+		if err != nil {
+			return err
+		}
 	case op == "post" && len(args) == 2:
 		event, err = readEvent(args[1])
 		if err != nil {
@@ -98,7 +112,7 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 		if len(args) == 5 {
 			return fmt.Errorf("--async requires TEMPORAL_ADDRESS")
 		}
-	case op == "init" && len(args) == 1, (op == "show" || op == "replay") && len(args) == 5:
+	case (op == "balances" || op == "journal" || op == "trace") && len(args) == 4, op == "init" && len(args) == 1, (op == "show" || op == "replay") && len(args) == 5:
 	default:
 		return fmt.Errorf("usage: %s", usage)
 	}
@@ -117,6 +131,26 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 		return accounting.Init(ctx, c)
 	case "rules":
 		return accounting.Apply(ctx, c, policy)
+	case "trace":
+		results, err := accounting.Trace(ctx, c, args[1], args[2], args[3])
+		if err != nil {
+			return err
+		}
+		return out.Encode(results)
+	case "batch":
+		results, err := accounting.PostBatch(ctx, c, events)
+		if err != nil {
+			return err
+		}
+		return out.Encode(results)
+	case "journal":
+		return accounting.JournalCSV(ctx, c, args[1], args[2], args[3], w)
+	case "balances":
+		report, err := accounting.MonthEnd(ctx, c, args[1], args[2], args[3])
+		if err != nil {
+			return err
+		}
+		return out.Encode(report)
 	case "close":
 		return accounting.Close(ctx, c, args[1], args[2], args[3])
 	case "replay":

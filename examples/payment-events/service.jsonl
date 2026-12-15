@@ -1,0 +1,3 @@
+{"entity":"services","book":"primary","transaction_id":"order:42","source":"product","id":"svc1","type":"service.completed","subject":"service:42","date":"2026-12-15","currency":"JPY","attributes":{"customer":"customer:7","terms":"postpaid"},"amounts":{"price":10000}}
+{"entity":"services","book":"primary","transaction_id":"order:42","source":"openpayment","id":"fail1","type":"payment.failed","subject":"attempt:1","date":"2026-12-16","currency":"JPY","attributes":{},"amounts":{}}
+{"entity":"services","book":"primary","transaction_id":"order:42","source":"openpayment","id":"end1","type":"payment.retry_exhausted","subject":"payment:1","date":"2026-12-18","currency":"JPY","attributes":{},"amounts":{}}

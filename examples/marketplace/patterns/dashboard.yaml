@@ -1,0 +1,10 @@
+title: マーケットプレイス
+description: 代理回収した取引を販売区分ごとに比較します。明細を開くと、決済総額を事業者未払金と手数料売上に分けた仕訳を確認できます。
+groupBy: channel
+headline: product
+detail: [merchant]
+columns:
+  - {name: 決済総額, amount: gross}
+  - {name: 事業者への未払金, amount: merchant_net}
+  - {name: 手数料売上, amount: commission}
+note: 手数料は業務側で計算済みと仮定します。自社の売上は手数料部分です。PSPの入金・手数料・返品はこの例には含みません。

@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/6igtree/opensubledger/internal/accounting"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -72,6 +74,7 @@ func TestPostgres(t *testing.T) {
 	if _, err := c.Exec(ctx, schema); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("transaction report", func(t *testing.T) { testTrace(t, ctx, c) })
 	raw, err := os.ReadFile(example)
 	if err != nil {
 		t.Fatal(err)
@@ -124,6 +127,50 @@ func TestPostgres(t *testing.T) {
 			}
 			if !bytes.Equal(got.Bytes(), want.Bytes()) {
 				t.Fatalf("%s %s differs", month, kind)
+			}
+		}
+	}
+}
+
+func testTrace(t *testing.T, ctx context.Context, c *pgx.Conn) {
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(name string) []byte {
+		b, err := os.ReadFile("../../examples/payment-events/" + name)
+		must(err)
+		return b
+	}
+	must(accounting.Init(ctx, c))
+	p, err := accounting.Parse(read("policy.yaml"))
+	must(err)
+	must(accounting.Apply(ctx, c, p))
+	for _, f := range []string{"service.jsonl", "collection.jsonl"} {
+		events, err := accounting.DecodeBatch(bytes.NewReader(read(f)))
+		must(err)
+		_, err = accounting.PostBatch(ctx, c, events)
+		must(err)
+	}
+	for _, tc := range []struct {
+		book  string
+		want  []string
+		count int
+	}{
+		{"primary", []string{"決済失敗で債権の金額に変更なし", "unsuccessful-attempt", "9,700 円", "適用版 v1"}, 5},
+		{"other", []string{"該当する履歴がありません"}, 0},
+	} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("GET", "/trace?entity=services&book="+tc.book+"&transaction=order:42", nil)
+		must(transactionReport(ctx, c, w, r))
+		if w.Code != 200 || strings.Count(w.Body.String(), "<article>") != tc.count {
+			t.Fatalf("unexpected report for %s: status %d", tc.book, w.Code)
+		}
+		for _, want := range tc.want {
+			if !strings.Contains(w.Body.String(), want) {
+				t.Errorf("missing %q", want)
 			}
 		}
 	}

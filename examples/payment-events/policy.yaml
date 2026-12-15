@@ -1,0 +1,57 @@
+entity: services
+book: primary
+version: 1
+effectiveFrom: "2026-01-01"
+accounts:
+  - {code: ar, name: 売掛金, type: asset}
+  - {code: revenue, name: 役務売上, type: revenue}
+  - {code: psp, name: PSP未収入金, type: asset}
+  - {code: bank, name: 普通預金, type: asset}
+  - {code: fee, name: 支払手数料, type: expense}
+  - {code: advance, name: 前受金, type: liability}
+rules:
+  - id: service-revenue
+    event: service.completed
+    purpose: service
+    conditions: {terms: postpaid}
+    postings:
+      - {account: ar, side: debit, amount: price, item: open, party: customer}
+      - {account: revenue, side: credit, amount: price}
+  - id: unsuccessful-attempt
+    event: payment.failed
+    purpose: attempt
+    action: NO_POSTING
+    reason: 決済失敗で債権の金額に変更なし
+  - id: retries-ended
+    event: payment.retry_exhausted
+    purpose: recovery
+    action: NO_POSTING
+    reason: 再試行終了時点では債権の放棄・貸倒は未確定
+  - id: capture-receivable
+    event: payment.captured
+    purpose: capture
+    conditions: {terms: postpaid}
+    postings:
+      - {account: psp, side: debit, amount: gross, item: open, party: processor}
+      - {account: ar, side: credit, amount: gross, item: settle, party: customer}
+  - id: deposit
+    event: bank.deposit_confirmed
+    purpose: settlement
+    postings:
+      - {account: bank, side: debit, amount: net}
+      - {account: fee, side: debit, amount: fee}
+      - {account: psp, side: credit, amount: gross, item: settle, party: processor}
+  - id: advance-received
+    event: payment.captured
+    purpose: capture
+    conditions: {terms: prepaid}
+    postings:
+      - {account: psp, side: debit, amount: gross, item: open, party: processor}
+      - {account: advance, side: credit, amount: gross, item: open, party: customer}
+  - id: advance-earned
+    event: service.completed
+    purpose: service
+    conditions: {terms: prepaid}
+    postings:
+      - {account: advance, side: debit, amount: price, item: settle, party: customer}
+      - {account: revenue, side: credit, amount: price}

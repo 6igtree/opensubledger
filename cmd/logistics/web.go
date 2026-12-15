@@ -28,13 +28,17 @@ type page struct {
 
 func serve() error {
 	url := os.Getenv("OPENSUBLEDGER_DATABASE_URL")
-	if url == "" {
-		return errors.New("set OPENSUBLEDGER_DATABASE_URL")
-	}
+
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /patterns", showPatterns)
+	mux.HandleFunc("GET /marketplace", showPatterns)
+	handleReport := func(w http.ResponseWriter, r *http.Request) {
+		if url == "" {
+			http.Redirect(w, r, "/patterns", http.StatusFound)
+			return
+		}
 		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'")
 		if err := report(w, r, url); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				http.NotFound(w, r)
@@ -43,7 +47,9 @@ func serve() error {
 			log.Printf("read report: %v", err)
 			http.Error(w, "Report unavailable", http.StatusServiceUnavailable)
 		}
-	})
+	}
+	mux.HandleFunc("GET /{$}", handleReport)
+	mux.HandleFunc("GET /trace", handleReport)
 	server := http.Server{Addr: ":8080", Handler: mux, ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 15 * time.Second}
 	return server.ListenAndServe()
 }
@@ -58,6 +64,9 @@ func report(w http.ResponseWriter, r *http.Request, url string) error {
 	defer c.Close(ctx)
 	if _, err = c.Exec(ctx, "SET default_transaction_read_only = on"); err != nil {
 		return err
+	}
+	if r.URL.Path == "/trace" {
+		return transactionReport(ctx, c, w, r)
 	}
 	p := page{Period: r.URL.Query().Get("month")}
 	rows, err := c.Query(ctx, "SELECT period FROM logistics_closes ORDER BY period DESC")

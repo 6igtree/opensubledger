@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}} · OpenSubledger</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#172e40;font:15px/1.6 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+header{background:#112e40;color:white}header div,main{max-width:1130px;margin:auto;padding:0 22px}header div,.heading,summary,.kpis{display:flex;align-items:center;justify-content:space-between;gap:14px}header div{height:66px}header b{font-size:19px}header span{color:#a4dfd5;font-size:13px}main{padding-bottom:64px}
+h1{font-size:29px;margin:28px 0 4px}h2{font-size:19px;margin:0}p,small{color:#516778}p{margin:0 0 18px}small{font-size:13px}a{color:#026a61;font-weight:600;text-underline-offset:4px}
+section,article{background:white;border:1px solid #dce4eb;border-radius:12px;overflow:hidden}section{margin:18px 0}.heading,article{padding:16px 20px}article{flex:1}article strong{display:block;font-size:25px}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;white-space:nowrap;font-size:14px}th,td{text-align:right;padding:13px 20px;border-top:1px solid #e4eaf0}th{font-weight:500;color:#486070;background:#f8fafb;font-size:13px}td:first-child,th:first-child{text-align:left}tbody tr:hover{background:#f6fbfa}td:first-child{font-weight:600}td small{display:block;font-weight:400}
+aside{font-size:14px;background:#e5f3f0;color:#175e57;padding:14px 18px;border-radius:9px}
+details{border-top:1px solid #dde6ea}summary{cursor:pointer;flex-wrap:wrap;padding:14px 20px}summary:hover{background:#f6fbfa}summary:after{content:"仕訳を表示 ＋";color:#00675f;font-size:13px}details[open] summary:after{content:"閉じる −"}summary b{flex:1;min-width:220px}summary small{display:block;font-weight:400}code{font-size:12px;color:#516778}
+@media(max-width:680px){.kpis{display:grid;grid-template-columns:1fr 1fr;gap:8px}.kpis article:first-child{grid-column:span 2}article{padding:10px}article strong{font-size:18px}header span{font-size:11px}main{padding:0 12px 30px}summary{gap:7px}summary b{flex-basis:100%}th,td{padding:10px 14px}}
+nav{display:flex;gap:8px;margin-top:24px}nav a{padding:7px 16px;text-decoration:none;border:1px solid #c5d2da;border-radius:22px}nav a[aria-current]{background:#08665e;color:white;border-color:#08665e}
+td small{white-space:normal;min-width:200px}article{min-width:160px}.kpis{flex-wrap:wrap}
+@media(max-width:680px){.kpis{display:flex}article{min-width:130px}nav a{font-size:13px}}
+</style>
+<header><div><b>OpenSubledger</b><span>仕訳プレビュー · JPY</span></div></header>
+<main>
+{{if not .Custom}}<nav><a href="/patterns" {{if eq .Path "/patterns"}}aria-current="page"{{end}}>配送</a><a href="/marketplace" {{if eq .Path "/marketplace"}}aria-current="page"{{end}}>マーケットプレイス</a></nav>{{end}}
+<h1>{{.Title}}</h1>
+<p>{{.Description}}</p>
+<div class="kpis">
+<article><small>取引件数</small><strong>{{.Count}} 件</strong></article>
+{{range $i,$col:=.Columns}}<article><small>{{$col.Name}}</small><strong>{{with index $.Totals $i}}{{yen .}}{{else}}—{{end}}</strong></article>{{end}}
+</div>
+<section>
+<div class="heading"><h2>区分別の集計</h2>{{if eq (len .Groups) 1}}<a href="{{.Path}}">全区分に戻る</a>{{else}}<small>名前を選ぶと絞り込めます</small>{{end}}</div>
+<div class="scroll"><table><thead><tr><th>業務区分</th><th>件数</th>{{range .Columns}}<th>{{.Name}}</th>{{end}}</tr></thead>
+<tbody>{{range $group:=.Groups}}<tr><td><a href="?pattern={{.Key}}">{{.Name}}</a><small>{{.Description}}</small></td><td>{{len .Events}} 件</td>
+{{range $i,$col:=$.Columns}}<td>{{with index $group.Totals $i}}{{yen .}}{{else}}{{with index $group.Labels $col.Fallback}}{{.}}{{else}}—{{end}}{{end}}</td>{{end}}</tr>{{end}}</tbody></table></div></section>
+{{with .Note}}<aside>{{.}}</aside>{{end}}
+<section><div class="heading"><h2>取引明細</h2><small>金額は{{(index .Columns 0).Name}}</small></div>
+{{range .Groups}}{{$name := .Name}}{{range .Events}}{{$event:=.Event}}
+<details><summary><b>{{with index .Event.Attributes $.Headline}}{{.}}{{else}}{{.Event.Subject}}{{end}}<small>{{.Event.Date}}　{{.Event.Subject}}</small></b><span>{{$name}}<small>{{range $.Detail}}{{index $event.Attributes .}}　{{end}}</small></span><strong>{{yen (index .Event.Amounts (index $.Columns 0).Amount)}}</strong></summary>
+<div class="scroll"><table><thead><tr><th>適用ルール</th><th>金額の参照元</th><th>勘定科目</th><th>借方</th><th>貸方</th></tr></thead><tbody>
+{{range .Entries}}{{$rule:=.Rule}}{{range .Postings}}<tr><td><code>{{$rule}} · v{{$.Version}}</code></td><td><code>{{.Field}}</code></td><td>{{index $.Names .Account}}</td><td>{{if eq .Side "debit"}}{{yen .Yen}}{{else}}—{{end}}</td><td>{{if eq .Side "credit"}}{{yen .Yen}}{{else}}—{{end}}</td></tr>{{end}}{{end}}
+</tbody></table></div></details>
+{{end}}{{end}}</section>
+<small>入力ファイルを使った試算です。帳簿への登録や送金は行いません。</small>
+</main></html>
