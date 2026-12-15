@@ -22,6 +22,13 @@ CREATE TABLE IF NOT EXISTS accounting_events (
  UNIQUE(entity,book,source,event_id,subject),
  FOREIGN KEY(entity,book,version) REFERENCES accounting_policies
 );
+-- Existing rows were always posted. Preserve their replay and policy versions.
+ALTER TABLE accounting_events ADD COLUMN IF NOT EXISTS action text NOT NULL DEFAULT 'POST';
+ALTER TABLE accounting_events ADD COLUMN IF NOT EXISTS decision_rule text NOT NULL DEFAULT '';
+ALTER TABLE accounting_events ADD COLUMN IF NOT EXISTS reason text NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS accounting_events_transaction_idx
+ ON accounting_events(entity,book,(payload->>'transaction_id'),accounting_date);
+
 CREATE TABLE IF NOT EXISTS journal_entries (
  entity text NOT NULL, book text NOT NULL, source text NOT NULL, event_id text NOT NULL,
  subject text NOT NULL, purpose text NOT NULL, rule_id text NOT NULL, ordinal integer NOT NULL,
@@ -55,10 +62,14 @@ DECLARE d date;
 BEGIN
  PERFORM 1 FROM accounting_books WHERE entity=NEW.entity AND book=NEW.book FOR UPDATE;
  IF TG_TABLE_NAME='accounting_events' THEN
+  IF NOT ((NEW.action='POST' AND NEW.decision_rule='' AND NEW.reason='')
+      OR (NEW.action='NO_POSTING' AND NEW.decision_rule<>'' AND btrim(NEW.reason)<>'')) THEN
+    RAISE EXCEPTION 'invalid accounting decision';
+  END IF;
   d := NEW.accounting_date;
  ELSE
   SELECT accounting_date INTO STRICT d FROM accounting_events
-   WHERE entity=NEW.entity AND book=NEW.book AND source=NEW.source AND event_id=NEW.event_id;
+   WHERE entity=NEW.entity AND book=NEW.book AND source=NEW.source AND event_id=NEW.event_id AND action='POST';
  END IF;
  IF EXISTS(SELECT 1 FROM accounting_closes WHERE entity=NEW.entity AND book=NEW.book
            AND period=date_trunc('month',d)::date) THEN RAISE EXCEPTION 'closed period %',d; END IF;

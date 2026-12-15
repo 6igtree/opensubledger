@@ -31,6 +31,8 @@ Compose 起動時に Temporal 開発サーバーと締め専用 Worker が立ち
 
 ### 未消込明細と月末残高
 
+[取引履歴のサンプル](examples/payment-events/README.md) では、後払いの決済失敗と前払いを比較できます。決済実行と再試行は外部の決済基盤が担当します。OpenSubledger は単独で利用でき、仕訳を作らなかった理由も確認できます。
+
 [共通コアのサンプル](examples/open-items/README.md) で部分入金と支払を検証できます。CLIとWorkerの更新後に `core init` を再実行してください。月次締めは期間ロックと同時に残高と仕訳CSVを保存します。
 
 ## 2つのユースケース

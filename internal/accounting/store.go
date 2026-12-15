@@ -96,7 +96,7 @@ func Close(ctx context.Context, c *pgx.Conn, entity, book, month string) error {
 
 func load(ctx context.Context, tx pgx.Tx, e Event) (Result, error) {
 	var result Result
-	err := tx.QueryRow(ctx, "SELECT payload,version FROM accounting_events WHERE entity=$1 AND book=$2 AND source=$3 AND event_id=$4", e.Entity, e.Book, e.Source, e.ID).Scan(&result.Event, &result.Version)
+	err := tx.QueryRow(ctx, "SELECT payload,version,action,decision_rule,reason FROM accounting_events WHERE entity=$1 AND book=$2 AND source=$3 AND event_id=$4", e.Entity, e.Book, e.Source, e.ID).Scan(&result.Event, &result.Version, &result.Action, &result.DecisionRule, &result.Reason)
 	if err != nil {
 		return Result{}, err
 	}
@@ -119,48 +119,43 @@ func Lookup(ctx context.Context, c *pgx.Conn, e Event) (Result, error) {
 }
 
 func Post(ctx context.Context, c *pgx.Conn, e Event) (Result, error) {
-	if err := e.Validate(); err != nil {
-		return Result{}, err
-	}
-	var result Result
-	err := pgx.BeginFunc(ctx, c, func(tx pgx.Tx) error {
-		if err := lock(ctx, tx, e.Entity, e.Book); err != nil {
-			return fmt.Errorf("lock book (apply a policy first): %w", err)
-		}
-		old, err := load(ctx, tx, e)
-		if err == nil {
-			if !reflect.DeepEqual(old.Event, e) {
-				return fmt.Errorf("conflicting event id %s", e.ID)
-			}
-			result = old
-			return nil
-		}
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return err
-		}
-		var p Policy
-		err = tx.QueryRow(ctx, `SELECT definition FROM accounting_policies WHERE entity=$1 AND book=$2 AND effective_from <= $3::text::date ORDER BY effective_from DESC LIMIT 1`, e.Entity, e.Book, e.Date).Scan(&p)
-		if err != nil {
-			return fmt.Errorf("select effective policy: %w", err)
-		}
-		result, err = p.Evaluate(e)
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec(ctx, `INSERT INTO accounting_events(entity,book,source,event_id,subject,accounting_date,version,payload) VALUES($1,$2,$3,$4,$5,$6::text::date,$7,$8)`, e.Entity, e.Book, e.Source, e.ID, e.Subject, e.Date, p.Version, e)
-		if err != nil {
-			return err
-		}
-		for i, j := range result.Entries {
-			_, err = tx.Exec(ctx, `INSERT INTO journal_entries(entity,book,source,event_id,subject,purpose,rule_id,ordinal,postings) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`, e.Entity, e.Book, e.Source, e.ID, e.Subject, j.Purpose, j.Rule, i, j.Postings)
-			if err != nil {
-				return fmt.Errorf("post %s/%s: %w", e.Subject, j.Purpose, err)
-			}
-		}
-		return nil
-	})
+	results, err := PostBatch(ctx, c, []Event{e})
 	if err != nil {
 		return Result{}, err
+	}
+	return results[0], nil
+}
+
+// postLocked runs under the book lock held by PostBatch.
+func postLocked(ctx context.Context, tx pgx.Tx, e Event) (Result, error) {
+	old, err := load(ctx, tx, e)
+	if err == nil {
+		if !reflect.DeepEqual(old.Event, e) {
+			return Result{}, fmt.Errorf("conflicting event id %s", e.ID)
+		}
+		return old, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return Result{}, err
+	}
+	var p Policy
+	err = tx.QueryRow(ctx, `SELECT definition FROM accounting_policies WHERE entity=$1 AND book=$2 AND effective_from <= $3::text::date ORDER BY effective_from DESC LIMIT 1`, e.Entity, e.Book, e.Date).Scan(&p)
+	if err != nil {
+		return Result{}, fmt.Errorf("select effective policy: %w", err)
+	}
+	result, err := p.Evaluate(e)
+	if err != nil {
+		return Result{}, err
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO accounting_events(entity,book,source,event_id,subject,accounting_date,version,payload,action,decision_rule,reason) VALUES($1,$2,$3,$4,$5,$6::text::date,$7,$8,$9,$10,$11)`, e.Entity, e.Book, e.Source, e.ID, e.Subject, e.Date, p.Version, e, result.Action, result.DecisionRule, result.Reason)
+	if err != nil {
+		return Result{}, err
+	}
+	for i, j := range result.Entries {
+		_, err = tx.Exec(ctx, `INSERT INTO journal_entries(entity,book,source,event_id,subject,purpose,rule_id,ordinal,postings) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`, e.Entity, e.Book, e.Source, e.ID, e.Subject, j.Purpose, j.Rule, i, j.Postings)
+		if err != nil {
+			return Result{}, fmt.Errorf("post %s/%s: %w", e.Subject, j.Purpose, err)
+		}
 	}
 	return result, nil
 }

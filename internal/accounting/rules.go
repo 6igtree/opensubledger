@@ -26,6 +26,8 @@ type Policy struct {
 type Account struct{ Code, Name, Type string }
 type Rule struct {
 	ID, Event, Purpose string
+	Action             string `json:"Action,omitempty"`
+	Reason             string `json:"Reason,omitempty"`
 	Conditions         map[string]string
 	Postings           []Line
 }
@@ -42,17 +44,18 @@ type Allocation struct {
 }
 
 type Event struct {
-	Allocations []Allocation      `json:"allocations,omitempty"`
-	Entity      string            `json:"entity"`
-	Book        string            `json:"book"`
-	Source      string            `json:"source"`
-	ID          string            `json:"id"`
-	Type        string            `json:"type"`
-	Subject     string            `json:"subject"`
-	Date        string            `json:"date"`
-	Currency    string            `json:"currency"`
-	Attributes  map[string]string `json:"attributes"`
-	Amounts     map[string]int64  `json:"amounts"`
+	TransactionID string            `json:"transaction_id,omitempty"`
+	Allocations   []Allocation      `json:"allocations,omitempty"`
+	Entity        string            `json:"entity"`
+	Book          string            `json:"book"`
+	Source        string            `json:"source"`
+	ID            string            `json:"id"`
+	Type          string            `json:"type"`
+	Subject       string            `json:"subject"`
+	Date          string            `json:"date"`
+	Currency      string            `json:"currency"`
+	Attributes    map[string]string `json:"attributes"`
+	Amounts       map[string]int64  `json:"amounts"`
 }
 type Posting struct {
 	Item        string       `json:"item,omitempty"`
@@ -68,10 +71,19 @@ type Entry struct {
 	Purpose  string    `json:"purpose"`
 	Postings []Posting `json:"postings"`
 }
+
+const (
+	ActionPost = "POST"
+	ActionSkip = "NO_POSTING"
+)
+
 type Result struct {
-	Event   Event   `json:"event"`
-	Version int     `json:"policy_version"`
-	Entries []Entry `json:"entries"`
+	Action       string  `json:"action"`
+	DecisionRule string  `json:"decision_rule,omitempty"`
+	Reason       string  `json:"reason,omitempty"`
+	Event        Event   `json:"event"`
+	Version      int     `json:"policy_version"`
+	Entries      []Entry `json:"entries"`
 }
 
 var token = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$`)
@@ -122,9 +134,23 @@ func (p Policy) Validate() error {
 			}
 		}
 		for _, prior := range p.Rules[:i] {
-			if prior.Event == r.Event && prior.Purpose == r.Purpose && overlap(prior.Conditions, r.Conditions) {
+			exclusive := prior.Action == ActionSkip || r.Action == ActionSkip || prior.Purpose == r.Purpose
+			if prior.Event == r.Event && exclusive && overlap(prior.Conditions, r.Conditions) {
 				return fmt.Errorf("ambiguous recognition: %s and %s", prior.ID, r.ID)
 			}
+		}
+		switch r.Action {
+		case ActionSkip:
+			if len(r.Postings) != 0 || strings.TrimSpace(r.Reason) == "" {
+				return fmt.Errorf("%s: NO_POSTING requires a reason and no postings", r.ID)
+			}
+			continue
+		case "", ActionPost:
+			if r.Reason != "" {
+				return fmt.Errorf("%s: reason requires NO_POSTING", r.ID)
+			}
+		default:
+			return fmt.Errorf("%s: unknown action %q", r.ID, r.Action)
 		}
 		var debit, credit bool
 		tracked := map[string]bool{}
@@ -170,6 +196,9 @@ func (e Event) Validate() error {
 			return fmt.Errorf("invalid or missing identifier %q", id)
 		}
 	}
+	if e.TransactionID != "" && !token.MatchString(e.TransactionID) {
+		return fmt.Errorf("invalid transaction_id")
+	}
 	if !validDate(e.Date) || e.Currency != "JPY" {
 		return fmt.Errorf("expected YYYY-MM-DD and JPY")
 	}
@@ -191,7 +220,7 @@ func (p Policy) Evaluate(e Event) (Result, error) {
 	if p.Entity != e.Entity || p.Book != e.Book || p.EffectiveFrom > e.Date {
 		return Result{}, fmt.Errorf("policy does not cover this entity, book or date")
 	}
-	out := Result{Event: e, Version: p.Version}
+	out := Result{Event: e, Version: p.Version, Action: ActionPost, Entries: []Entry{}}
 	settled := false
 rules:
 	for _, r := range p.Rules {
@@ -202,6 +231,13 @@ rules:
 			if e.Attributes[key] != value {
 				continue rules
 			}
+		}
+		if r.Action == ActionSkip {
+			if e.Allocations != nil {
+				return Result{}, fmt.Errorf("NO_POSTING cannot consume allocations")
+			}
+			out.Action, out.DecisionRule, out.Reason = ActionSkip, r.ID, r.Reason
+			return out, nil
 		}
 		entry := Entry{Rule: r.ID, Purpose: r.Purpose}
 		sums := map[string]int64{}
