@@ -438,6 +438,9 @@ func Submit(ctx context.Context, db DB, raws ...json.RawMessage) ([]Submission, 
 		if err != nil {
 			return nil, fmt.Errorf("event %d: %w", i+1, err)
 		}
+		if e.Source == reinstatementSource {
+			return nil, errors.New("use request-reinstatement for manual re-recognition")
+		}
 		if e.Entity != events[0].Entity && i > 0 {
 			return nil, fmt.Errorf("mixed entities")
 		}

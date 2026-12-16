@@ -10,11 +10,12 @@ import (
 )
 
 var (
-	ErrQuarantine  = errors.New("unresolved conflicting events: inspect quarantine before closing")
-	ErrReconcile   = errors.New("journal coverage or balance mismatch")
-	ErrPeriodOrder = errors.New("close months in sequence from the first activity, check for gaps in existing closes")
-	ErrDigest      = errors.New("the digest differs from the stored review")
-	ErrDecided     = errors.New("the close run was already decided or is no longer pending")
+	ErrPendingReinstatement = errors.New("resolve pending reinstatements before closing")
+	ErrQuarantine           = errors.New("unresolved conflicting events: inspect quarantine before closing")
+	ErrReconcile            = errors.New("journal coverage or balance mismatch")
+	ErrPeriodOrder          = errors.New("close months in sequence from the first activity, check for gaps in existing closes")
+	ErrDigest               = errors.New("the digest differs from the stored review")
+	ErrDecided              = errors.New("the review was already decided or is no longer pending")
 )
 
 // Review is what an approver sees and approves; the digest identifies its
@@ -52,6 +53,8 @@ func closeError(err error) error {
 		return ErrReconcile
 	case pg.Code == "OSL03":
 		return ErrDigest
+	case pg.Code == "OSL08":
+		return ErrPendingReinstatement
 	case pg.Code == "OSL05":
 		return ErrQuarantine
 	case pg.Code == "OSL04":

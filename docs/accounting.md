@@ -30,7 +30,7 @@ docker compose run --rm -v "$HOME/accounting:/config:ro" core rules apply /confi
 docker compose run --rm -v "$HOME/accounting:/config:ro" core submit /config/event.json
 ```
 
-Go 1.26 以上の環境では `docker compose run --rm core` の部分を `go run ./cmd/opensubledger` に置き換えられます。validate と preview は Go 単体で動きます。DBを使う処理は、ロールごとの接続先を環境変数で指定します。`init` は OPENSUBLEDGER_ADMIN_URL（ロールを作成でき osl_owner になれる管理者）、`approve`・`reject` は OPENSUBLEDGER_APPROVER_URL（osl_approver）、その他は OPENSUBLEDGER_DATABASE_URL（osl_app）です。`init` は osl_owner・osl_app・osl_approver がなければログインなしで作成し、スキーマのすべてのオブジェクトを osl_owner の所有にします。ログインの付与は環境ごとに行います。Compose は [scripts/postgres-roles.sql](../scripts/postgres-roles.sql) で開発用のログインを作ります。
+Go 1.26 以上の環境では `docker compose run --rm core` の部分を `go run ./cmd/opensubledger` に置き換えられます。validate と preview は Go 単体で動きます。DBを使う処理は、ロールごとの接続先を環境変数で指定します。`init` は OPENSUBLEDGER_ADMIN_URL（ロールを作成でき osl_owner になれる管理者）、`approve`・`reject`・`approve-reinstatement`・`reject-reinstatement`・`dismiss-conflict` は OPENSUBLEDGER_APPROVER_URL（osl_approver）、その他は OPENSUBLEDGER_DATABASE_URL（osl_app）です。`init` は osl_owner・osl_app・osl_approver がなければログインなしで作成し、スキーマのすべてのオブジェクトを osl_owner の所有にします。ログインの付与は環境ごとに行います。Compose は [scripts/postgres-roles.sql](../scripts/postgres-roles.sql) で開発用のログインを作ります。
 
 ## 登録済みイベントと内容が異なる再送
 
@@ -67,10 +67,34 @@ docker compose run --rm core series demo primary billing adjust-1 sales
 [方針例](../examples/scenarios/policy.yaml)の recognition で `measure: {accounts: [revenue], side: credit}` を指定すると、売上科目の貸方から借方を引いた純額が effect になります。amount は絶対値です。税等を含む仕訳全体では貸借一致を別途検証します。測定科目を省略した目的は借方合計で初回認識のみ行います。登録済みの測定定義は変更できません。
 
 - ルールの purpose は初回と同じにします。訂正は `series: {op: adjust, target: sales, amount: reduction, direction: decrease}` とし、入力の references で初回イベントを corrects として1件指定します。新しい coverage を指定しません。増額は increase と理由 attributes.reason_code が必要です。
-- 全額取消は `series: {op: reverse, target: sales, amount: cancellation, direction: decrease}` と reverses 参照を使います。取消額の指定が必要です。取消後も初回キーは保持されます。承認付き再認識は未実装です。
+- 全額取消は `series: {op: reverse, target: sales, amount: cancellation, direction: decrease}` と reverses 参照を使います。取消額の指定が必要です。取消後も初回キーは保持されます。
 - 残額を超える減額、残額をゼロにする部分減額、残額と一致しない全額取消は SERIES_BALANCE_CONFLICT で保留します。直前の計上より早い会計日は SERIES_DATE_CONFLICT で保留します。
 - 参照先のイベントが未着なら FAILED となり、到着後に retry できます。受信済みでも対象の初回認識がない場合は SERIES_ORIGIN_MISSING で保留します。preview は方針と入力だけを検証し、DBにある原認識・残額の照合は submit 時に行います。
 - 配賦は原認識の未消込項目に限定します。系列操作で新しい未消込項目を作るルールは未対応です。
+
+## 全額取消後の再認識
+
+[サンプル](../examples/series)では、100,000円の売上を全額取り消し、証憑を確認して80,000円で再認識します。新しいスキーマで初期化した検証用DBを使います。初回仕訳で未消込項目を扱う系列は対象外です。
+
+```sh
+docker compose run --rm core rules apply examples/series/policy.yaml
+docker compose run --rm core submit examples/series/original.json
+docker compose run --rm core submit examples/series/cancel.json
+docker compose run --rm core request-reinstatement primary examples/series/restore.json
+docker compose run --rm core reinstatement series_demo restore
+```
+
+申請は帳簿ごとに行います。予約済みの発行元 `osl.reinstatement` と法人内で一意な操作IDを使います。通常の submit では受け付けません。初回イベントへの corrects 参照、証憑への supports 参照（document または external）、attributes.reason_code が必須です。証憑の実在と内容は担当者が確認してください。
+
+承認者は対象の取消ID、理由、金額、方針版、予定仕訳を確認し、以下の DIGEST を照会結果の digest に置き換えます。承認には osl_approver を使います。reviewer1 は自己申告の識別子です。却下する場合は approve-reinstatement を reject-reinstatement に替え、計上を省きます。
+
+```sh
+docker compose run --rm core approve-reinstatement series_demo restore DIGEST reviewer1
+docker compose run --rm core post-reinstatement series_demo restore
+docker compose run --rm core series series_demo primary projects e3 service_revenue
+```
+
+申請と承認はDBに保存され、計上時に内部イベントと仕訳を同時に確定します。通信断後は同じ操作IDで再実行できます。対象月までに PENDING（未承認）または APPROVED（承認後、未計上）の申請があると締めは止まります。先に別の再認識が計上された場合や、対象日に適用される方針版が変わった場合は STALE となり、その承認は再利用できません。却下・失効後に改めて申請する場合は新しい操作IDを使います。
 
 ## 月次締めと Temporal
 

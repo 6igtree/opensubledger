@@ -180,7 +180,7 @@ CREATE TABLE accounting_decisions (
 CREATE INDEX accounting_decisions_period_idx ON accounting_decisions(entity,book,accounting_date);
 
 CREATE TABLE accounting_recognitions (
- kind text NOT NULL DEFAULT 'initial' CHECK (kind IN ('initial','adjustment','reversal')),
+ kind text NOT NULL DEFAULT 'initial' CHECK (kind IN ('initial','adjustment','reversal','re_recognition')),
  series_id bigint NOT NULL REFERENCES accounting_recognitions(id),
  effect bigint NOT NULL CHECK (effect<>0),
  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -277,11 +277,25 @@ CREATE TABLE counterparty_refs (
  FOREIGN KEY (entity,party,role) REFERENCES counterparty_roles
 );
 
+CREATE TABLE reinstatement_requests (
+ entity text, book text NOT NULL, operation_id text, payload jsonb NOT NULL, raw bytea NOT NULL,
+ decision jsonb NOT NULL, policy_version bigint NOT NULL, accounting_date date NOT NULL,
+ reversal_id bigint NOT NULL REFERENCES accounting_recognitions(id), digest text NOT NULL,
+ requested_by text NOT NULL, requested_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ PRIMARY KEY(entity,operation_id), FOREIGN KEY(entity,book,policy_version) REFERENCES accounting_policies
+);
+CREATE INDEX reinstatement_period ON reinstatement_requests(entity,book,accounting_date);
+CREATE TABLE reinstatement_reviews (
+ entity text, operation_id text, approve boolean NOT NULL, reviewer text NOT NULL CHECK(btrim(reviewer)<>''),
+ decided_by text NOT NULL, decided_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ PRIMARY KEY(entity,operation_id), FOREIGN KEY(entity,operation_id) REFERENCES reinstatement_requests
+);
+
 -- Every accounting record is append-only, including TRUNCATE.
 DO $$
 DECLARE t text;
 BEGIN
- FOREACH t IN ARRAY ARRAY['currencies','accounting_entities','accounting_books','accounting_policies',
+ FOREACH t IN ARRAY ARRAY['reinstatement_requests','reinstatement_reviews','currencies','accounting_entities','accounting_books','accounting_policies',
   'event_quarantine','quarantine_dismissals','accounting_events','event_references','event_processing','accounting_closes','accounting_decisions',
   'accounting_recognitions','recognition_coverage','journal_entries','journal_lines','allocations',
   'accounting_snapshots','close_reviews','close_approvals','close_results','counterparties','counterparty_roles','counterparty_refs'] LOOP
@@ -357,10 +371,103 @@ END $$;
 CREATE CONSTRAINT TRIGGER snapshot AFTER INSERT ON accounting_closes DEFERRABLE INITIALLY DEFERRED
  FOR EACH ROW EXECUTE FUNCTION osl_require_snapshot();
 
+-- Pin the exact reversal, not just a zero balance (a later reversal must
+-- never reactivate an approval from an earlier cycle).
+CREATE FUNCTION osl_request_reinstatement() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE proposal jsonb; last_kind text; last_date date;
+BEGIN
+ PERFORM osl_lock_entity(NEW.entity);
+ IF EXISTS(SELECT FROM event_processing WHERE entity=NEW.entity AND operation_id=NEW.operation_id) THEN
+  RAISE EXCEPTION 'operation already used';
+ END IF;
+ proposal:=NEW.decision#>'{recognitions,0}';
+ IF NEW.payload->>'source' IS DISTINCT FROM 'osl.reinstatement'
+ OR NEW.payload->>'entity' IS DISTINCT FROM NEW.entity OR NEW.payload->>'id' IS DISTINCT FROM NEW.operation_id
+ OR jsonb_array_length(NEW.decision->'recognitions') IS DISTINCT FROM 1
+ OR proposal->>'kind' IS DISTINCT FROM 're_recognition'
+ OR nullif(btrim(NEW.payload#>>'{attributes,reason_code}'),'') IS NULL
+ OR NOT EXISTS(SELECT FROM jsonb_array_elements(NEW.payload->'references') x
+  WHERE x->>'relation'='supports' AND x->>'type' IN ('document','external') AND btrim(x->>'id')<>'') THEN
+  RAISE EXCEPTION 'invalid reinstatement request or missing evidence';
+ END IF;
+ NEW.policy_version:=(NEW.decision->>'policy_version')::bigint;
+ SELECT ( (NEW.payload->>'occurred_at')::timestamptz AT TIME ZONE timezone )::date INTO NEW.accounting_date
+ FROM accounting_books WHERE entity=NEW.entity AND book=NEW.book;
+ IF NEW.accounting_date IS DISTINCT FROM (NEW.decision->>'accounting_date')::date
+ OR NEW.policy_version IS DISTINCT FROM osl_policy_in_force(NEW.entity,NEW.book,NEW.accounting_date)
+ OR date_trunc('month',NEW.accounting_date)::date<=osl_closed_through(NEW.entity,NEW.book) THEN
+  RAISE EXCEPTION 'invalid reinstatement date or policy';
+ END IF;
+ SELECT r.id,r.kind,d.accounting_date INTO NEW.reversal_id,last_kind,last_date
+ FROM accounting_recognitions root JOIN accounting_recognitions r ON r.series_id=root.id
+ JOIN accounting_decisions d ON (d.entity,d.book,d.source,d.event_id)=(r.entity,r.book,r.source,r.event_id)
+ WHERE root.entity=NEW.entity AND root.book=NEW.book AND root.kind='initial'
+ AND NOT EXISTS (SELECT FROM journal_entries j JOIN journal_lines l ON j.id=l.entry_id
+  WHERE j.recognition_id=root.id AND l.item IS NOT NULL)
+ AND root.purpose=proposal->>'purpose' AND root.source=proposal#>>'{origin,source}' AND root.event_id=proposal#>>'{origin,id}'
+ ORDER BY r.id DESC LIMIT 1;
+ IF last_kind IS DISTINCT FROM 'reversal' OR last_date>NEW.accounting_date THEN
+  RAISE EXCEPTION 'reinstatement requires a prior full reversal';
+ END IF;
+ NEW.requested_by:=session_user;
+ NEW.digest:=encode(sha256(convert_to(jsonb_build_array(NEW.entity,NEW.book,NEW.operation_id,
+  NEW.payload,NEW.decision,NEW.reversal_id)::text,'UTF8')),'hex');
+ RETURN NEW;
+END $$;
+CREATE TRIGGER request_reinstatement BEFORE INSERT ON reinstatement_requests
+ FOR EACH ROW EXECUTE FUNCTION osl_request_reinstatement();
+
+CREATE VIEW osl_reinstatements AS
+ SELECT q.*,a.approve,a.reviewer,a.decided_by,a.decided_at,
+ CASE WHEN NOT a.approve THEN 'REJECTED'
+ WHEN EXISTS(SELECT FROM accounting_recognitions r WHERE r.entity=q.entity AND r.book=q.book
+  AND r.source='osl.reinstatement' AND r.event_id=q.operation_id AND r.kind='re_recognition') THEN 'POSTED'
+ WHEN q.policy_version IS DISTINCT FROM osl_policy_in_force(q.entity,q.book,q.accounting_date)
+ OR EXISTS(SELECT FROM accounting_recognitions r WHERE r.series_id=rev.series_id AND r.id>rev.id) THEN 'STALE'
+ WHEN a.approve THEN 'APPROVED' ELSE 'PENDING' END AS status
+ FROM reinstatement_requests q JOIN accounting_recognitions rev ON rev.id=q.reversal_id
+ LEFT JOIN reinstatement_reviews a ON (a.entity,a.operation_id)=(q.entity,q.operation_id);
+
+-- Even direct inserts must commit the reserved event with its approved recognition.
+CREATE FUNCTION osl_check_reinstatement_event() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF NOT EXISTS (SELECT FROM osl_reinstatements q WHERE q.entity=NEW.entity AND q.operation_id=NEW.event_id
+   AND q.status='POSTED' AND q.raw=NEW.raw AND q.payload=NEW.payload) THEN
+  RAISE EXCEPTION 'manual event without posted reinstatement';
+ END IF;
+ RETURN NULL;
+END $$;
+CREATE CONSTRAINT TRIGGER reinstatement_event AFTER INSERT ON accounting_events
+ DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.source='osl.reinstatement')
+ EXECUTE FUNCTION osl_check_reinstatement_event();
+
+CREATE FUNCTION osl_decide_reinstatement(ent text,op text,reviewed text,who text,yes boolean)
+RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$
+DECLARE r osl_reinstatements%ROWTYPE;
+BEGIN
+ PERFORM osl_lock_entity(ent);
+ SELECT * INTO STRICT r FROM osl_reinstatements WHERE entity=ent AND operation_id=op;
+ IF r.digest IS DISTINCT FROM reviewed THEN RAISE EXCEPTION 'digest mismatch' USING ERRCODE='OSL03'; END IF;
+ IF r.approve IS NOT NULL THEN
+  IF r.approve=yes AND r.reviewer=who THEN RETURN r.status; END IF;
+  RAISE EXCEPTION 'already decided' USING ERRCODE='OSL04';
+ END IF;
+ IF r.status<>'PENDING' THEN RAISE EXCEPTION 'stale request' USING ERRCODE='OSL04'; END IF;
+ INSERT INTO reinstatement_reviews(entity,operation_id,approve,reviewer,decided_by) VALUES(ent,op,yes,who,session_user);
+ RETURN CASE WHEN yes THEN 'APPROVED' ELSE 'REJECTED' END;
+END $$;
+
 CREATE FUNCTION osl_check_processing() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE prev event_processing;
 BEGIN
  PERFORM osl_lock_entity(NEW.entity);
+ IF EXISTS(SELECT FROM reinstatement_requests WHERE entity=NEW.entity AND operation_id=NEW.operation_id) THEN
+  RAISE EXCEPTION 'operation already used';
+ END IF;
+ IF NEW.source='osl.reinstatement' AND (NEW.status<>'COMPLETED' OR NOT EXISTS(
+  SELECT FROM osl_reinstatements WHERE entity=NEW.entity AND book=NEW.book AND operation_id=NEW.event_id AND status='APPROVED')) THEN
+  RAISE EXCEPTION 'approved reinstatement required';
+ END IF;
  SELECT * INTO prev FROM event_processing WHERE (entity,source,event_id,book)=(NEW.entity,NEW.source,NEW.event_id,NEW.book)
  ORDER BY attempt DESC LIMIT 1;
  -- FOUND, not prev IS NULL: a row with any null column is neither NULL nor NOT NULL.
@@ -434,6 +541,9 @@ BEGIN
  WHERE (d.entity,d.book,d.source,d.event_id)=(NEW.entity,NEW.book,NEW.source,NEW.event_id)
  AND rule->>'id'=NEW.rule_id AND rule->>'purpose'=NEW.purpose AND rule->>'event'=e.event_type;
  IF NOT FOUND THEN RAISE EXCEPTION 'unknown recognition rule for event'; END IF;
+ IF (NEW.kind='re_recognition')<>(NEW.source='osl.reinstatement') THEN
+  RAISE EXCEPTION 'reserved reinstatement source';
+ END IF;
  IF NEW.kind='initial' THEN
   IF op IS NOT NULL THEN RAISE EXCEPTION 'series operation cannot claim coverage'; END IF;
   NEW.series_id:=NEW.id;
@@ -442,10 +552,10 @@ BEGIN
   RETURN NEW;
  END IF;
  IF op->>'target' IS DISTINCT FROM NEW.purpose OR op->>'op' IS DISTINCT FROM
-    (CASE NEW.kind WHEN 'adjustment' THEN 'adjust' ELSE 'reverse' END) THEN
+    (CASE NEW.kind WHEN 'adjustment' THEN 'adjust' WHEN 'reversal' THEN 'reverse' ELSE 're_recognize' END) THEN
   RAISE EXCEPTION 'series operation does not match policy';
  END IF;
- rel:=CASE NEW.kind WHEN 'adjustment' THEN 'corrects' ELSE 'reverses' END;
+ rel:=CASE NEW.kind WHEN 'reversal' THEN 'reverses' ELSE 'corrects' END;
  SELECT x INTO STRICT origin FROM jsonb_array_elements(fact->'references') x
  WHERE x->>'relation' IN ('corrects','reverses');
  IF origin->>'type' IS DISTINCT FROM 'event' OR origin->>'relation' IS DISTINCT FROM rel THEN
@@ -476,7 +586,17 @@ BEGIN
  IF posting_date<latest THEN
   RAISE EXCEPTION 'SERIES_DATE_CONFLICT' USING ERRCODE='OSL07';
  END IF;
- IF remaining<=0 OR (NEW.kind='adjustment' AND remaining+NEW.effect<=0)
+ IF NEW.kind='re_recognition' THEN
+  IF remaining<>0 OR NEW.effect<=0 OR NOT EXISTS (
+   SELECT FROM osl_reinstatements q JOIN accounting_recognitions rev ON rev.id=q.reversal_id
+   JOIN accounting_decisions d ON (d.entity,d.book,d.source,d.event_id)=(q.entity,q.book,NEW.source,q.operation_id)
+   WHERE (q.entity,q.book,q.operation_id)=(NEW.entity,NEW.book,NEW.event_id)
+   AND q.status='APPROVED' AND rev.series_id=NEW.series_id AND q.payload=fact
+   AND q.policy_version=d.policy_version AND d.accounting_date=q.accounting_date
+   AND d.plan=q.decision->'recognitions' AND d.evaluator=q.decision->>'evaluator') THEN
+   RAISE EXCEPTION 'reinstatement does not match approved plan';
+  END IF;
+ ELSIF remaining<=0 OR (NEW.kind='adjustment' AND remaining+NEW.effect<=0)
     OR (NEW.kind='reversal' AND remaining+NEW.effect<>0) THEN
   RAISE EXCEPTION 'SERIES_BALANCE_CONFLICT' USING ERRCODE='OSL07';
  END IF;
@@ -683,7 +803,7 @@ CREATE FUNCTION osl_close_material(ent text, bk text, period date,
 LANGUAGE plpgsql STABLE AS $$
 DECLARE
  next date := (period+interval '1 month')::date;
- conflicts jsonb; blocked boolean; decisions jsonb; unresolved jsonb; policies jsonb; mismatch boolean;
+ requests jsonb; pending boolean; conflicts jsonb; blocked boolean; decisions jsonb; unresolved jsonb; policies jsonb; mismatch boolean;
  n bigint; no_posting bigint; held bigint; failed bigint; cur text; debit numeric; credit numeric;
 BEGIN
  in_order := osl_can_close(ent,bk,period);
@@ -709,13 +829,16 @@ BEGIN
     ORDER BY q.source COLLATE "C",q.event_id COLLATE "C",q.digest COLLATE "C"),'[]')
  INTO blocked,conflicts FROM osl_quarantine_scope(ent,bk,period) q
  LEFT JOIN quarantine_dismissals d USING(entity,source,event_id,digest);
- reconciled := NOT mismatch AND debit=credit AND NOT blocked;
+ SELECT jsonb_agg(jsonb_build_array(operation_id,digest,status) ORDER BY operation_id COLLATE "C"),
+  coalesce(bool_or(status IN ('PENDING','APPROVED')),false) INTO requests,pending
+ FROM osl_reinstatements WHERE entity=ent AND book=bk AND accounting_date<next;
+ reconciled := NOT pending AND NOT mismatch AND debit=credit AND NOT blocked;
  report := osl_month_report(ent,bk,period);
  journal_csv := osl_journal_csv(ent,bk,period);
- summary := jsonb_build_object('blocked_by_quarantine',blocked,'decisions_to_date',n,'no_posting_to_date',no_posting,'held_in_period',held,'failed_in_period',failed,
+ summary := jsonb_build_object('pending_reinstatement',pending,'blocked_by_quarantine',blocked,'decisions_to_date',n,'no_posting_to_date',no_posting,'held_in_period',held,'failed_in_period',failed,
   'currency',cur,'debit',osl_amount(debit,cur),'credit',osl_amount(credit,cur),'open_items',jsonb_array_length(report->'open_items'));
  summary := summary||jsonb_build_object('digest',encode(sha256(convert_to(jsonb_build_array(summary,in_order,reconciled,
-  decisions,unresolved,conflicts,policies,report,osl_csv_format())::text,'UTF8')||journal_csv),'hex'));
+  decisions,unresolved,conflicts,requests,policies,report,osl_csv_format())::text,'UTF8')||journal_csv),'hex'));
 END $$;
 
 -- Prepares a close run under the entity lock and returns whether the month
@@ -752,6 +875,9 @@ BEGIN
  END IF;
  IF (m.summary->>'blocked_by_quarantine')::boolean THEN
   RAISE EXCEPTION 'unresolved conflicting events' USING ERRCODE='OSL05';
+ END IF;
+ IF (m.summary->>'pending_reinstatement')::boolean THEN
+  RAISE EXCEPTION 'pending reinstatement' USING ERRCODE='OSL08';
  END IF;
  IF NOT m.reconciled THEN
   RAISE EXCEPTION 'journal coverage or balance mismatch' USING ERRCODE='OSL02';
@@ -841,7 +967,9 @@ BEGIN
  EXECUTE 'GRANT EXECUTE ON FUNCTION osl_decide_close(text,text,boolean,text) TO osl_approver';
  EXECUTE 'REVOKE EXECUTE ON FUNCTION osl_dismiss_conflict(text,text,text,text,text,text) FROM PUBLIC';
  EXECUTE 'GRANT EXECUTE ON FUNCTION osl_dismiss_conflict(text,text,text,text,text,text) TO osl_approver';
- EXECUTE 'GRANT INSERT ON event_quarantine, accounting_entities, accounting_books, accounting_policies, accounting_events, event_references,
+ EXECUTE 'REVOKE EXECUTE ON FUNCTION osl_decide_reinstatement(text,text,text,text,boolean) FROM PUBLIC';
+ EXECUTE 'GRANT EXECUTE ON FUNCTION osl_decide_reinstatement(text,text,text,text,boolean) TO osl_approver';
+ EXECUTE 'GRANT INSERT ON reinstatement_requests, event_quarantine, accounting_entities, accounting_books, accounting_policies, accounting_events, event_references,
   event_processing, accounting_decisions, accounting_recognitions, recognition_coverage, journal_entries, journal_lines,
   allocations, counterparties, counterparty_roles, counterparty_refs TO osl_app';
  EXECUTE 'GRANT SELECT ON close_reviews, close_approvals, close_results TO osl_approver';

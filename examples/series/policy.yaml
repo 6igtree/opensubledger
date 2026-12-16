@@ -1,0 +1,35 @@
+entity: series_demo
+book: primary
+version: 1
+effectiveFrom: "2026-01-01"
+timezone: Asia/Tokyo
+currency: JPY
+accounts:
+  - {code: ar, name: 売掛金, type: asset}
+  - {code: revenue, name: 役務売上, type: revenue}
+recognition:
+  - purpose: service_revenue
+    coverage: item
+    namespace: projects
+    measure: {accounts: [revenue], side: credit}
+rules:
+  - id: accept
+    event: consulting.accepted
+    purpose: service_revenue
+    postings:
+      - {account: ar, side: debit, amount: fee}
+      - {account: revenue, side: credit, amount: fee}
+  - id: reverse
+    event: fee.reverse
+    purpose: service_revenue
+    series: {op: reverse, target: service_revenue, amount: fee, direction: decrease}
+    postings:
+      - {account: revenue, side: debit, amount: fee}
+      - {account: ar, side: credit, amount: fee}
+  - id: reinstate
+    event: fee.reinstate
+    purpose: service_revenue
+    series: {op: re_recognize, target: service_revenue, amount: fee, direction: increase}
+    postings:
+      - {account: ar, side: debit, amount: fee}
+      - {account: revenue, side: credit, amount: fee}

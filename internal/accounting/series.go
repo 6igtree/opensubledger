@@ -42,11 +42,13 @@ func (s *SeriesOperation) validate(r Rule, rp Recognizing) error {
 		return nil
 	}
 	if rp.Measure == nil || s.Target != r.Purpose || !token.MatchString(s.Amount) ||
-		(s.Op != "adjust" && s.Op != "reverse") ||
-		(s.Direction != "decrease" && !(s.Op == "adjust" && s.Direction == "increase")) {
+		!((s.Op == "adjust" && (s.Direction == "increase" || s.Direction == "decrease")) || (s.Op == "reverse" && s.Direction == "decrease") || (s.Op == "re_recognize" && s.Direction == "increase")) {
 		return fmt.Errorf("%s: invalid series operation, target, measurement or direction", r.ID)
 	}
 	for _, l := range r.Postings {
+		if s.Op == "re_recognize" && l.Item != "" {
+			return fmt.Errorf("%s: reinstatement cannot manage open items", r.ID)
+		}
 		if l.Item == "open" {
 			return fmt.Errorf("%s: series operations cannot create a new open item", r.ID)
 		}
@@ -82,6 +84,14 @@ func (r *Recognition) measure(cur money.Currency, rp Recognizing, op *SeriesOper
 	if op != nil {
 		relation := "corrects"
 		r.Kind = "adjustment"
+		if op.Op == "re_recognize" {
+			r.Kind = "re_recognition"
+			if e.Source != reinstatementSource || !slices.ContainsFunc(e.References, func(ref Reference) bool {
+				return ref.Relation == "supports" && (ref.Type == "document" || ref.Type == "external") && ref.ID != ""
+			}) {
+				return fmt.Errorf("manual re-recognition requires supporting evidence")
+			}
+		}
 		if op.Op == "reverse" {
 			relation = "reverses"
 			r.Kind = "reversal"

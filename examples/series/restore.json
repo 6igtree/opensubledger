@@ -1,0 +1,30 @@
+{
+  "schema": "opensubledger.accounting-event.v1",
+  "entity": "series_demo",
+  "source": "osl.reinstatement",
+  "id": "restore",
+  "type": "fee.reinstate",
+  "occurred_at": "2026-12-16T10:00:00+09:00",
+  "currency": "JPY",
+  "amounts": {
+    "fee": {
+      "value": "80000"
+    }
+  },
+  "references": [
+    {
+      "relation": "corrects",
+      "type": "event",
+      "source": "projects",
+      "id": "e3"
+    },
+    {
+      "relation": "supports",
+      "type": "document",
+      "id": "doc-1"
+    }
+  ],
+  "attributes": {
+    "reason_code": "confirmed"
+  }
+}
