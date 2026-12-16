@@ -23,7 +23,7 @@ func main() {
 	w := worker.New(c, closing.Queue, worker.Options{MaxConcurrentActivityExecutionSize: 4})
 	w.RegisterWorkflow(closing.MonthlyClose)
 	activities := closing.Activities{URL: url}
-	w.RegisterActivityWithOptions(activities.Decide, activity.RegisterOptions{Name: closing.DecisionName})
+	w.RegisterActivityWithOptions(activities.Confirm, activity.RegisterOptions{Name: closing.ConfirmName})
 	w.RegisterActivityWithOptions(activities.Prepare, activity.RegisterOptions{Name: closing.ActivityName})
 	if err := w.Run(worker.InterruptCh()); err != nil {
 		log.Fatal(err)

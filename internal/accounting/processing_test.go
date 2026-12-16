@@ -107,7 +107,7 @@ func TestPerBookCommitChecks(t *testing.T) {
 		}
 	}
 	// Stand-in for a defect that writes a journal the plan does not contain.
-	_, err := c.Exec(ctx, `CREATE FUNCTION skew() RETURNS trigger LANGUAGE plpgsql AS $$
+	err := asOwner(ctx, c, `CREATE FUNCTION skew() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN NEW.amount := NEW.amount+1; RETURN NEW; END $$;
 CREATE TRIGGER skew BEFORE INSERT ON journal_lines FOR EACH ROW WHEN (NEW.book='secondary' AND NEW.line_no=0) EXECUTE FUNCTION skew();`)
 	if err != nil {

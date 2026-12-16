@@ -7,6 +7,7 @@ services:
       POSTGRES_DB: subledger
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - ./scripts/postgres-roles.sql:/docker-entrypoint-initdb.d/roles.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U subledger -d subledger"]
       interval: 2s
@@ -51,7 +52,7 @@ services:
     entrypoint: ["/worker"]
     environment:
       TEMPORAL_ADDRESS: temporal:7233
-      OPENSUBLEDGER_DATABASE_URL: postgres://subledger:localdev@db:5432/subledger?sslmode=disable
+      OPENSUBLEDGER_DATABASE_URL: postgres://osl_app:localdev@db:5432/subledger?sslmode=disable
     depends_on:
       temporal:
         condition: service_healthy
@@ -67,7 +68,9 @@ services:
     command: ["--help"]
     environment:
       TEMPORAL_ADDRESS: temporal:7233
-      OPENSUBLEDGER_DATABASE_URL: postgres://subledger:localdev@db:5432/subledger?sslmode=disable
+      OPENSUBLEDGER_ADMIN_URL: postgres://subledger:localdev@db:5432/subledger?sslmode=disable
+      OPENSUBLEDGER_DATABASE_URL: postgres://osl_app:localdev@db:5432/subledger?sslmode=disable
+      OPENSUBLEDGER_APPROVER_URL: postgres://osl_approver:localdev@db:5432/subledger?sslmode=disable
     depends_on:
       temporal:
         condition: service_healthy

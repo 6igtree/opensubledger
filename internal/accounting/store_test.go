@@ -27,23 +27,49 @@ func testDB(t *testing.T) (context.Context, *pgx.Conn, *pgx.Conn) {
 		}
 	}
 	name := fmt.Sprintf("core_test_%d", time.Now().UnixNano())
-	connect := func() *pgx.Conn {
-		c, err := pgx.Connect(ctx, url)
-		must(err)
-		_, err = c.Exec(ctx, "SET search_path TO "+name)
-		must(err)
-		return c
-	}
-	c := connect()
-	t.Cleanup(func() { c.Close(ctx) })
-	_, err := c.Exec(ctx, "CREATE SCHEMA "+name)
+	admin, err := pgx.Connect(ctx, url)
 	must(err)
-	t.Cleanup(func() { c.Exec(context.Background(), "DROP SCHEMA "+name+" CASCADE") })
-	must(Init(ctx, c))
-	must(Init(ctx, c))
-	c2 := connect()
-	t.Cleanup(func() { c2.Close(ctx) })
+	t.Cleanup(func() { admin.Close(context.Background()) })
+	_, err = admin.Exec(ctx, "CREATE SCHEMA "+name+"; SET search_path TO "+name)
+	must(err)
+	t.Cleanup(func() { admin.Exec(context.Background(), "DROP SCHEMA "+name+" CASCADE") })
+	must(Init(ctx, admin))
+	must(Init(ctx, admin))
+	c, c2 := connectAs(t, ctx, admin, RoleApp), connectAs(t, ctx, admin, RoleApp)
 	return ctx, c, c2
+}
+
+// connectAs opens a connection to the schema of base that acts as role.
+// The test server's login is a superuser, so SET ROLE stands in for the
+// role's own login; RESET ROLE gives the owner's powers back to tests that
+// simulate a bypass.
+func connectAs(t *testing.T, ctx context.Context, base *pgx.Conn, role string) *pgx.Conn {
+	t.Helper()
+	var path string
+	if err := base.QueryRow(ctx, "SELECT current_setting('search_path')").Scan(&path); err != nil {
+		t.Fatal(err)
+	}
+	c, err := pgx.Connect(ctx, os.Getenv("OPENSUBLEDGER_TEST_URL"))
+	if err == nil {
+		_, err = c.Exec(ctx, "SET search_path TO "+path+"; SET ROLE "+role)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close(context.Background()) })
+	return c
+}
+
+// asOwner runs SQL with the test login's own powers.
+func asOwner(ctx context.Context, c *pgx.Conn, sql string, args ...any) error {
+	if _, err := c.Exec(ctx, "RESET ROLE"); err != nil {
+		return err
+	}
+	_, err := c.Exec(ctx, sql, args...)
+	if _, e := c.Exec(ctx, "SET ROLE "+RoleApp); err == nil {
+		err = e
+	}
+	return err
 }
 
 func TestBook(t *testing.T) {

@@ -165,7 +165,10 @@ func TestAcceptancePostingDuringReview(t *testing.T) {
 	if _, err := post(ctx, c2, paymentExample(t, "service")[0]); err != nil {
 		t.Fatal(err)
 	}
-	if state, err := req.Decide(ctx, c, "alice", true); err != nil || state != "STALE" {
+	if _, err := approve(ctx, c, req.RunID, true); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := Confirm(ctx, c, req.RunID); err != nil || state != "STALE" {
 		t.Fatal(state, err)
 	}
 	var snapshots int

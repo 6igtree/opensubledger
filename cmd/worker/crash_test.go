@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"github.com/6igtree/opensubledger/internal/accounting"
 	"github.com/6igtree/opensubledger/internal/closing"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
@@ -26,13 +25,13 @@ func TestCrashAfterCommit(t *testing.T) {
 	w := worker.New(c, closing.Queue, worker.Options{})
 	w.RegisterWorkflow(closing.MonthlyClose)
 	w.RegisterActivityWithOptions(a.Prepare, activity.RegisterOptions{Name: closing.ActivityName})
-	w.RegisterActivityWithOptions(func(ctx context.Context, r accounting.Request, d closing.Decision) (string, error) {
-		outcome, err := a.Decide(ctx, r, d)
+	w.RegisterActivityWithOptions(func(ctx context.Context, runID string) (string, error) {
+		outcome, err := a.Confirm(ctx, runID)
 		if err == nil && outcome == "CLOSED" {
 			os.Exit(77)
 		}
 		return outcome, err
-	}, activity.RegisterOptions{Name: closing.DecisionName})
+	}, activity.RegisterOptions{Name: closing.ConfirmName})
 	if err = w.Run(worker.InterruptCh()); err != nil {
 		t.Fatal(err)
 	}

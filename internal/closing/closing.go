@@ -17,13 +17,16 @@ import (
 
 const Queue = "opensubledger-closing"
 const ActivityName = "PrepareClose"
-const DecisionName = "DecideClose"
+const ConfirmName = "ConfirmClose"
+
+// Signal only wakes the workflow up after an approval. The approval itself
+// is the record the approver role wrote in the database.
 const Signal = "close-decision"
 
-type Decision struct {
-	Reviewer string
-	Action   string
-}
+// Poll is how often a waiting close looks for an approval whose signal was
+// lost. 15 minutes keep a 7-day run well below Temporal's history limits.
+const Poll = 15 * time.Minute
+
 type Activities struct{ URL string }
 
 type Period struct{ Entity, Book, Month string }
@@ -57,21 +60,25 @@ func MonthlyClose(ctx workflow.Context, p Period) error {
 		return err
 	}
 	ch := workflow.GetSignalChannel(ctx, Signal)
-	var d Decision
 	for {
-		ch.Receive(ctx, &d)
-		if accounting.ValidReviewer(d.Reviewer) && (d.Action == "approve" || d.Action == "reject") {
-			break
+		wait, cancel := workflow.WithCancel(ctx)
+		s := workflow.NewSelector(ctx)
+		s.AddReceive(ch, func(c workflow.ReceiveChannel, _ bool) { c.Receive(ctx, nil) })
+		s.AddFuture(workflow.NewTimer(wait, Poll), func(workflow.Future) {})
+		s.Select(ctx)
+		cancel()
+		var outcome string
+		if err := workflow.ExecuteActivity(ctx, ConfirmName, r.RunID).Get(ctx, &outcome); err != nil {
+			return err
+		}
+		switch outcome {
+		case "PENDING":
+		case "CLOSED":
+			return nil
+		default:
+			return temporal.NewNonRetryableApplicationError("period not closed: "+outcome, outcome, nil)
 		}
 	}
-	var outcome string
-	if err := workflow.ExecuteActivity(ctx, DecisionName, r, d).Get(ctx, &outcome); err != nil {
-		return err
-	}
-	if outcome != "CLOSED" {
-		return temporal.NewNonRetryableApplicationError("period not closed: "+outcome, outcome, nil)
-	}
-	return nil
 }
 
 // Keep connection details and ledger data out of workflow history.
@@ -95,11 +102,13 @@ func (a Activities) Prepare(ctx context.Context, r accounting.Request) (bool, er
 	err := a.withDB(ctx, func(c *pgx.Conn) error { var err error; closed, err = r.Prepare(ctx, c); return err })
 	return closed, err
 }
-func (a Activities) Decide(ctx context.Context, r accounting.Request, d Decision) (string, error) {
+
+// Confirm closes the month if the run was approved; PENDING otherwise.
+func (a Activities) Confirm(ctx context.Context, runID string) (string, error) {
 	var result string
 	err := a.withDB(ctx, func(c *pgx.Conn) error {
 		var err error
-		result, err = r.Decide(ctx, c, d.Reviewer, d.Action == "approve")
+		result, err = accounting.Confirm(ctx, c, runID)
 		return err
 	})
 	return result, err

@@ -1,6 +1,6 @@
 # 0007 DB の権限を分け、締めの確定経路を一つにする
 
-2026-12-16 採用。Phase 2 で実装する。
+2026-12-16 採用。2026-12-16 実装済み（実装上の判断は末尾の「実装メモ」）。
 
 ## 背景
 
@@ -84,3 +84,14 @@ GoとSQLで同じ会計ロジックを持たないよう、役割を次のよう
 - 承認記録の保存後、シグナルを送る前に CLI を止めても、Workflow がタイマーで承認を見つけて確定する。同じ承認の再実行で記録は増えない。
 - 確定関数を同じ Run で何度呼んでも、締め・スナップショット・確定結果は各1件で、結果は同じ。
 - 承認済み・未確定のまま Workflow が期限切れになった月は、次の申請で確定（またはダイジェストの変化で STALE）になり、放置されない。
+
+## 実装メモ
+
+- 関数とロールは [schema.sql](../../internal/accounting/schema.sql)、ロールの作成と所有者での作成は `Init`、締めの呼び出しは [close.go](../../internal/accounting/close.go) にある。受入条件は [締めの統制の試験](../../internal/accounting/close_control_test.go)、[締めWorkflowの試験](../../internal/closing/closing_test.go)、`scripts/test-temporal.sh` で確認する。
+- `osl_lock_entity` も所有者権限で実行する。行ロック（FOR UPDATE）には UPDATE 権限が要るが、osl_app には与えないため。
+- SECURITY DEFINER の関数だけでなく、トリガー関数を含むすべての関数の search_path を、作成時のスキーマ（pg_catalog が先、pg_temp が最後）に固定する。osl_app が一時表で会計表を隠し、トリガーの検査を欺くことを防ぐ。
+- 月末残高と未消込明細はビューの拡張ではなく SQL 関数 `osl_month_report` で一度だけ定義し、残高照会・ダイジェスト・スナップショットが共有する。仕訳CSVは `osl_journal_csv`（出力仕様の版は `osl_csv_format`、現在1）で生成し、未締めの月の CSV 出力も同じ関数を使う。
+- osl_approver はレビューを読むため、close_reviews・close_approvals・close_results の SELECT を持つ。承認には自己申告の承認者IDと、接続したロール（`decided_by`、`session_user`）の両方を記録する。
+- Workflow の確認間隔は15分とした。7日間待っても Temporal の履歴上限に十分な余裕を残すため。
+- ダイジェストの「解決履歴の識別子」は、解決記録を [0006](0006-accounting-dates-and-periods.md) で実装するときに加える。現在は未解決案件の識別子・状態・試行番号を含む。
+- Go のテストはスーパーユーザーで接続し、`SET ROLE` で osl_app・osl_approver として動く。権限の検査は各ロールのものになる。ロールごとのログインは Compose と障害試験で確認する。

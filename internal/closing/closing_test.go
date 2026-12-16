@@ -42,18 +42,63 @@ func TestMonthlyClose(t *testing.T) {
 				}
 				return false, errors.New("temporarily unavailable")
 			}, activity.RegisterOptions{Name: ActivityName})
-			env.RegisterActivityWithOptions(func(_ context.Context, r accounting.Request, d Decision) (string, error) {
-				if d.Action != "approve" || d.Reviewer != "alice" {
-					return "", errors.New("unexpected decision")
+			approved := false
+			env.RegisterActivityWithOptions(func(_ context.Context, run string) (string, error) {
+				if !approved {
+					return "PENDING", nil
 				}
 				return "CLOSED", nil
-			}, activity.RegisterOptions{Name: DecisionName})
-			env.RegisterDelayedCallback(func() { env.SignalWorkflow(Signal, Decision{Reviewer: "alice", Action: "approve"}) }, time.Minute)
+			}, activity.RegisterOptions{Name: ConfirmName})
+			env.RegisterDelayedCallback(func() { approved = true; env.SignalWorkflow(Signal, nil) }, time.Minute)
 			env.ExecuteWorkflow(MonthlyClose, p)
 			if !env.IsWorkflowCompleted() || (env.GetWorkflowError() == nil) != tc.success || attempts.Load() != tc.attempts {
 				t.Fatalf("attempts=%d error=%v", attempts.Load(), env.GetWorkflowError())
 			}
 		})
+	}
+}
+
+// An approval whose signal never arrives is found by the timer; a
+// signal before the approval only checks once more.
+func TestApprovalWithoutSignal(t *testing.T) {
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.RegisterActivityWithOptions(func(context.Context, accounting.Request) (bool, error) { return false, nil },
+		activity.RegisterOptions{Name: ActivityName})
+	var checks atomic.Int32
+	approved := false
+	env.RegisterActivityWithOptions(func(context.Context, string) (string, error) {
+		checks.Add(1)
+		if approved {
+			return "CLOSED", nil
+		}
+		return "PENDING", nil
+	}, activity.RegisterOptions{Name: ConfirmName})
+	env.RegisterDelayedCallback(func() { env.SignalWorkflow(Signal, nil) }, time.Minute)
+	env.RegisterDelayedCallback(func() { approved = true }, 2*time.Minute)
+	start := env.Now()
+	env.ExecuteWorkflow(MonthlyClose, Period{"demo", "main", "2026-12"})
+	if !env.IsWorkflowCompleted() || env.GetWorkflowError() != nil || checks.Load() != 2 {
+		t.Fatal(checks.Load(), env.GetWorkflowError())
+	}
+	// The signal at 1m found nothing; the timer started then confirmed.
+	if elapsed := env.Now().Sub(start); elapsed < time.Minute+Poll {
+		t.Fatal("closed before the timer", elapsed)
+	}
+}
+
+// A rejected or stale run ends the workflow without closing.
+func TestCloseNotApproved(t *testing.T) {
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.RegisterActivityWithOptions(func(context.Context, accounting.Request) (bool, error) { return false, nil },
+		activity.RegisterOptions{Name: ActivityName})
+	env.RegisterActivityWithOptions(func(context.Context, string) (string, error) { return "STALE", nil },
+		activity.RegisterOptions{Name: ConfirmName})
+	env.ExecuteWorkflow(MonthlyClose, Period{"demo", "main", "2026-12"})
+	var app *temporal.ApplicationError
+	if !env.IsWorkflowCompleted() || !errors.As(env.GetWorkflowError(), &app) || app.Type() != "STALE" {
+		t.Fatal(env.GetWorkflowError())
 	}
 }
 

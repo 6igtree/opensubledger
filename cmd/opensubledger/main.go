@@ -97,9 +97,18 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 		}
 		return out.Encode(map[string]string{"workflow_id": execution.GetID(), "run_id": execution.GetRunID()})
 	}
-	url := os.Getenv("OPENSUBLEDGER_DATABASE_URL")
+	// init needs an administrator, approve and reject the approver role,
+	// everything else osl_app.
+	env := "OPENSUBLEDGER_DATABASE_URL"
+	switch op {
+	case "init":
+		env = "OPENSUBLEDGER_ADMIN_URL"
+	case "approve", "reject":
+		env = "OPENSUBLEDGER_APPROVER_URL"
+	}
+	url := os.Getenv(env)
 	if url == "" {
-		return fmt.Errorf("set OPENSUBLEDGER_DATABASE_URL")
+		return fmt.Errorf("set %s", env)
 	}
 	db, err := pgx.Connect(ctx, url)
 	if err != nil {
@@ -184,22 +193,26 @@ func execute(ctx context.Context, db accounting.DB, args []string, w io.Writer) 
 	if err != nil || args[0] == "review" {
 		return review, err
 	}
-	if review.Decision != "PENDING" {
+	if review.RecordedAt != nil {
 		return nil, fmt.Errorf("already decided: %s", review.Decision)
 	}
-	if !accounting.ValidReviewer(args[2]) {
-		return nil, fmt.Errorf("invalid reviewer ID")
-	}
-	tc, err := temporalClient(ctx)
+	// The approval is the database record; the signal only wakes the
+	// workflow, which also finds the approval by itself. Repeating the same
+	// decision records nothing new and sends the signal again.
+	state, err := accounting.Decide(ctx, db, args[1], review.Summary.Digest, args[2], args[0] == "approve")
 	if err != nil {
 		return nil, err
 	}
+	tc, err := temporalClient(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("%s recorded, the workflow will confirm it: %w", state, err)
+	}
 	defer tc.Close()
 	p := closing.Period{Entity: review.Request.Entity, Book: review.Request.Book, Month: review.Request.Month}
-	if err = tc.SignalWorkflow(ctx, p.ID(), args[1], closing.Signal, closing.Decision{Action: args[0], Reviewer: args[2]}); err != nil {
-		return nil, err
+	if err = tc.SignalWorkflow(ctx, p.ID(), args[1], closing.Signal, nil); err != nil {
+		return nil, fmt.Errorf("%s recorded, the workflow will confirm it: %w", state, err)
 	}
-	return map[string]string{"submitted": args[0], "run_id": args[1]}, nil
+	return map[string]string{"decision": state, "run_id": args[1]}, nil
 }
 
 func readPolicy(path string) (accounting.Policy, error) {

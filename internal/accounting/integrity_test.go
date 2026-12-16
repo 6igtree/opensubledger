@@ -62,7 +62,7 @@ func TestPeriodBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	must(closeForTest(ctx, c, p.Entity, p.Book, "2027-02"))
-	if _, err := c.Exec(ctx, "INSERT INTO accounting_closes(entity,book,period) VALUES($1,$2,'2027-03-01')", p.Entity, p.Book); err == nil {
+	if err := asOwner(ctx, c, "INSERT INTO accounting_closes(entity,book,period,closed_by) VALUES($1,$2,'2027-03-01','owner')", p.Entity, p.Book); err == nil {
 		t.Fatal("closed without a snapshot")
 	}
 }
@@ -80,7 +80,10 @@ func TestPeriodOrderDuringReview(t *testing.T) {
 	if _, err := post(ctx, c2, event(t, "delivery")); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := r.Decide(ctx, c, "reviewer", true); err != nil || got != "STALE" {
+	if _, err := approve(ctx, c, r.RunID, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Confirm(ctx, c, r.RunID); err != nil || got != "STALE" {
 		t.Fatal(got, err)
 	}
 	if err := closeForTest(ctx, c, p.Entity, p.Book, r.Month); !errors.Is(err, ErrPeriodOrder) {
@@ -199,7 +202,7 @@ func TestCloseDetectsBypassedTriggers(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := pgx.BeginFunc(ctx, c, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, "SET LOCAL session_replication_role = replica")
+		_, err := tx.Exec(ctx, "SET LOCAL ROLE NONE; SET LOCAL session_replication_role = replica")
 		if err == nil {
 			_, err = tx.Exec(ctx, "INSERT INTO journal_lines SELECT entry_id,9,entity,book,'revenue','debit',1,field,NULL,NULL,NULL FROM journal_lines LIMIT 1")
 		}

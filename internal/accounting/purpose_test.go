@@ -93,6 +93,31 @@ func TestPurposeIdentity(t *testing.T) {
 	refused(Apply(ctx, c, next, "revenue"), "nothing to acknowledge")
 	must(Apply(ctx, c, next))
 
+	// A purpose registered without rules gains nothing; adding its rules
+	// later is checked like a new purpose.
+	later := func(n int, month string, change func(*Policy)) Policy {
+		p := next
+		p.Version, p.EffectiveFrom = n, "2026-"+month+"-01"
+		p.Recognition = slices.Clone(next.Recognition)
+		p.Rules = slices.Clone(next.Rules)
+		change(&p)
+		return p
+	}
+	idle := Recognizing{Purpose: "bonus", Coverage: CoverageItem, Namespace: "orders"}
+	v6 := later(6, "07", func(p *Policy) { p.Recognition = append(p.Recognition, idle) })
+	must(Apply(ctx, c, v6))
+	v7 := later(7, "08", func(p *Policy) {
+		p.Recognition = append(p.Recognition, idle)
+		p.Rules = append(p.Rules, Rule{ID: "delivery-bonus", Event: "delivery.completed", Purpose: "bonus",
+			Postings: []Posting{{Account: "ar", Side: "debit", Amount: "fare"}, {Account: "revenue", Side: "credit", Amount: "fare"}}})
+	})
+	// Retired service_revenue once handled deliveries too.
+	if err := Apply(ctx, c, v7); !errors.As(err, &overlap) || len(overlap.Overlaps) != 3 || overlap.Overlaps[0].Purpose != "bonus" ||
+		overlap.Overlaps[1].With != "service_revenue" {
+		t.Fatal("added an overlapping rule to a used purpose", err)
+	}
+	must(Apply(ctx, c, v7, "bonus"))
+
 	// The database refuses a recognition under a retired purpose, whatever
 	// the writer.
 	err = pgx.BeginFunc(ctx, c, func(tx pgx.Tx) error {

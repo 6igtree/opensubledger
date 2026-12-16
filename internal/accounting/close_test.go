@@ -3,21 +3,50 @@ package accounting
 import (
 	"context"
 	"errors"
+	"os"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
 )
 
-func closeForTest(ctx context.Context, c DB, entity, book, month string) error {
+// closeForTest prepares, approves as osl_approver and confirms as osl_app.
+func closeForTest(ctx context.Context, c *pgx.Conn, entity, book, month string) error {
 	r := Request{entity, book, month, "test-" + month}
 	closed, err := r.Prepare(ctx, c)
 	if err != nil || closed {
 		return err
 	}
-	result, err := r.Decide(ctx, c, "tester", true)
+	if _, err = approve(ctx, c, r.RunID, true); err != nil {
+		return err
+	}
+	result, err := Confirm(ctx, c, r.RunID)
 	if err == nil && result != "CLOSED" {
 		return errors.New(result)
 	}
 	return err
 }
+
+// approve decides the stored review of the run as osl_approver.
+func approve(ctx context.Context, c *pgx.Conn, runID string, yes bool) (string, error) {
+	var path string
+	if err := c.QueryRow(ctx, "SELECT current_setting('search_path')").Scan(&path); err != nil {
+		return "", err
+	}
+	a, err := pgx.Connect(ctx, os.Getenv("OPENSUBLEDGER_TEST_URL"))
+	if err != nil {
+		return "", err
+	}
+	defer a.Close(ctx)
+	if _, err = a.Exec(ctx, "SET search_path TO "+path+"; SET ROLE "+RoleApprover); err != nil {
+		return "", err
+	}
+	v, err := LoadReview(ctx, a, runID)
+	if err != nil {
+		return "", err
+	}
+	return Decide(ctx, a, runID, v.Summary.Digest, "tester", yes)
+}
+
 func TestApproval(t *testing.T) {
 	ctx, c, c2 := testDB(t)
 	must := func(err error) {
@@ -32,9 +61,17 @@ func TestApproval(t *testing.T) {
 	_, err := post(ctx, c, events[0])
 	must(err)
 	r := Request{p.Entity, p.Book, "2026-12", "first"}
-	check := func(want string, approve bool) {
+	decide := func(want string, yes bool) {
 		t.Helper()
-		got, err := r.Decide(ctx, c, "tester", approve)
+		got, err := approve(ctx, c, r.RunID, yes)
+		must(err)
+		if got != want {
+			t.Fatalf("got %s want %s", got, want)
+		}
+	}
+	confirm := func(want string) {
+		t.Helper()
+		got, err := Confirm(ctx, c, r.RunID)
 		must(err)
 		if got != want {
 			t.Fatalf("got %s want %s", got, want)
@@ -46,12 +83,18 @@ func TestApproval(t *testing.T) {
 	must(err)
 	_, err = r.Prepare(ctx, c)
 	must(err)
-	check("STALE", true)
+	decide("APPROVED", true)
+	confirm("STALE")
+	confirm("STALE")
 	r.RunID = "second"
 	_, err = r.Prepare(ctx, c)
 	must(err)
-	check("REJECTED", false)
-	check("REJECTED", true)
+	decide("REJECTED", false)
+	decide("REJECTED", false)
+	if _, err := approve(ctx, c, r.RunID, true); !errors.Is(err, ErrDecided) {
+		t.Fatal("changed a decision", err)
+	}
+	confirm("REJECTED")
 	report, err := MonthEnd(ctx, c, p.Entity, p.Book, r.Month)
 	must(err)
 	if report.Closed {
@@ -60,11 +103,18 @@ func TestApproval(t *testing.T) {
 	r.RunID = "third"
 	_, err = r.Prepare(ctx, c)
 	must(err)
-	check("CLOSED", true)
-	check("CLOSED", true)
+	confirm("PENDING")
+	decide("APPROVED", true)
+	confirm("CLOSED")
+	confirm("CLOSED")
 	report, err = MonthEnd(ctx, c, p.Entity, p.Book, r.Month)
 	must(err)
 	if !report.Closed || len(report.Items) != 1 || report.Items[0].Remaining != "10000" {
 		t.Fatal(report)
+	}
+	review, err := LoadReview(ctx, c, r.RunID)
+	must(err)
+	if review.Decision != "CLOSED" || review.Reviewer != "tester" || review.DecidedBy == "" || review.Summary.Digest == "" {
+		t.Fatalf("%+v", review)
 	}
 }

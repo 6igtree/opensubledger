@@ -29,7 +29,7 @@ docker compose restart temporal
 docker compose up -d --wait temporal
 fault=$(docker run -d --network "${COMPOSE_PROJECT_NAME}_default" \
  -e OSL_CRASH_TEST=isolated -e TEMPORAL_ADDRESS=temporal:7233 \
- -e 'OPENSUBLEDGER_DATABASE_URL=postgres://subledger:localdev@db:5432/subledger?sslmode=disable' \
+ -e 'OPENSUBLEDGER_DATABASE_URL=postgres://osl_app:localdev@db:5432/subledger?sslmode=disable' \
  "$fault_image" -test.run '^TestCrashAfterCommit$' -test.timeout 90s)
 run_id=$(echo "$first" | sed -n 's/.*"run_id": "\([^"]*\)".*/\1/p')
 test -n "$run_id"
@@ -39,12 +39,17 @@ for attempt in $(seq 1 60); do
 done
 core review "$run_id" | grep PENDING
 test "$(count_closes)" = 0
+# The application role can neither approve nor write a close directly.
+as_app() { docker compose exec -T db psql "postgres://osl_app:localdev@localhost/subledger" -c "$1" 2>&1 || true; }
+as_app "SELECT osl_decide_close('$run_id','x',true,'app')" | grep -q "permission denied for function"
+as_app "INSERT INTO accounting_closes(entity,book,period,closed_by) VALUES('demo','primary','2026-12-01','app')" | grep -q "permission denied for table"
 core approve "$run_id" demo-reviewer
+core approve "$run_id" demo-reviewer >/dev/null 2>&1 || true
 if [ "$(docker wait "$fault")" != 77 ]; then docker logs "$fault"; exit 1; fi
 counts() {
- docker compose exec -T db psql -U subledger -Atc "SELECT (SELECT count(*) FROM accounting_closes),(SELECT count(*) FROM close_decisions),(SELECT count(*) FROM accounting_snapshots),(SELECT count(*) FROM journal_entries)"
+ docker compose exec -T db psql -U subledger -Atc "SELECT (SELECT count(*) FROM accounting_closes),(SELECT count(*) FROM close_approvals),(SELECT count(*) FROM close_results),(SELECT count(*) FROM accounting_snapshots),(SELECT count(*) FROM journal_entries)"
 }
-test "$(counts)" = '1|1|1|2'
+test "$(counts)" = '1|1|1|1|2'
 docker compose up -d --wait worker
 # Wait for the exact original run, not just the already committed DB row.
 for attempt in $(seq 1 60); do
@@ -54,6 +59,6 @@ for attempt in $(seq 1 60); do
 done
 echo "$status" | grep WORKFLOW_EXECUTION_STATUS_COMPLETED
 core review "$run_id" | grep CLOSED
-test "$(counts)" = '1|1|1|2'
+test "$(counts)" = '1|1|1|1|2'
 core replay demo primary dispatch e1 >/dev/null
 echo "Temporal recovery and idempotency verified"

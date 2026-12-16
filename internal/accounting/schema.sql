@@ -1,12 +1,19 @@
 -- OpenSubledger accounting core. There are no migrations before the first
 -- release: recreate development databases on changes.
+--
+-- Init runs this as osl_owner. osl_app records accounting decisions with
+-- INSERT only; closes, snapshots, reviews and approvals are written only by
+-- osl_prepare_close, osl_decide_close (osl_approver) and osl_confirm_close.
+-- Every function runs with the search path of this schema, so a session
+-- cannot shadow tables the checks read.
 
 CREATE FUNCTION osl_immutable() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN RAISE EXCEPTION '% is append-only', TG_TABLE_NAME; END $$;
 
 -- Serializes intake, allocation and closing within one legal entity, also
--- for writers that bypass the application and use SQL directly.
-CREATE FUNCTION osl_lock_entity(ent text) RETURNS void LANGUAGE plpgsql AS $$
+-- for writers that bypass the application and use SQL directly. Runs as the
+-- owner: osl_app cannot lock rows it cannot update.
+CREATE FUNCTION osl_lock_entity(ent text) RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$
 BEGIN
  PERFORM 1 FROM accounting_entities WHERE entity=ent FOR UPDATE;
  IF NOT FOUND THEN RAISE EXCEPTION 'unknown entity %', ent; END IF;
@@ -90,7 +97,7 @@ $$;
 
 CREATE TABLE accounting_closes (
  entity text NOT NULL, book text NOT NULL, period date NOT NULL CHECK (extract(day FROM period)=1),
- closed_at timestamptz NOT NULL DEFAULT now(), closed_by text NOT NULL DEFAULT current_user,
+ closed_at timestamptz NOT NULL DEFAULT now(), closed_by text NOT NULL,
  PRIMARY KEY (entity,book,period), FOREIGN KEY (entity,book) REFERENCES accounting_books
 );
 
@@ -164,19 +171,27 @@ CREATE INDEX allocations_target_idx ON allocations(target_entry_id,target_line_n
 
 CREATE TABLE accounting_snapshots (
  entity text NOT NULL, book text NOT NULL, period date NOT NULL,
- report jsonb NOT NULL, journal_csv bytea NOT NULL,
+ report jsonb NOT NULL, journal_csv bytea NOT NULL, csv_format integer NOT NULL,
  PRIMARY KEY (entity,book,period),
  FOREIGN KEY (entity,book,period) REFERENCES accounting_closes
 );
+-- A close run: the review and digest computed at preparation, the decision
+-- of an approver, and the result recorded once at confirmation.
 CREATE TABLE close_reviews (
  run_id text PRIMARY KEY, entity text NOT NULL, book text NOT NULL, period date NOT NULL,
- summary jsonb NOT NULL, requested_at timestamptz NOT NULL DEFAULT now(),
+ summary jsonb NOT NULL, digest text NOT NULL,
+ requested_at timestamptz NOT NULL DEFAULT now(), requested_by text NOT NULL,
  FOREIGN KEY (entity,book) REFERENCES accounting_books
 );
-CREATE TABLE close_decisions (
- run_id text PRIMARY KEY REFERENCES close_reviews, reviewer text NOT NULL CHECK (btrim(reviewer)<>''),
- outcome text NOT NULL CHECK (outcome IN ('CLOSED','REJECTED','STALE')),
+CREATE TABLE close_approvals (
+ run_id text PRIMARY KEY REFERENCES close_reviews, digest text NOT NULL, approve boolean NOT NULL,
+ reviewer text NOT NULL CHECK (btrim(reviewer)<>''), decided_by text NOT NULL,
  decided_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE close_results (
+ run_id text PRIMARY KEY REFERENCES close_reviews,
+ outcome text NOT NULL CHECK (outcome IN ('CLOSED','REJECTED','STALE','EXPIRED')),
+ digest text, recorded_at timestamptz NOT NULL DEFAULT now()
 );
 
 CREATE TABLE counterparties (
@@ -201,7 +216,7 @@ BEGIN
  FOREACH t IN ARRAY ARRAY['currencies','accounting_entities','accounting_books','accounting_policies',
   'accounting_events','event_references','event_processing','accounting_closes','accounting_decisions',
   'accounting_recognitions','recognition_coverage','journal_entries','journal_lines','allocations',
-  'accounting_snapshots','close_reviews','close_decisions','counterparties','counterparty_roles','counterparty_refs'] LOOP
+  'accounting_snapshots','close_reviews','close_approvals','close_results','counterparties','counterparty_roles','counterparty_refs'] LOOP
   EXECUTE format('CREATE TRIGGER immutable BEFORE UPDATE OR DELETE ON %I FOR EACH ROW EXECUTE FUNCTION osl_immutable()', t);
   EXECUTE format('CREATE TRIGGER immutable_truncate BEFORE TRUNCATE ON %I FOR EACH STATEMENT EXECUTE FUNCTION osl_immutable()', t);
  END LOOP;
@@ -452,3 +467,202 @@ SELECT j.entity,j.book,j.accounting_date,j.currency,r.source,r.event_id,r.purpos
 FROM journal_lines l JOIN journal_entries j ON j.id=l.entry_id
 JOIN accounting_recognitions r ON r.id=j.recognition_id
 JOIN accounting_decisions d ON (d.entity,d.book,d.source,d.event_id)=(r.entity,r.book,r.source,r.event_id);
+
+-- Month-end balances and open items. The balance query, the close review
+-- and the snapshot all read this one definition.
+CREATE FUNCTION osl_month_report(ent text, bk text, period date) RETURNS jsonb LANGUAGE sql STABLE AS $$
+ SELECT jsonb_build_object('entity',ent,'book',bk,'month',to_char(period,'YYYY-MM'),'currency',b.currency,'closed',false,
+  'balances',(SELECT coalesce(jsonb_agg(jsonb_build_object('account',account,'debit',osl_amount(debit,b.currency),
+     'credit',osl_amount(credit,b.currency),'net_debit',osl_amount(debit-credit,b.currency)) ORDER BY account COLLATE "C"),'[]')
+   FROM (SELECT account,coalesce(sum(amount) FILTER (WHERE side='debit'),0) debit,coalesce(sum(amount) FILTER (WHERE side='credit'),0) credit
+    FROM osl_lines WHERE entity=ent AND book=bk AND accounting_date<(period+interval '1 month')::date GROUP BY account) s),
+  'open_items',(SELECT coalesce(jsonb_agg(jsonb_build_object('source',l.source,'event_id',l.event_id,'purpose',l.purpose,
+     'keys',coalesce(to_jsonb(l.keys),'[]'),'account',l.account,'party',coalesce(l.party,''),'side',l.side,
+     'original',osl_amount(l.amount,l.currency),'remaining',osl_amount(l.amount-x.applied,l.currency))
+     ORDER BY l.accounting_date,l.source COLLATE "C",l.event_id COLLATE "C",l.ordinal,l.line_no),'[]')
+   FROM osl_lines l CROSS JOIN LATERAL (SELECT coalesce(sum(a.amount),0) applied FROM allocations a
+    JOIN journal_entries j ON j.id=a.entry_id
+    WHERE (a.target_entry_id,a.target_line_no)=(l.entry_id,l.line_no) AND j.accounting_date<(period+interval '1 month')::date) x
+   WHERE l.entity=ent AND l.book=bk AND l.accounting_date<(period+interval '1 month')::date AND l.item='open' AND l.amount>x.applied))
+ FROM accounting_books b WHERE b.entity=ent AND b.book=bk
+$$;
+
+-- The month's journal as CSV, format version 1: comma separated, LF line
+-- ends, fields quoted when they hold a quote, comma, line break or start
+-- with white space. A different layout needs a new version.
+CREATE FUNCTION osl_csv_format() RETURNS integer LANGUAGE sql IMMUTABLE AS $$ SELECT 1 $$;
+CREATE FUNCTION osl_csv_field(f text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+ SELECT CASE WHEN f ~ E'[",\r\n]' OR f ~ '^[[:space:]]' THEN '"'||replace(f,'"','""')||'"' ELSE f END
+$$;
+CREATE FUNCTION osl_journal_csv(ent text, bk text, period date) RETURNS bytea LANGUAGE sql STABLE AS $$
+ SELECT convert_to(E'date,source,event_id,purpose,rule,policy_version,account,side,amount,currency,party\n'||
+  coalesce(string_agg(x.line||E'\n','' ORDER BY l.accounting_date,l.source COLLATE "C",l.event_id COLLATE "C",l.ordinal,l.line_no),''),'UTF8')
+ FROM osl_lines l CROSS JOIN LATERAL (SELECT string_agg(osl_csv_field(f),',' ORDER BY i) line
+  FROM unnest(ARRAY[to_char(l.accounting_date,'YYYY-MM-DD'),l.source,l.event_id,l.purpose,l.rule_id,l.policy_version::text,
+   l.account,l.side,osl_amount(l.amount,l.currency),l.currency,coalesce(l.party,'')]) WITH ORDINALITY u(f,i)) x
+ WHERE l.entity=ent AND l.book=bk AND l.accounting_date>=period AND l.accounting_date<(period+interval '1 month')::date
+$$;
+
+-- What a close approves. The digest covers the identity of every decision to
+-- date with its policy version and expected journal, the month-end report,
+-- unresolved processing in the month with attempts, the policy versions in
+-- force, the reconciliation results and the exported journal, so a change
+-- in any of them is detected even when the counts stay the same.
+CREATE FUNCTION osl_close_material(ent text, bk text, period date,
+ OUT summary jsonb, OUT report jsonb, OUT journal_csv bytea, OUT in_order boolean, OUT reconciled boolean)
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+ next date := (period+interval '1 month')::date;
+ decisions jsonb; unresolved jsonb; policies jsonb; mismatch boolean;
+ n bigint; no_posting bigint; held bigint; failed bigint; cur text; debit numeric; credit numeric;
+BEGIN
+ in_order := osl_can_close(ent,bk,period);
+ SELECT count(*),count(*) FILTER (WHERE d.outcome='NO_POSTING_REQUIRED'),
+  coalesce(bool_or(d.accounting_date>=period AND NOT osl_decision_matches(d.entity,d.book,d.source,d.event_id)),false),
+  coalesce(jsonb_agg(jsonb_build_array(d.source,d.event_id,d.attempt,d.policy_version,p.digest,
+   encode(sha256(convert_to(d.plan::text,'UTF8')),'hex')) ORDER BY d.source COLLATE "C",d.event_id COLLATE "C"),'[]')
+ INTO n,no_posting,mismatch,decisions
+ FROM accounting_decisions d JOIN accounting_policies p ON (p.entity,p.book,p.version)=(d.entity,d.book,d.policy_version)
+ WHERE d.entity=ent AND d.book=bk AND d.accounting_date<next;
+ SELECT count(*) FILTER (WHERE status='HELD'),count(*) FILTER (WHERE status='FAILED'),
+  coalesce(jsonb_agg(jsonb_build_array(source,event_id,status,attempt) ORDER BY source COLLATE "C",event_id COLLATE "C"),'[]')
+ INTO held,failed,unresolved
+ FROM osl_processing WHERE entity=ent AND book=bk AND status IN ('HELD','FAILED') AND accounting_date>=period AND accounting_date<next;
+ SELECT coalesce(jsonb_agg(jsonb_build_array(version,digest) ORDER BY version),'[]') INTO policies
+ FROM accounting_policies WHERE entity=ent AND book=bk AND effective_from<next;
+ SELECT b.currency,coalesce(sum(l.amount) FILTER (WHERE l.side='debit'),0),coalesce(sum(l.amount) FILTER (WHERE l.side='credit'),0)
+ INTO cur,debit,credit
+ FROM accounting_books b LEFT JOIN osl_lines l ON (l.entity,l.book)=(b.entity,b.book) AND l.accounting_date>=period AND l.accounting_date<next
+ WHERE b.entity=ent AND b.book=bk GROUP BY b.currency;
+ reconciled := NOT mismatch AND debit=credit;
+ report := osl_month_report(ent,bk,period);
+ journal_csv := osl_journal_csv(ent,bk,period);
+ summary := jsonb_build_object('decisions_to_date',n,'no_posting_to_date',no_posting,'held_in_period',held,'failed_in_period',failed,
+  'currency',cur,'debit',osl_amount(debit,cur),'credit',osl_amount(credit,cur),'open_items',jsonb_array_length(report->'open_items'));
+ summary := summary||jsonb_build_object('digest',encode(sha256(convert_to(jsonb_build_array(summary,in_order,reconciled,
+  decisions,unresolved,policies,report,osl_csv_format())::text,'UTF8')||journal_csv),'hex'));
+END $$;
+
+-- Prepares a close run under the entity lock and returns whether the month
+-- is already closed. Earlier runs of the month left without a result are
+-- settled first: approved ones are confirmed, the others expire.
+CREATE FUNCTION osl_prepare_close(run text, ent text, bk text, month date) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER AS $$
+DECLARE r close_reviews; m record;
+BEGIN
+ IF run !~ '^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$' OR month<>date_trunc('month',month)::date THEN
+  RAISE EXCEPTION 'invalid close run % for %', run, month USING ERRCODE='22023';
+ END IF;
+ PERFORM FROM accounting_books WHERE entity=ent AND book=bk;
+ IF NOT FOUND THEN RAISE EXCEPTION 'unknown book %/%', ent, bk USING ERRCODE='P0002'; END IF;
+ PERFORM osl_lock_entity(ent);
+ SELECT * INTO r FROM close_reviews WHERE run_id=run;
+ IF FOUND AND (r.entity,r.book,r.period)<>(ent,bk,month) THEN
+  RAISE EXCEPTION 'close run % belongs to another month', run USING ERRCODE='22023';
+ END IF;
+ IF FOUND OR EXISTS (SELECT FROM accounting_closes c WHERE (c.entity,c.book,c.period)=(ent,bk,month)) THEN
+  RETURN EXISTS (SELECT FROM accounting_closes c WHERE (c.entity,c.book,c.period)=(ent,bk,month));
+ END IF;
+ FOR r IN SELECT * FROM close_reviews c WHERE (c.entity,c.book,c.period)=(ent,bk,month)
+  AND NOT EXISTS (SELECT FROM close_results x WHERE x.run_id=c.run_id) ORDER BY c.requested_at,c.run_id LOOP
+  IF EXISTS (SELECT FROM close_approvals a WHERE a.run_id=r.run_id) THEN
+   IF osl_confirm_close(r.run_id)='CLOSED' THEN RETURN true; END IF;
+  ELSE
+   INSERT INTO close_results(run_id,outcome) VALUES (r.run_id,'EXPIRED');
+  END IF;
+ END LOOP;
+ m := osl_close_material(ent,bk,month);
+ IF NOT m.in_order THEN
+  RAISE EXCEPTION 'close months in sequence from the first activity' USING ERRCODE='OSL01';
+ END IF;
+ IF NOT m.reconciled THEN
+  RAISE EXCEPTION 'journal coverage or balance mismatch' USING ERRCODE='OSL02';
+ END IF;
+ INSERT INTO close_reviews(run_id,entity,book,period,summary,digest,requested_by)
+ VALUES (run,ent,bk,month,m.summary-'digest',m.summary->>'digest',session_user);
+ RETURN false;
+END $$;
+
+-- The approver's decision on the review it saw. Repeating the same decision
+-- returns it again; a different one, a different digest or a run that
+-- already has a result is refused.
+CREATE FUNCTION osl_decide_close(run text, reviewed text, approve boolean, reviewer text) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER AS $$
+DECLARE r close_reviews; a close_approvals;
+BEGIN
+ SELECT * INTO r FROM close_reviews WHERE run_id=run;
+ IF NOT FOUND THEN RAISE EXCEPTION 'unknown close run %', run USING ERRCODE='P0002'; END IF;
+ PERFORM osl_lock_entity(r.entity);
+ IF reviewed IS DISTINCT FROM r.digest THEN
+  RAISE EXCEPTION 'the digest differs from the review of run %', run USING ERRCODE='OSL03';
+ END IF;
+ SELECT * INTO a FROM close_approvals WHERE run_id=run;
+ IF FOUND THEN
+  IF a.approve<>approve THEN RAISE EXCEPTION 'run % was already decided', run USING ERRCODE='OSL04'; END IF;
+ ELSIF EXISTS (SELECT FROM close_results WHERE run_id=run) THEN
+  RAISE EXCEPTION 'run % is no longer pending', run USING ERRCODE='OSL04';
+ ELSE
+  INSERT INTO close_approvals(run_id,digest,approve,reviewer,decided_by) VALUES (run,reviewed,approve,reviewer,session_user);
+ END IF;
+ RETURN CASE WHEN approve THEN 'APPROVED' ELSE 'REJECTED' END;
+END $$;
+
+-- Confirms an approved run once. The digest is computed again under the
+-- entity lock; only the approved digest closes the month, with the
+-- snapshot and journal export of that same computation. Later calls
+-- return the recorded result.
+CREATE FUNCTION osl_confirm_close(run text) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER AS $$
+DECLARE r close_reviews; a close_approvals; m record; outcome text; current_digest text;
+BEGIN
+ SELECT * INTO r FROM close_reviews WHERE run_id=run;
+ IF NOT FOUND THEN RAISE EXCEPTION 'unknown close run %', run USING ERRCODE='P0002'; END IF;
+ PERFORM osl_lock_entity(r.entity);
+ SELECT x.outcome INTO outcome FROM close_results x WHERE x.run_id=run;
+ IF FOUND THEN RETURN outcome; END IF;
+ SELECT * INTO a FROM close_approvals WHERE run_id=run;
+ IF NOT FOUND THEN RETURN 'PENDING'; END IF;
+ outcome := 'REJECTED';
+ IF a.approve THEN
+  m := osl_close_material(r.entity,r.book,r.period);
+  current_digest := m.summary->>'digest';
+  outcome := 'STALE';
+  IF m.in_order AND m.reconciled AND current_digest=a.digest
+   AND NOT EXISTS (SELECT FROM accounting_closes c WHERE (c.entity,c.book,c.period)=(r.entity,r.book,r.period)) THEN
+   INSERT INTO accounting_closes(entity,book,period,closed_by) VALUES (r.entity,r.book,r.period,session_user);
+   INSERT INTO accounting_snapshots(entity,book,period,report,journal_csv,csv_format)
+   VALUES (r.entity,r.book,r.period,m.report||'{"closed":true}',m.journal_csv,osl_csv_format());
+   outcome := 'CLOSED';
+  END IF;
+ END IF;
+ INSERT INTO close_results(run_id,outcome,digest) VALUES (run,outcome,current_digest);
+ RETURN outcome;
+END $$;
+
+DO $$
+DECLARE f regprocedure; t regclass;
+BEGIN
+ -- Pin every function to this schema's search path (pg_catalog first,
+ -- pg_temp last), including trigger functions running as osl_app. Only the
+ -- core's own objects: the schema may hold others.
+ FOR f IN SELECT p.oid::regprocedure FROM pg_proc p
+  WHERE p.pronamespace=current_schema()::regnamespace AND p.proowner=current_user::regrole LOOP
+  EXECUTE format('ALTER FUNCTION %s SET search_path FROM CURRENT', f);
+ END LOOP;
+ FOR t IN SELECT c.oid::regclass FROM pg_class c
+  WHERE c.relnamespace=current_schema()::regnamespace AND c.relowner=current_user::regrole AND c.relkind IN ('r','v') LOOP
+  EXECUTE format('GRANT SELECT ON %s TO osl_app', t);
+ END LOOP;
+ FOR t IN SELECT c.oid::regclass FROM pg_class c
+  WHERE c.relnamespace=current_schema()::regnamespace AND c.relowner=current_user::regrole AND c.relkind='S' LOOP
+  EXECUTE format('GRANT USAGE ON SEQUENCE %s TO osl_app', t);
+ END LOOP;
+ EXECUTE 'REVOKE EXECUTE ON FUNCTION osl_lock_entity(text), osl_prepare_close(text,text,text,date),
+  osl_decide_close(text,text,boolean,text), osl_confirm_close(text) FROM PUBLIC';
+ EXECUTE 'GRANT EXECUTE ON FUNCTION osl_lock_entity(text), osl_prepare_close(text,text,text,date), osl_confirm_close(text) TO osl_app';
+ EXECUTE 'GRANT EXECUTE ON FUNCTION osl_decide_close(text,text,boolean,text) TO osl_approver';
+ EXECUTE 'GRANT INSERT ON accounting_entities, accounting_books, accounting_policies, accounting_events, event_references,
+  event_processing, accounting_decisions, accounting_recognitions, recognition_coverage, journal_entries, journal_lines,
+  allocations, counterparties, counterparty_roles, counterparty_refs TO osl_app';
+ EXECUTE 'GRANT SELECT ON close_reviews, close_approvals, close_results TO osl_approver';
+END $$;

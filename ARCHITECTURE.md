@@ -38,9 +38,9 @@ Goのモジュラーモノリス内の論理境界を示す。配置単位やリ
 
 ### 実行経路
 
-現行はCLIと締めWorker。どちらも [internal/accounting](internal/accounting/store.go) のアプリケーション関数（Submit、Lookup、Trace、Held、Replay、MonthEnd、締めの Prepare・Decide 等）を呼ぶ。関数は `*pgx.Conn` と接続プールの両方を受け付け、1呼び出しを1トランザクションで完結する。Phase 3 の Connect RPC API は同じ関数を公開するだけの層とし、会計判断を持たない。Reactの画面は Phase 4。単純な記帳は同期トランザクションで完結できる。依存イベント待ち、承認、外部検証、大量取込の進行、繰延、締め、ERP連携と障害復旧は必要に応じてTemporalで制御する。イベントごとのWorkflowは必須にしない。履歴にはID、期間、結果を渡し、明細はDBからActivityが読み取る。同期・非同期とも同じコアで確定する。
+現行はCLIと締めWorker。どちらも [internal/accounting](internal/accounting/store.go) のアプリケーション関数（Submit、Lookup、Trace、Held、Replay、MonthEnd、締めの Prepare・Decide・Confirm 等）を呼ぶ。関数は `*pgx.Conn` と接続プールの両方を受け付け、1呼び出しを1トランザクションで完結する。Phase 3 の Connect RPC API は同じ関数を公開するだけの層とし、会計判断を持たない。Reactの画面は Phase 4。単純な記帳は同期トランザクションで完結できる。依存イベント待ち、承認、外部検証、大量取込の進行、繰延、締め、ERP連携と障害復旧は必要に応じてTemporalで制御する。イベントごとのWorkflowは必須にしない。履歴にはID、期間、結果を渡し、明細はDBからActivityが読み取る。同期・非同期とも同じコアで確定する。
 
-現行の[締めWorkflow](internal/closing/closing.go)は実行期限が7日で、期限切れ時にDBの申請が未決のまま残り得る。今後はRun IDでDBと実行状態を突合し、停止と期限切れを区別する。確定済み結果を優先し、未決の終了案件だけに失効履歴を追加する。再申請時は再照合し、旧Runへの承認を流用しない。
+[締めWorkflow](internal/closing/closing.go)は実行期限が7日で、承認をシグナルか15分ごとのタイマーで確かめる。承認・確定の正本はDBの記録で、締めの準備・承認・確定は [ADR 0007](docs/adr/0007-database-privileges.md) のDB関数だけが書く。期限切れで残ったRunは同じ月の再申請時に、承認済みなら確定（変化があれば STALE）、判断がなければ EXPIRED として記録し、旧Runへの承認を新しいRunに流用しない。
 
 ### 永続化
 

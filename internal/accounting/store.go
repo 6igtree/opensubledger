@@ -35,9 +35,19 @@ var (
 	ErrReplayMismatch   = errors.New("replay differs from the recorded decision")
 )
 
-// Init creates the schema in an empty database and does nothing once it
-// exists. Before the first release a schema change means recreating the
-// development database: there are no migrations and no compatibility checks.
+// Roles of the accounting database besides osl_owner. Init creates all
+// three without login when they are missing; deployments grant them to
+// login roles or enable login.
+const (
+	RoleApp      = "osl_app"
+	RoleApprover = "osl_approver"
+)
+
+// Init creates the schema in the current schema of an empty database and
+// does nothing once it exists. It needs an administrator that can create
+// roles and act as osl_owner, which then owns every object. Before the first
+// release a schema change means recreating the development database: there
+// are no migrations and no compatibility checks.
 func Init(ctx context.Context, db DB) error {
 	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(7413)"); err != nil {
@@ -47,7 +57,25 @@ func Init(ctx context.Context, db DB) error {
 		if err := tx.QueryRow(ctx, "SELECT to_regclass('accounting_entities') IS NOT NULL").Scan(&exists); err != nil || exists {
 			return err
 		}
-		_, err := tx.Exec(ctx, schema)
+		_, err := tx.Exec(ctx, `DO $$
+DECLARE r text;
+BEGIN
+ FOREACH r IN ARRAY ARRAY['osl_owner','osl_app','osl_approver'] LOOP
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname=r) THEN EXECUTE format('CREATE ROLE %I NOLOGIN', r); END IF;
+ END LOOP;
+ IF current_schema() IS NULL THEN RAISE EXCEPTION 'no schema to create the accounting core in'; END IF;
+ EXECUTE format('GRANT USAGE, CREATE ON SCHEMA %I TO osl_owner', current_schema());
+ EXECUTE format('GRANT USAGE ON SCHEMA %I TO osl_app, osl_approver', current_schema());
+ PERFORM set_config('search_path', format('%I, pg_temp', current_schema()), true);
+END $$;
+SET LOCAL ROLE osl_owner`)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, schema); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, "RESET ROLE")
 		return err
 	})
 }
@@ -62,10 +90,13 @@ func lock(ctx context.Context, tx pgx.Tx, entity, book string) error {
 	return err
 }
 
-// Overlap is a purpose new to the book that shares a namespace and an event
-// type with a purpose the book already used, active or retired, so both
-// could recognize the same object. Sales and costs of one delivery are a
-// legitimate overlap; a renamed purpose is not. A person decides.
+// Overlap is a purpose that starts handling an event type in this version
+// while another purpose of the same namespace, active or retired, handles
+// it too, so both could recognize the same object. Sales and costs of one
+// delivery are a legitimate overlap; a renamed purpose is not. A person
+// decides. The check is a safeguard for configuration changes: it cannot
+// prove that different purposes never count one economic event twice, for
+// example under different namespaces or identifiers.
 type Overlap struct {
 	Purpose   string   `json:"purpose"`
 	With      string   `json:"with"`
@@ -73,13 +104,13 @@ type Overlap struct {
 	Events    []string `json:"events"`
 }
 
-// OverlapError stops a policy until its new overlapping purposes are
+// OverlapError stops a policy until the purposes that gained overlaps are
 // acknowledged by name.
 type OverlapError struct{ Overlaps []Overlap }
 
 func (e *OverlapError) Error() string {
 	var b strings.Builder
-	b.WriteString("possible double recognition, acknowledge the new purposes to apply:")
+	b.WriteString("possible double recognition, acknowledge the purposes to apply:")
 	for _, o := range e.Overlaps {
 		fmt.Fprintf(&b, " %s shares %s and %s with %s;", o.Purpose, o.Namespace, strings.Join(o.Events, ","), o.With)
 	}
@@ -122,33 +153,46 @@ func checkPurposes(prior []Policy, p Policy) ([]Overlap, error) {
 			return nil, fmt.Errorf("purpose %s is retired and cannot become active again", purpose)
 		}
 	}
+	if len(prior) == 0 {
+		return nil, nil
+	}
+	// An overlap arises when a purpose, new or used, starts handling an event
+	// type that another purpose of the namespace handles, in any version.
 	oldEvents, newEvents := purposeEvents(prior...), purposeEvents(p)
+	namespace := map[string]string{}
+	for _, r := range p.Recognition {
+		namespace[r.Purpose] = r.Namespace
+	}
 	var overlaps []Overlap
 	for _, r := range p.Recognition {
-		if _, ok := used[r.Purpose]; ok {
-			continue
+		var gained []string
+		for _, ev := range newEvents[r.Purpose] {
+			if !slices.Contains(oldEvents[r.Purpose], ev) {
+				gained = append(gained, ev)
+			}
 		}
-		for _, purpose := range slices.Sorted(maps.Keys(used)) {
-			was := used[purpose]
+		for _, other := range slices.Sorted(maps.Keys(namespace)) {
+			if other == r.Purpose || namespace[other] != r.Namespace {
+				continue
+			}
 			var shared []string
-			for _, ev := range newEvents[r.Purpose] {
-				if slices.Contains(oldEvents[purpose], ev) {
+			for _, ev := range gained {
+				if slices.Contains(oldEvents[other], ev) || slices.Contains(newEvents[other], ev) {
 					shared = append(shared, ev)
 				}
 			}
-			if was.Namespace == r.Namespace && len(shared) > 0 {
+			if len(shared) > 0 {
 				slices.Sort(shared)
-				overlaps = append(overlaps, Overlap{r.Purpose, purpose, r.Namespace, shared})
+				overlaps = append(overlaps, Overlap{r.Purpose, other, r.Namespace, shared})
 			}
 		}
 	}
 	return overlaps, nil
 }
 
-// Apply registers a policy version. A version that adds purposes
-// overlapping ones the book already used is refused with an OverlapError
-// unless acknowledge names exactly those new purposes; the acknowledged
-// overlaps are stored with the version.
+// Apply registers a policy version. A version in which purposes gain
+// overlaps is refused with an OverlapError unless acknowledge names exactly
+// those purposes; the acknowledged overlaps are stored with the version.
 func Apply(ctx context.Context, db DB, p Policy, acknowledge ...string) error {
 	if err := p.Validate(); err != nil {
 		return err
@@ -202,7 +246,7 @@ func Apply(ctx context.Context, db DB, p Policy, acknowledge ...string) error {
 		slices.Sort(pending)
 		if !slices.Equal(pending, slices.Sorted(slices.Values(acknowledge))) {
 			if len(overlaps) == 0 {
-				return fmt.Errorf("nothing to acknowledge: no new purpose overlaps a used one")
+				return fmt.Errorf("nothing to acknowledge: no purpose gains an overlap")
 			}
 			return &OverlapError{overlaps}
 		}

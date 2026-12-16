@@ -55,7 +55,7 @@ docker compose run --rm core approve RUN_ID reviewer1
 docker compose run --rm core review RUN_ID
 ```
 
-Use `reject RUN_ID reviewer1` to send the request back. Submission is asynchronous. Only `CLOSED` confirms the lock. A change during review yields `STALE` and requires a new request. Reviewer IDs are self-reported in this demo. The checks cover internal journal coverage and balance. Upstream completeness and access controls remain pending.
+Use `reject RUN_ID reviewer1` to send the request back. Submission is asynchronous. Only `CLOSED` confirms the lock. A change during review yields `STALE` and requires a new request. Approvals are recorded through the `osl_approver` database role, which the application role cannot use; reviewer IDs are still self-reported. The checks cover internal journal coverage and balance. Upstream completeness and user authentication remain pending.
 
 Close consecutive months starting no later than the earliest decision. The database and the worker check each month's journals against the entries frozen with each decision. Events that happened on or before the last closed month, or that cover an object already recognized, return `HELD` without changing balances. Inspect them with `docker compose run --rm core held demo primary 2026-12`. Before the first release there are no database migrations: after pulling schema changes, recreate the development database with `docker compose down -v`. See the [CLI guide](docs/accounting.md).
 

@@ -30,19 +30,19 @@ docker compose run --rm -v "$HOME/accounting:/config:ro" core rules apply /confi
 docker compose run --rm -v "$HOME/accounting:/config:ro" core submit /config/event.json
 ```
 
-Go 1.26 以上の環境では `docker compose run --rm core` の部分を `go run ./cmd/opensubledger` に置き換えられます。validate と preview は Go 単体で動きます。DBを直接使う処理は環境変数 OPENSUBLEDGER_DATABASE_URL に PostgreSQL 接続先を指定します。
+Go 1.26 以上の環境では `docker compose run --rm core` の部分を `go run ./cmd/opensubledger` に置き換えられます。validate と preview は Go 単体で動きます。DBを使う処理は、ロールごとの接続先を環境変数で指定します。`init` は OPENSUBLEDGER_ADMIN_URL（ロールを作成でき osl_owner になれる管理者）、`approve`・`reject` は OPENSUBLEDGER_APPROVER_URL（osl_approver）、その他は OPENSUBLEDGER_DATABASE_URL（osl_app）です。`init` は osl_owner・osl_app・osl_approver がなければログインなしで作成し、スキーマのすべてのオブジェクトを osl_owner の所有にします。ログインの付与は環境ごとに行います。Compose は [scripts/postgres-roles.sql](../scripts/postgres-roles.sql) で開発用のログインを作ります。
 
 ## 月次締めと Temporal
 
 CLIとWorkerは同じ版を使います。正式リリース前はDBの移行を提供しないため、スキーマが変わったら開発用DBを作り直してください（`docker compose down -v`）。締めの申請と判断には TEMPORAL_ADDRESS が必要です。
 
 1. `close demo primary 2026-12` は受付後すぐに run_id を返します。同じ月の実行中の申請は同じRunに合流します。締め済みなら新しいレビューは作りません。確定状況は balances の closed で確認できます。
-2. Worker は準備時と承認時に当月の貸借合計と、判断時に固定した期待仕訳を検証します。順序・ルールID・認識目的・対象キー・全明細（科目、借貸、金額、取引先、配賦等）を照合し、欠落・余分・内容差があれば確定しません。同じ検査はコミット時にもDBで行います。NO_POSTING_REQUIRED の期待仕訳は空です。当月の保留件数を `held_in_period`、処理失敗の件数を `failed_in_period` に表示します（締めは止めません。停止条件は ADR 0006 で Phase 2 に実装）。未消込残高は繰越可能です。
-3. 返されたIDで `docker compose run --rm core review RUN_ID` を実行します。準備中は取得できません。判断件数は月末までの累計、金額は当月分です。journal と balances で明細を確認します。
-4. `docker compose run --rm core approve RUN_ID reviewer1` で承認、または `docker compose run --rm core reject RUN_ID reviewer1` で差し戻します。承認者IDは自己申告です。最初の有効な判断を採用し、受付後は review で結果を確認します。
-5. 承認時に帳簿をロックし、件数・金額・残高と仕訳CSVのハッシュを再確認します。CLOSED のときだけ期間ロック・スナップショットと判断を同時に保存します。STALE（変更あり）と REJECTED（差し戻し）は未確定で終了するので、内容を確認して再申請します。
+2. 準備（`osl_prepare_close`）と確定（`osl_confirm_close`）は DB 関数で行い、どちらも当月の貸借合計と、判断時に固定した期待仕訳を検証します。順序・ルールID・認識目的・対象キー・全明細（科目、借貸、金額、取引先、配賦等）を照合し、欠落・余分・内容差があれば確定しません。同じ検査はコミット時にもDBで行います。NO_POSTING_REQUIRED の期待仕訳は空です。当月の保留件数を `held_in_period`、処理失敗の件数を `failed_in_period` に表示します（締めは止めません。停止条件は ADR 0006 で Phase 2 に実装）。未消込残高は繰越可能です。
+3. 返されたIDで `docker compose run --rm core review RUN_ID` を実行します。準備中は取得できません。判断件数は月末までの累計、金額は当月分です。journal と balances で明細を確認します。`digest` は承認の対象全体（月末までの判断と期待仕訳、月末残高と未消込明細、当月の保留・失敗とその試行、有効な方針の版、照合結果、仕訳CSVとその出力仕様の版）のハッシュです。
+4. `docker compose run --rm core approve RUN_ID reviewer1` で承認、または `docker compose run --rm core reject RUN_ID reviewer1` で差し戻します。承認は osl_approver の接続で `osl_decide_close` を呼び、レビューのダイジェストとともに記録します。osl_app からは承認を作れません。承認者IDは自己申告で、接続したロール（`decided_by`）も記録します。同じ判断の再実行は記録を増やさず、異なる判断は拒否します。
+5. 承認を記録した後で Workflow にシグナルを送ります。Worker は `osl_confirm_close` で、帳簿をロックしてダイジェストを再計算し、承認したダイジェストと一致するときだけ期間ロック・スナップショット・仕訳CSV・結果を同時に保存します（CLOSED）。違えば STALE、差し戻しなら REJECTED を記録します。結果は Run ごとに一度だけ記録し、再呼び出しは同じ結果を返します。STALE と REJECTED は未確定で終了するので、内容を確認して再申請します。シグナルが届かなくても、Workflow は15分ごとに承認記録を確かめて確定に進みます。
 
-PENDING はDBに判断がない状態です。Workflowの期限は7日です。期限切れや障害時にも PENDING が残る場合があるため、[Temporal UI](http://127.0.0.1:8233/) で実行状態を確認してください。実行終了後は新しいRunで再申請できます。
+review の decision は、確定前は PENDING（判断なし）・APPROVED・REJECTED、確定後は記録した結果です。Workflowの期限は7日です。期限切れの後に同じ月を再申請すると、新しいレビューを作る前に、承認済みで未確定のRunを確定（変化があれば STALE）し、判断のないRunを EXPIRED にします。期限切れのRunへの承認は新しいRunに流用しません。実行状態は [Temporal UI](http://127.0.0.1:8233/) でも確認できます。
 
 - UI のポートは OSL_TEMPORAL_UI_PORT で変更できます。Temporal の gRPC は Compose 内部だけで公開します。開発サーバーは認証なしのため本番利用不可です。
 - `docker compose build app` の後に `scripts/test-temporal.sh` で、別の一時環境を使い、Worker 停止時の受付、Temporal 再起動、復旧後の件数を検証できます。
@@ -51,7 +51,7 @@ PENDING はDBに判断がない状態です。Workflowの期限は7日です。�
 
 - entity と book ごとに科目表、認識方式、ルール全体をまとめて版管理します。version は正整数、effectiveFrom は適用初日の YYYY-MM-DD です。timezone（IANA名）と currency は帳簿ごとに固定で、変更できません。同一版の同一設定は再登録可能です。変更には版と適用初日の両方を進めます。判断済み（COMPLETED）の日付や締め月に遡及する版は拒否します。FAILED や HELD は版の登録を妨げません。
 - accounts は一意な code、表示名 name、種別 type（asset / liability / equity / revenue / expense）を持ちます。数字だけのコードは引用符で囲みます。
-- recognition は認識目的ごとの重複防止方式です。purpose は会計上の不変の識別子、name は変更できる表示名です。一度使った purpose は後の版から削除できず、`status: retired` で廃止します。廃止した目的は復活できず、ルールの対象にもできません。新しい目的が、使用済みの目的（廃止済みを含む）と namespace とイベント種別を共有すると、同じ対象を二重に認識しうるため登録を止めます。内容を確認したうえで `rules apply POLICY.yaml --acknowledge 新しい目的` と指定すると登録でき、確認した重複は版と一緒に記録されます。`coverage: item` はイベントの `coverage.items`（発行元をまたいで共有する明細キー）を、`coverage: scope` は `dimensions` の全値と `source_period` の月を登録します。登録後に方式・名前空間・次元は変更できません。
+- recognition は認識目的ごとの重複防止方式です。purpose は会計上の不変の識別子、name は変更できる表示名です。一度使った purpose は後の版から削除できず、`status: retired` で廃止します。廃止した目的は復活できず、ルールの対象にもできません。ある目的がこの版で新たに扱うイベント種別を、同じ namespace の他の目的（過去の版や廃止済みを含む）が扱っていると、同じ対象を二重に認識しうるため登録を止めます。新しい目的だけでなく、既存の目的にルールを足す場合も対象です。内容を確認したうえで `rules apply POLICY.yaml --acknowledge 目的` と指定すると登録でき、確認した重複は版と一緒に記録されます。この警告は設定変更時の安全策で、namespace や識別子が異なる二重計上までは検出しません。`coverage: item` はイベントの `coverage.items`（発行元をまたいで共有する明細キー）を、`coverage: scope` は `dimensions` の全値と `source_period` の月を登録します。登録後に方式・名前空間・次元は変更できません。
 - rules は id、event、purpose、任意の conditions、outcome、postings を持ちます。条件は attributes の文字列の完全一致です。同じ event と purpose に対する条件の重複は登録できません。`outcome: NO_POSTING_REQUIRED` は reason が必須で postings を持てません。
 - postings の amount はイベントの amounts の名前、party はイベントの parties の役割です。計算式や任意コードは実行しません。金額は帳簿通貨の精度で正の値に限ります。
 - 会計日は `occurred_at` を帳簿の timezone に変換した日付です。その日に有効な最も新しい版を選びます。法人内で、その版がイベント種別を扱う帳簿だけが判断します。扱う帳簿がなければ受付を拒否します。該当ルールなし・参照金額不足・貸借不一致・必要な対象範囲の欠落は登録しません。
@@ -91,6 +91,6 @@ PENDING はDBに判断がない状態です。Workflowの期限は7日です。�
 
 ## 現段階の境界
 
-単一DBの開発用CLIです。ルール登録は即時適用で、承認者の認証・権限分離・テナント隔離は未実装です。DBには所有者権限で接続しており、所有者はトリガーを無効化できます（ロール分離は Phase 2）。入力は受信したバイト列とハッシュ、正規化済み内容を保存します。再評価は現在の評価器で行い、評価器の版が異なる判断は再現不可として報告します。
+単一DBの開発用CLIです。ルール登録は即時適用で、承認者の本人確認・職務分掌・テナント隔離は未実装です。DBのロールは osl_owner・osl_app・osl_approver に分かれ、osl_app は会計表への INSERT と締めの準備・確定関数の実行だけができます。スーパーユーザーはすべてを迂回できるため、締めの再照合は残しています。入力は受信したバイト列とハッシュ、正規化済み内容を保存します。再評価は現在の評価器で行い、評価器の版が異なる判断は再現不可として報告します。
 
 汎用コアは旧配送デモの logistics_closes、消込処理、CSV、閲覧画面とは独立しています。同じ取引の両方の結果を合算しないでください。
