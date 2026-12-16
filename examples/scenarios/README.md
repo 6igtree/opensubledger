@@ -24,6 +24,13 @@ docker compose run --rm core submit examples/scenarios/03-marketplace.jsonl
 docker compose run --rm core submit examples/scenarios/04-payment-failed.jsonl
 ```
 
+12月の重複通知は、元の配送と対象・金額を確認してから解決します。
+
+```sh
+docker compose run --rm core unresolved demo primary 2026-12
+docker compose run --rm core resolve demo primary billing notice-1001 1 duplicate-1001 dismiss 0 reviewer1 "dispatch/d1 の計上済み通知と確認"
+```
+
 ここで12月を締めます（`close demo primary 2026-12`、[手順](../../README.md#review-and-close-december)）。続けて残りを登録します。
 
 ```sh

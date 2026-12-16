@@ -12,6 +12,8 @@ import (
 // Decision is one book's judgement about one event, with the versions that
 // produced it. A NO_POSTING_REQUIRED decision has no recognitions.
 type Decision struct {
+	DateBasis      string        `json:"date_basis"`
+	DateReason     string        `json:"date_reason,omitempty"`
 	Outcome        string        `json:"outcome"`
 	PolicyVersion  int           `json:"policy_version"`
 	Evaluator      string        `json:"evaluator"`
@@ -55,7 +57,14 @@ type JournalLine struct {
 	Dimensions  map[string]string `json:"dimensions,omitempty"`
 }
 
-// AccountingDate is the book-local calendar date of the occurrence.
+func (p Policy) basis(e Event) string {
+	if p.DateBasis == "source_period_end" && e.SourcePeriod != nil {
+		return p.DateBasis
+	}
+	return "occurrence"
+}
+
+// AccountingDate uses the last instant of a half-open source period when configured.
 func (p Policy) AccountingDate(e Event) (string, error) {
 	loc, err := p.location()
 	if err != nil {
@@ -64,6 +73,13 @@ func (p Policy) AccountingDate(e Event) (string, error) {
 	t, err := parseInstant(e.OccurredAt)
 	if err != nil {
 		return "", err
+	}
+	if p.basis(e) == "source_period_end" {
+		end, err := parseInstant(e.SourcePeriod.To)
+		if err != nil {
+			return "", err
+		}
+		t = end.Add(-time.Nanosecond)
 	}
 	return t.In(loc).Format(time.DateOnly), nil
 }
@@ -80,6 +96,11 @@ func (p Policy) Evaluate(e Event) (Decision, error) {
 	if err != nil {
 		return Decision{}, err
 	}
+	return p.evaluateAt(e, date)
+}
+
+func (p Policy) evaluateAt(e Event, date string) (Decision, error) {
+	var err error
 	if p.Entity != e.Entity || p.EffectiveFrom > date {
 		return Decision{}, fmt.Errorf("policy does not cover this entity or date")
 	}
@@ -87,7 +108,7 @@ func (p Policy) Evaluate(e Event) (Decision, error) {
 		return Decision{}, fmt.Errorf("book currency is %s, event uses %s", p.Currency, e.Currency)
 	}
 	cur, _ := money.Lookup(p.Currency)
-	out := Decision{Outcome: OutcomeRecognize, PolicyVersion: p.Version, Evaluator: Evaluator, AccountingDate: date, Recognitions: []Recognition{}}
+	out := Decision{DateBasis: p.basis(e), Outcome: OutcomeRecognize, PolicyVersion: p.Version, Evaluator: Evaluator, AccountingDate: date, Recognitions: []Recognition{}}
 	settled := false
 rules:
 	for _, r := range p.Rules {

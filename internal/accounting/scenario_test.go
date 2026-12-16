@@ -73,6 +73,7 @@ func TestScenarios(t *testing.T) {
 	if r := expect("04-payment-failed.jsonl", "COMPLETED/NO_POSTING_REQUIRED")[0]; r.Decision.Reason == "" {
 		t.Fatal(r)
 	}
+	dismissAttempt(t, ctx, c, p, "billing", "notice-1001", 1)
 	must(closeForTest(ctx, c, p.Entity, p.Book, "2026-12"))
 	// 2. A month of campaign awards is recognized once as a scope in
 	// January, covering December; a rerun for the same scope is held.

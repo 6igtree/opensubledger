@@ -61,6 +61,7 @@ func TestPeriodBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	dismissTestConflict(t, ctx, c, dec)
+	dismissAttempt(t, ctx, c, p, dec.Source, dec.ID, 1)
 	must(closeForTest(ctx, c, p.Entity, p.Book, "2027-02"))
 	if err := asOwner(ctx, c, "INSERT INTO accounting_closes(entity,book,period,closed_by) VALUES($1,$2,'2027-03-01','owner')", p.Entity, p.Book); err == nil {
 		t.Fatal("closed without a snapshot")

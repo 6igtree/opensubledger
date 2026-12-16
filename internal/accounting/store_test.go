@@ -157,6 +157,7 @@ func TestBook(t *testing.T) {
 	}
 	p.Timezone = "Asia/Tokyo"
 	dismissTestConflict(t, ctx, c, e)
+	dismissAttempt(t, ctx, c, p, duplicate.Source, duplicate.ID, 1)
 	must(closeForTest(ctx, c, "demo", "primary", "2026-12"))
 	check(post(ctx, c, e))
 	if _, err := Replay(ctx, c, e.Entity, "primary", e.Source, e.ID); err != nil {

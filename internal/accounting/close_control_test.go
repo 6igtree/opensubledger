@@ -32,13 +32,6 @@ func TestCloseControl(t *testing.T) {
 	service := paymentExample(t, "service")
 	_, err := post(ctx, c, service[0])
 	must(err)
-	// A deposit the book cannot decide stays FAILED in the month.
-	_, err = Submit(ctx, c, []byte(`{"schema":"opensubledger.accounting-event.v1","entity":"services","source":"bank","id":"stray",
-"type":"bank.deposit_confirmed","occurred_at":"2026-12-20T10:00:00+09:00","currency":"JPY","amounts":{"gross":{"value":"100"},"net":{"value":"100"},"fee":{"value":"0"}},
-"parties":[{"role":"processor","id":"psp:1"}],"coverage":{"items":["deposit:stray"]},
-"allocations":[{"item":"capture:unknown","purpose":"capture","amount":"100"}],"transaction_id":"order:42"}`))
-	must(err)
-
 	for _, sql := range []string{
 		"INSERT INTO accounting_closes(entity,book,period,closed_by) VALUES('services','primary','2026-12-01','app')",
 		"INSERT INTO accounting_snapshots VALUES('services','primary','2026-12-01','{}','',1)",
@@ -114,8 +107,19 @@ func TestCloseControl(t *testing.T) {
 	// ... another attempt of the failed event, with the same counts ...
 	b := run("b")
 	decide(b)
+	// A deposit the book cannot decide stays FAILED in the month.
+	_, err = Submit(ctx, c, []byte(`{"schema":"opensubledger.accounting-event.v1","entity":"services","source":"bank","id":"stray",
+"type":"bank.deposit_confirmed","occurred_at":"2026-12-20T10:00:00+09:00","currency":"JPY","amounts":{"gross":{"value":"100"},"net":{"value":"100"},"fee":{"value":"0"}},
+"parties":[{"role":"processor","id":"psp:1"}],"coverage":{"items":["deposit:stray"]},
+"allocations":[{"item":"capture:unknown","purpose":"capture","amount":"100"}],"transaction_id":"order:42"}`))
+	must(err)
+
+	if _, err := (Request{p.Entity, p.Book, "2026-12", "blocked"}).Prepare(ctx, c); !errors.Is(err, ErrUnresolved) {
+		t.Fatal(err)
+	}
 	_, err = Retry(ctx, c, p.Entity, p.Book, "bank", "stray", "stray-again", 0)
 	must(err)
+	dismissAttempt(t, ctx, c, p, "bank", "stray", 2)
 	confirm(b, "STALE")
 	before, _ := LoadReview(ctx, c, b.RunID)
 	cr := run("c")

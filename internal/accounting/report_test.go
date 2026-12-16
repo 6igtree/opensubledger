@@ -70,6 +70,7 @@ func TestMonthEnd(t *testing.T) {
 	if s, err := post(ctx, c, early); err != nil || only(t, s).Status != StatusFailed {
 		t.Fatal("allocated before recognition", s, err)
 	}
+	dismissAttempt(t, ctx, c, p, early.Source, early.ID, 1)
 	closeMonth("2026-12")
 	dec := report("2026-12")
 	if !dec.Closed || len(dec.Items) != 2 || dec.Items[0].Remaining != "20000" || dec.Items[1].Remaining != "15000" {
@@ -126,6 +127,14 @@ func TestMonthEnd(t *testing.T) {
 	}
 	var before bytes.Buffer
 	must(JournalCSV(ctx, c, p.Entity, p.Book, "2027-01", &before))
+	failed, err := Held(ctx, c, p.Entity, p.Book, "2027-01")
+	must(err)
+	if len(failed) != 4 {
+		t.Fatal(failed)
+	}
+	for _, s := range failed {
+		dismissAttempt(t, ctx, c, p, s.Event.Source, s.Event.ID, 1)
+	}
 	closeMonth("2027-01")
 	if _, err := c.Exec(ctx, "DELETE FROM accounting_snapshots"); err == nil {
 		t.Fatal("deleted immutable snapshots")

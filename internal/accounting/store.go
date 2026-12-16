@@ -289,25 +289,28 @@ type Submission struct {
 // BookResult is a book's latest processing attempt for the event, with the
 // earlier attempts it replaced.
 type BookResult struct {
-	Book           string    `json:"book"`
-	Status         string    `json:"status"`
-	Attempt        int       `json:"attempt"`
-	AccountingDate string    `json:"accounting_date"`
-	PolicyVersion  int       `json:"policy_version"`
-	Hold           *Hold     `json:"hold,omitempty"`
-	Failure        *Failure  `json:"failure,omitempty"`
-	Decision       *Decision `json:"decision,omitempty"`
-	Earlier        []Attempt `json:"earlier_attempts,omitempty"`
+	Resolutions    []json.RawMessage `json:"resolutions,omitempty"`
+	Book           string            `json:"book"`
+	Status         string            `json:"status"`
+	Attempt        int               `json:"attempt"`
+	AccountingDate string            `json:"accounting_date"`
+	PolicyVersion  int               `json:"policy_version"`
+	Hold           *Hold             `json:"hold,omitempty"`
+	Failure        *Failure          `json:"failure,omitempty"`
+	Decision       *Decision         `json:"decision,omitempty"`
+	Earlier        []Attempt         `json:"earlier_attempts,omitempty"`
 }
 
 // Attempt is a superseded processing attempt, kept for audit.
 type Attempt struct {
-	Attempt       int       `json:"attempt"`
-	Status        string    `json:"status"`
-	PolicyVersion int       `json:"policy_version"`
-	Failure       *Failure  `json:"failure,omitempty"`
-	OperationID   string    `json:"operation_id,omitempty"`
-	ProcessedAt   time.Time `json:"processed_at"`
+	AccountingDate string    `json:"accounting_date"`
+	Hold           *Hold     `json:"hold,omitempty"`
+	Attempt        int       `json:"attempt"`
+	Status         string    `json:"status"`
+	PolicyVersion  int       `json:"policy_version"`
+	Failure        *Failure  `json:"failure,omitempty"`
+	OperationID    string    `json:"operation_id,omitempty"`
+	ProcessedAt    time.Time `json:"processed_at"`
 }
 
 // Failure records why one book could not decide. Other books are unaffected.
@@ -364,13 +367,20 @@ func load(ctx context.Context, tx pgx.Tx, entity, source, id string) (Submission
 // current-state view or the attempt table, narrowed by extra conditions.
 func bookResults(ctx context.Context, tx pgx.Tx, from, where string, args ...any) ([]BookResult, error) {
 	rows, err := tx.Query(ctx, `SELECT p.book,p.status,p.attempt,to_char(p.accounting_date,'YYYY-MM-DD'),p.policy_version,p.hold,p.failure,
+ CASE WHEN a.posting_date IS NOT NULL THEN 'approved' WHEN policy.definition->>'dateBasis'='source_period_end'
+ AND event.payload->'source_period' IS NOT NULL THEN 'source_period_end' ELSE 'occurrence' END,coalesce(a.reason,''),
+ (SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.approved_at),'[]') FROM event_resolutions x
+ WHERE (x.entity,x.book,x.source,x.event_id)=(p.entity,p.book,p.source,p.event_id)),
  d.outcome,coalesce(d.policy_version,0),coalesce(d.evaluator,''),coalesce(d.rule_id,''),coalesce(d.reason,''),
  (SELECT coalesce(jsonb_agg(osl_recognition_json(r.id) ORDER BY r.ordinal),'[]') FROM accounting_recognitions r
   WHERE d.outcome IS NOT NULL AND (r.entity,r.book,r.source,r.event_id)=(p.entity,p.book,p.source,p.event_id)),
  (SELECT coalesce(jsonb_agg(jsonb_strip_nulls(jsonb_build_object('attempt',x.attempt,'status',x.status,'policy_version',x.policy_version,
-   'failure',x.failure,'operation_id',x.operation_id,'processed_at',x.processed_at)) ORDER BY x.attempt),'[]')
+   'accounting_date',x.accounting_date,'hold',x.hold,'failure',x.failure,'operation_id',x.operation_id,'processed_at',x.processed_at)) ORDER BY x.attempt),'[]')
   FROM event_processing x WHERE (x.entity,x.source,x.event_id,x.book)=(p.entity,p.source,p.event_id,p.book) AND x.attempt<p.attempt)
- FROM `+from+` LEFT JOIN accounting_decisions d ON (d.entity,d.book,d.source,d.event_id,d.attempt)=(p.entity,p.book,p.source,p.event_id,p.attempt)
+ FROM `+from+` JOIN accounting_events event ON (event.entity,event.source,event.event_id)=(p.entity,p.source,p.event_id)
+ JOIN accounting_policies policy ON (policy.entity,policy.book,policy.version)=(p.entity,p.book,p.policy_version)
+ LEFT JOIN event_resolutions a ON (a.entity,a.operation_id)=(p.entity,p.operation_id)
+ LEFT JOIN accounting_decisions d ON (d.entity,d.book,d.source,d.event_id,d.attempt)=(p.entity,p.book,p.source,p.event_id,p.attempt)
  WHERE p.entity=$1 AND p.source=$2 AND p.event_id=$3 `+where+` ORDER BY p.book`, args...)
 	if err != nil {
 		return nil, err
@@ -380,7 +390,7 @@ func bookResults(ctx context.Context, tx pgx.Tx, from, where string, args ...any
 		var outcome *string
 		var d Decision
 		err := row.Scan(&b.Book, &b.Status, &b.Attempt, &b.AccountingDate, &b.PolicyVersion, &b.Hold, &b.Failure,
-			&outcome, &d.PolicyVersion, &d.Evaluator, &d.Rule, &d.Reason, &d.Recognitions, &b.Earlier)
+			&d.DateBasis, &d.DateReason, &b.Resolutions, &outcome, &d.PolicyVersion, &d.Evaluator, &d.Rule, &d.Reason, &d.Recognitions, &b.Earlier)
 		if outcome != nil {
 			d.Outcome, d.AccountingDate = *outcome, b.AccountingDate
 			b.Decision = &d
@@ -655,7 +665,7 @@ func decide(ctx context.Context, tx pgx.Tx, bk string, p Policy, date string, e 
 	if closed != nil && date[:7] <= *closed {
 		return a.insert(ctx, tx, e, StatusHeld, &Hold{Reason: HoldClosedPeriod, ClosedThrough: *closed}, nil)
 	}
-	d, err := p.Evaluate(e)
+	d, err := p.evaluateAt(e, date)
 	if err != nil {
 		return a.insert(ctx, tx, e, StatusFailed, nil, &Failure{Stage: "evaluate", Message: err.Error()})
 	}
@@ -833,7 +843,17 @@ func Retry(ctx context.Context, db DB, entity, bk, source, id, op string, versio
 			if err != nil {
 				return err
 			}
-			if status != StatusFailed {
+			var approvedDate string
+			if status == StatusHeld {
+				err = tx.QueryRow(ctx, `SELECT to_char(posting_date,'YYYY-MM-DD') FROM event_resolutions
+ WHERE (entity,book,source,event_id,attempt,operation_id,version)=($1,$2,$3,$4,$5,$6,$7)`, entity, bk, source, id, number, op, version).Scan(&approvedDate)
+				if errors.Is(err, pgx.ErrNoRows) {
+					return ErrNotRetryable
+				}
+				if err != nil {
+					return err
+				}
+			} else if status != StatusFailed {
 				return ErrNotRetryable
 			}
 			books, err := loadBooks(ctx, tx, entity)
@@ -842,6 +862,17 @@ func Retry(ctx context.Context, db DB, entity, bk, source, id, op string, versio
 			}
 			i := slices.IndexFunc(books, func(b book) bool { return b.name == bk })
 			p, date, ok, err := books[i].effective(e)
+			if approvedDate != "" {
+				date = approvedDate
+				ok = false
+				for _, candidate := range books[i].policies {
+					if candidate.EffectiveFrom <= date {
+						p = candidate
+						ok = p.handles(e.Type)
+						break
+					}
+				}
+			}
 			if err != nil {
 				return err
 			}
@@ -887,7 +918,11 @@ func Replay(ctx context.Context, db DB, entity, bk, source, id string) (Decision
 	if err != nil {
 		return Decision{}, err
 	}
-	got, err := p.Evaluate(s.Event)
+	got, err := p.evaluateAt(s.Event, b.AccountingDate)
+	if b.Decision.DateBasis == "approved" {
+		got.DateBasis = "approved"
+		got.DateReason = b.Decision.DateReason
+	}
 	if err != nil {
 		return Decision{}, err
 	}

@@ -168,22 +168,14 @@ func TestEventInstantAtMonthEnd(t *testing.T) {
 		t.Fatal("the conflict of a December journal does not block December")
 	}
 
-	// Should a book record an accounting date before the occurrence (as
-	// tz data that differs between the application and the database would),
-	// the conflict blocks from that month, not the occurrence's.
+	// A writer cannot choose an earlier date without an approval.
 	err = pgx.BeginFunc(ctx, c, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, factSQL("services", "direct", "late", "service.completed", "2027-01-02T10:00:00+09:00")+`;
 INSERT INTO event_processing(entity,source,event_id,book,attempt,status,hold,accounting_date,policy_version)
  VALUES('services','direct','late','primary',1,'HELD','{"reason":"test"}','2026-12-31',1)`)
 		return err
 	})
-	must(err)
-	late := paymentExample(t, "service")[0]
-	late.Source, late.ID, late.OccurredAt = "direct", "late", "2027-01-02T10:00:00+09:00"
-	if _, err = post(ctx, c, late); !errors.Is(err, ErrConflictingEvent) {
+	if err == nil || !strings.Contains(err.Error(), "incorrect accounting date") {
 		t.Fatal(err)
-	}
-	if !inScope("late", "2026-12") {
-		t.Fatal("the conflict ignores the accounting date the book recorded")
 	}
 }

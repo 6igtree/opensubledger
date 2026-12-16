@@ -104,12 +104,29 @@ docker compose run --rm core withdraw-reinstatement series_demo restore DIGEST r
 
 却下・失効・取り下げの後に改めて申請する場合は新しい操作IDを使います。
 
+## 遅延と未解決案件
+
+帳簿の YAML の `dateBasis` は既定で `occurrence`（帳簿の現地発生日）です。`source_period_end` では対象期間の終了日時を含めず、その直前の日付を使います。期間のないイベントは発生日を使います。方針版を選ぶ前に会計日を一意に決めるため、同じ帳簿では基準を固定します。
+
+[シナリオ例](../examples/scenarios)の12月締め後、12月28日発生の配送 d2 を1月10日付で計上する例です。承認者は原本・保留理由・対象日・方針版を確認して resolve を実行し、アプリ側が同じ操作IDと版で retry します。
+
+```sh
+docker compose run --rm core unresolved demo primary 2027-01
+docker compose run --rm core resolve demo primary dispatch d2 1 late-d2 2027-01-10 1 reviewer1 "締め後に届いた配送を1月に計上"
+docker compose run --rm core retry demo primary dispatch d2 late-d2 1
+docker compose run --rm core show demo dispatch d2
+```
+
+resolve の引数は法人、帳簿、発行元、イベントID、現在の試行番号、操作ID、会計日、方針版、承認者、理由です。接続は OPENSUBLEDGER_APPROVER_URL を使い、承認者名は自己申告です。承認後も計上完了まで締めは止まります。適用版が変われば新しい操作IDで再承認してください。原本、保留時の会計日、承認理由・接続者と確定した判断は show で追跡できます。
+
+誤送信等で計上しない場合は日付と版に `dismiss 0` を指定します。元の試行は保持されます。認識範囲の重複では単一の既存イベントと対象・金額・取引先等を照合し、部分重複や金額の差異は却下できません。未解決のまま再締めが必要な案件も締めを止めます。unresolved は対象月以前のイベントを返します。隔離案件と再認識申請は別途確認してください。
+
 ## 月次締めと Temporal
 
 CLIとWorkerは同じ版を使います。正式リリース前はDBの移行を提供しないため、スキーマが変わったら開発用DBを作り直してください（`docker compose down -v`）。締めの申請と判断には TEMPORAL_ADDRESS が必要です。
 
 1. `close demo primary 2026-12` は受付後すぐに run_id を返します。同じ月の実行中の申請は同じRunに合流します。締め済みなら新しいレビューは作りません。確定状況は balances の closed で確認できます。
-2. 準備（`osl_prepare_close`）と確定（`osl_confirm_close`）は DB 関数で行い、どちらも当月の貸借合計と、判断時に固定した期待仕訳を検証します。順序・ルールID・認識目的・対象キー・全明細（科目、借貸、金額、取引先、配賦等）を照合し、欠落・余分・内容差があれば確定しません。同じ検査はコミット時にもDBで行います。NO_POSTING_REQUIRED の期待仕訳は空です。当月の保留件数を `held_in_period`、処理失敗の件数を `failed_in_period` に表示します（締めは止めません。停止条件は ADR 0006 で Phase 2 に実装）。未消込残高は繰越可能です。
+2. 準備（`osl_prepare_close`）と確定（`osl_confirm_close`）は DB 関数で行い、どちらも当月の貸借合計と、判断時に固定した期待仕訳を検証します。順序・ルールID・認識目的・対象キー・全明細（科目、借貸、金額、取引先、配賦等）を照合し、欠落・余分・内容差があれば確定しません。同じ検査はコミット時にもDBで行います。NO_POSTING_REQUIRED の期待仕訳は空です。対象月以前の未解決の保留・失敗があれば締めを止めます。未消込残高は繰越可能です。
 3. 返されたIDで `docker compose run --rm core review RUN_ID` を実行します。準備中は取得できません。判断件数は月末までの累計、金額は当月分です。journal と balances で明細を確認します。`digest` は承認の対象全体（月末までの判断と期待仕訳、月末残高と未消込明細、当月の保留・失敗とその試行、有効な方針の版、照合結果、仕訳CSVとその出力仕様の版）のハッシュです。
 4. `docker compose run --rm core approve RUN_ID reviewer1` で承認、または `docker compose run --rm core reject RUN_ID reviewer1` で差し戻します。承認は osl_approver の接続で `osl_decide_close` を呼び、レビューのダイジェストとともに記録します。osl_app からは承認を作れません。承認者IDは自己申告で、接続したロール（`decided_by`）も記録します。同じ判断の再実行は記録を増やさず、異なる判断は拒否します。
 5. 承認を記録した後で Workflow にシグナルを送ります。Worker は `osl_confirm_close` で、帳簿をロックしてダイジェストを再計算し、承認したダイジェストと一致するときだけ期間ロック・スナップショット・仕訳CSV・結果を同時に保存します（CLOSED）。違えば STALE、差し戻しなら REJECTED を記録します。結果は Run ごとに一度だけ記録し、再呼び出しは同じ結果を返します。STALE と REJECTED は未確定で終了するので、内容を確認して再申請します。シグナルが届かなくても、Workflow は15分ごとに承認記録を確かめて確定に進みます。
@@ -139,14 +156,14 @@ review の decision は、確定前は PENDING（判断なし）・APPROVED・RE
 | HELD | 人の確認が必要。`hold.reason` が CLOSED_PERIOD（最新の締め月以前に発生）か COVERAGE_CONFLICT（同じ目的・対象キーが認識済み。`conflicts` に既存の認識元） |
 | FAILED | その帳簿の方針・マスタ・DB の検査で判断を記録できなかった。`failure` に段階（evaluate・record）と理由、`policy_version` に試した版。他の帳簿の結果は確定する |
 
-保留と失敗は判断を作らず、対象キーも消費しません。部分重複でもイベント全体を保留します。スキーマ違反など全帳簿に共通の誤りは受付全体を拒否し、何も保存しません。バッチ内で拒否が一つでもあれば、保留や失敗の記録も含めてロールバックします。`held ENTITY BOOK YYYY-MM` は帳簿の会計日で絞り、保留と失敗のイベント、受信日時、理由を返します。保留の承認・解決・訂正は Phase 2 です。
+保留と失敗は判断を作らず、対象キーも消費しません。部分重複でもイベント全体を保留します。スキーマ違反など全帳簿に共通の誤りは受付全体を拒否し、何も保存しません。バッチ内で拒否が一つでもあれば、保留や失敗の記録も含めてロールバックします。`held ENTITY BOOK YYYY-MM` は帳簿の会計日で絞り、保留と失敗のイベント、受信日時、理由を返します。解決済みの履歴も含みます。
 
 失敗の原因（方針・取引先マスタ・消込先の未着など）を直したら、`retry ENTITY BOOK SOURCE EVENT_ID OPERATION_ID [POLICY_VERSION]` でその帳簿だけを再処理します。
 
 - 処理記録は試行番号付きで追記され、`show` の `earlier_attempts` に過去の試行が残ります。
 - 操作の入力は OPERATION_ID・帳簿・イベント・POLICY_VERSION の組です。同じ入力の再実行は、その操作が作った試行を記録どおりに返します（`replayed: true`）。後から別の再試行で状態が進んでいても変わりません。最新の状態は `show` で確認します。
 - 同じ OPERATION_ID で入力が違う要求は拒否します。拒否された要求は何も記録しないので、そのIDは未使用のままです。
-- 再処理できるのは最新の試行が FAILED の帳簿だけです。確定済みの判断は変わりません。
+- 通常の再処理は最新の試行が未解決の FAILED の帳簿に限ります。承認済みの遅延計上は下記の操作IDと版を使います。確定済みの判断は変わりません。
 - 会計日に有効な版が失敗時と異なる場合は、POLICY_VERSION にその版を指定しない限り拒否します。
 
 初回は指定月より前に判断があると締められません。初回確定後は取引のない月も含め、翌月から順に締めます。

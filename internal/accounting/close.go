@@ -10,6 +10,7 @@ import (
 )
 
 var (
+	ErrUnresolved           = errors.New("unresolved events through close month")
 	ErrPendingReinstatement = errors.New("resolve pending reinstatements before closing")
 	ErrQuarantine           = errors.New("unresolved conflicting events: inspect quarantine before closing")
 	ErrReconcile            = errors.New("journal coverage or balance mismatch")
@@ -54,6 +55,8 @@ func closeError(err error) error {
 		return ErrReconcile
 	case pg.Code == "OSL03":
 		return ErrDigest
+	case pg.Code == "OSL10":
+		return ErrUnresolved
 	case pg.Code == "OSL08":
 		return ErrPendingReinstatement
 	case pg.Code == "OSL05":

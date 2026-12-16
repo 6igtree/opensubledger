@@ -62,6 +62,7 @@ func TestPartyLedger(t *testing.T) {
 	if err != nil || retried.Result.Status != StatusCompleted || len(retried.Result.Earlier) != 2 {
 		t.Fatal(retried, err)
 	}
+	dismissAttempt(t, ctx, c, p, delivery.Source, "wrong-role", 1)
 	must(closeForTest(ctx, c, p.Entity, p.Book, "2026-12"))
 	for _, file := range []string{"receipt.json", "payment.json"} {
 		e, err := DecodeEvent(itemFile(t, file))
