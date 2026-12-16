@@ -10,6 +10,7 @@ import (
 )
 
 var (
+	ErrQuarantine  = errors.New("unresolved conflicting events: inspect quarantine before closing")
 	ErrReconcile   = errors.New("journal coverage or balance mismatch")
 	ErrPeriodOrder = errors.New("close months in sequence from the first activity, check for gaps in existing closes")
 	ErrDigest      = errors.New("the digest differs from the stored review")
@@ -51,6 +52,8 @@ func closeError(err error) error {
 		return ErrReconcile
 	case pg.Code == "OSL03":
 		return ErrDigest
+	case pg.Code == "OSL05":
+		return ErrQuarantine
 	case pg.Code == "OSL04":
 		return ErrDecided
 	}

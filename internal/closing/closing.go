@@ -90,6 +90,8 @@ func (a Activities) withDB(ctx context.Context, fn func(*pgx.Conn) error) error 
 	defer c.Close(ctx)
 	err = fn(c)
 	switch {
+	case errors.Is(err, accounting.ErrQuarantine):
+		return temporal.NewNonRetryableApplicationError(err.Error(), "UnresolvedConflicts", nil)
 	case errors.Is(err, pgx.ErrNoRows), errors.Is(err, accounting.ErrReconcile), errors.Is(err, accounting.ErrPeriodOrder):
 		return temporal.NewNonRetryableApplicationError("book or review missing, or reconciliation failed", "InvalidClose", nil)
 	case err != nil:

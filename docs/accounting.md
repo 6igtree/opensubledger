@@ -32,6 +32,23 @@ docker compose run --rm -v "$HOME/accounting:/config:ro" core submit /config/eve
 
 Go 1.26 以上の環境では `docker compose run --rm core` の部分を `go run ./cmd/opensubledger` に置き換えられます。validate と preview は Go 単体で動きます。DBを使う処理は、ロールごとの接続先を環境変数で指定します。`init` は OPENSUBLEDGER_ADMIN_URL（ロールを作成でき osl_owner になれる管理者）、`approve`・`reject` は OPENSUBLEDGER_APPROVER_URL（osl_approver）、その他は OPENSUBLEDGER_DATABASE_URL（osl_app）です。`init` は osl_owner・osl_app・osl_approver がなければログインなしで作成し、スキーマのすべてのオブジェクトを osl_owner の所有にします。ログインの付与は環境ごとに行います。Compose は [scripts/postgres-roles.sql](../scripts/postgres-roles.sql) で開発用のログインを作ります。
 
+## 登録済みイベントと内容が異なる再送
+
+例として demo 法人の dispatch が e1 の運賃を20,000円から23,000円に変え、同じIDで再送した場合、submit はエラーになります。登録済みの原本・仕訳は残り、再送分は別表に保存されます。混在バッチでは衝突した内容だけを隔離し、他の新規イベントも登録しません。衝突を除いた入力を再送してください。
+
+1. `docker compose run --rm core quarantine demo primary 2026-12` で、対象月末までの原本と再送、両者の原文ハッシュ、受信時刻、却下履歴を確認します。原本と再送の早い方の発生日時を帳簿のタイムゾーンで判定します。過去月も含め、同じ法人の全帳簿で影響を検査します。
+2. 上流と照合し、**再送が誤りだと確認できた場合のみ**、承認者が下記の DIGEST を該当行の `digest` に置き換えて実行します。原文ハッシュとは別の値です。
+
+   ```sh
+   docker compose run --rm core dismiss-conflict demo dispatch e1 DIGEST reviewer1 "発行元の確定運賃20,000円を確認"
+   ```
+
+3. 却下は法人共通で、確認した内容だけに適用されます。同じ内容の再送は引き続き拒否し、同一の隔離案件を再作成しません。別の変更内容には個別の確認が必要です。原本自体が誤っている場合は未解決のまま調査してください。却下コマンドは原本を置換せず、訂正仕訳も生成しません。
+
+未解決の案件があれば締め準備を拒否します。審査中に隔離・却下が発生した場合も、承認した内容から変わるため確定時に STALE となります。既存の確定月は変更しません。別IDによる認識範囲の重複（COVERAGE_CONFLICT）は従来どおり帳簿別の HELD です。
+
+対象はスキーマ検証に成功した入力と登録済み原本との衝突です。初回バッチ内だけで同じキーの内容が競合した場合は、どちらも原本に選ばずバッチ全体をロールバックします。開発用DBの既存スキーマは init で更新されないため、新規DBで検証してください。
+
 ## 月次締めと Temporal
 
 CLIとWorkerは同じ版を使います。正式リリース前はDBの移行を提供しないため、スキーマが変わったら開発用DBを作り直してください（`docker compose down -v`）。締めの申請と判断には TEMPORAL_ADDRESS が必要です。
@@ -55,7 +72,7 @@ review の decision は、確定前は PENDING（判断なし）・APPROVED・RE
 - rules は id、event、purpose、任意の conditions、outcome、postings を持ちます。条件は attributes の文字列の完全一致です。同じ event と purpose に対する条件の重複は登録できません。`outcome: NO_POSTING_REQUIRED` は reason が必須で postings を持てません。
 - postings の amount はイベントの amounts の名前、party はイベントの parties の役割です。計算式や任意コードは実行しません。金額は帳簿通貨の精度で正の値に限ります。
 - 会計日は `occurred_at` を帳簿の timezone に変換した日付です。その日に有効な最も新しい版を選びます。法人内で、その版がイベント種別を扱う帳簿だけが判断します。扱う帳簿がなければ受付を拒否します。該当ルールなし・参照金額不足・貸借不一致・必要な対象範囲の欠落は登録しません。
-- 受信キーは法人・source・id です。再送には保存済みの結果を返し、同じキーで内容が変わった場合は拒否します。
+- 受信キーは法人・source・id です。再送には保存済みの結果を返し、登録済みのキーで内容が変わった場合は隔離し、バッチを拒否します。
 
 ## 処理状態と保留
 

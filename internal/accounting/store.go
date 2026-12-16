@@ -417,6 +417,8 @@ func SplitEvents(data []byte) ([]json.RawMessage, error) {
 // Submit receives a small batch of one entity atomically. Retries return the
 // stored outcome. Explicit allocation targets within the batch, not source
 // timestamps or transaction IDs, decide the processing order.
+// ErrConflictingEvent rejects the entire batch. Conflicts with previously
+// committed facts are durably quarantined before returning the error.
 func Submit(ctx context.Context, db DB, raws ...json.RawMessage) ([]Submission, error) {
 	if len(raws) == 0 {
 		return nil, errors.New("no events")
@@ -435,6 +437,7 @@ func Submit(ctx context.Context, db DB, raws ...json.RawMessage) ([]Submission, 
 	}
 	entity := events[0].Entity
 	results := make([]Submission, len(events))
+	var quarantined bool
 	err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
 		var known bool
 		if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM accounting_entities WHERE entity=$1)", entity).Scan(&known); err != nil {
@@ -444,6 +447,11 @@ func Submit(ctx context.Context, db DB, raws ...json.RawMessage) ([]Submission, 
 			return fmt.Errorf("unknown entity %q: apply a policy first", entity)
 		}
 		if _, err := tx.Exec(ctx, "SELECT osl_lock_entity($1)", entity); err != nil {
+			return err
+		}
+		var err error
+		quarantined, err = quarantineConflicts(ctx, tx, events, raws)
+		if err != nil || quarantined {
 			return err
 		}
 		books, err := loadBooks(ctx, tx, entity)
@@ -483,6 +491,9 @@ func Submit(ctx context.Context, db DB, raws ...json.RawMessage) ([]Submission, 
 	})
 	if err != nil {
 		return nil, err
+	}
+	if quarantined {
+		return nil, fmt.Errorf("%w: batch rejected, inspect quarantine for entity %s", ErrConflictingEvent, entity)
 	}
 	return results, nil
 }

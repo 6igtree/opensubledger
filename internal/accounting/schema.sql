@@ -62,6 +62,60 @@ CREATE TABLE accounting_events (
  PRIMARY KEY (entity,source,event_id)
 );
 CREATE INDEX accounting_events_transaction_idx ON accounting_events(entity,transaction_id) WHERE transaction_id IS NOT NULL;
+-- Conflicting resubmissions never replace facts or enter book processing.
+CREATE TABLE event_quarantine (
+ entity text NOT NULL, source text NOT NULL, event_id text NOT NULL,
+ digest text NOT NULL, occurred_at timestamptz NOT NULL,
+ payload jsonb NOT NULL, raw bytea NOT NULL, raw_digest text NOT NULL,
+ received_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ PRIMARY KEY(entity,source,event_id,digest),
+ FOREIGN KEY(entity,source,event_id) REFERENCES accounting_events
+);
+CREATE TABLE quarantine_dismissals (
+ entity text NOT NULL, source text NOT NULL, event_id text NOT NULL, digest text NOT NULL,
+ reviewer text NOT NULL CHECK (btrim(reviewer)<>''), reason text NOT NULL CHECK (btrim(reason)<>''),
+ decided_by text NOT NULL, decided_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ PRIMARY KEY(entity,source,event_id,digest),
+ FOREIGN KEY(entity,source,event_id,digest) REFERENCES event_quarantine
+);
+
+CREATE FUNCTION osl_lock_quarantine() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ PERFORM osl_lock_entity(NEW.entity);
+ RETURN NEW;
+END $$;
+CREATE TRIGGER lock_quarantine BEFORE INSERT ON event_quarantine
+ FOR EACH ROW EXECUTE FUNCTION osl_lock_quarantine();
+
+-- Use the earlier occurrence in each book's timezone. A changed timestamp
+-- cannot move a conflict out of a month about to close.
+CREATE FUNCTION osl_quarantine_scope(ent text,bk text,period date)
+ RETURNS TABLE(entity text,source text,event_id text,digest text) LANGUAGE sql STABLE AS $$
+ SELECT q.entity,q.source,q.event_id,q.digest
+ FROM event_quarantine q JOIN accounting_events e USING(entity,source,event_id)
+ JOIN accounting_books b ON b.entity=q.entity AND b.book=bk
+ WHERE q.entity=ent AND (least(e.occurred_at,q.occurred_at) AT TIME ZONE b.timezone)<period+interval '1 month'
+$$;
+
+CREATE FUNCTION osl_dismiss_conflict(ent text,src text,eid text,reviewed text,who text,why text)
+ RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$
+DECLARE prior quarantine_dismissals;
+BEGIN
+ PERFORM osl_lock_entity(ent);
+ PERFORM FROM event_quarantine q WHERE (q.entity,q.source,q.event_id,q.digest)=(ent,src,eid,reviewed);
+ IF NOT FOUND THEN RAISE EXCEPTION 'unknown conflict' USING ERRCODE='P0002'; END IF;
+ SELECT * INTO prior FROM quarantine_dismissals d WHERE (d.entity,d.source,d.event_id,d.digest)=(ent,src,eid,reviewed);
+ IF FOUND THEN
+  IF (prior.reviewer,prior.reason,prior.decided_by) IS DISTINCT FROM (who,why,session_user::text) THEN
+   RAISE EXCEPTION 'conflict already dismissed' USING ERRCODE='OSL06';
+  END IF;
+ ELSE
+  INSERT INTO quarantine_dismissals(entity,source,event_id,digest,reviewer,reason,decided_by)
+   VALUES(ent,src,eid,reviewed,who,why,session_user);
+ END IF;
+ RETURN 'DISMISSED';
+END $$;
+
 CREATE TABLE event_references (
  entity text NOT NULL, source text NOT NULL, event_id text NOT NULL, ordinal integer NOT NULL,
  relation text NOT NULL, ref_type text NOT NULL, ref_source text, ref_id text NOT NULL, ref_digest text,
@@ -221,7 +275,7 @@ DO $$
 DECLARE t text;
 BEGIN
  FOREACH t IN ARRAY ARRAY['currencies','accounting_entities','accounting_books','accounting_policies',
-  'accounting_events','event_references','event_processing','accounting_closes','accounting_decisions',
+  'event_quarantine','quarantine_dismissals','accounting_events','event_references','event_processing','accounting_closes','accounting_decisions',
   'accounting_recognitions','recognition_coverage','journal_entries','journal_lines','allocations',
   'accounting_snapshots','close_reviews','close_approvals','close_results','counterparties','counterparty_roles','counterparty_refs'] LOOP
   EXECUTE format('CREATE TRIGGER immutable BEFORE UPDATE OR DELETE ON %I FOR EACH ROW EXECUTE FUNCTION osl_immutable()', t);
@@ -544,7 +598,7 @@ CREATE FUNCTION osl_close_material(ent text, bk text, period date,
 LANGUAGE plpgsql STABLE AS $$
 DECLARE
  next date := (period+interval '1 month')::date;
- decisions jsonb; unresolved jsonb; policies jsonb; mismatch boolean;
+ conflicts jsonb; blocked boolean; decisions jsonb; unresolved jsonb; policies jsonb; mismatch boolean;
  n bigint; no_posting bigint; held bigint; failed bigint; cur text; debit numeric; credit numeric;
 BEGIN
  in_order := osl_can_close(ent,bk,period);
@@ -565,13 +619,18 @@ BEGIN
  INTO cur,debit,credit
  FROM accounting_books b LEFT JOIN osl_lines l ON (l.entity,l.book)=(b.entity,b.book) AND l.accounting_date>=period AND l.accounting_date<next
  WHERE b.entity=ent AND b.book=bk GROUP BY b.currency;
- reconciled := NOT mismatch AND debit=credit;
+ SELECT coalesce(bool_or(d.digest IS NULL),false),
+  coalesce(jsonb_agg(jsonb_build_array(q.source,q.event_id,q.digest,d.reviewer,d.reason,d.decided_by,d.decided_at AT TIME ZONE 'UTC')
+    ORDER BY q.source COLLATE "C",q.event_id COLLATE "C",q.digest COLLATE "C"),'[]')
+ INTO blocked,conflicts FROM osl_quarantine_scope(ent,bk,period) q
+ LEFT JOIN quarantine_dismissals d USING(entity,source,event_id,digest);
+ reconciled := NOT mismatch AND debit=credit AND NOT blocked;
  report := osl_month_report(ent,bk,period);
  journal_csv := osl_journal_csv(ent,bk,period);
- summary := jsonb_build_object('decisions_to_date',n,'no_posting_to_date',no_posting,'held_in_period',held,'failed_in_period',failed,
+ summary := jsonb_build_object('blocked_by_quarantine',blocked,'decisions_to_date',n,'no_posting_to_date',no_posting,'held_in_period',held,'failed_in_period',failed,
   'currency',cur,'debit',osl_amount(debit,cur),'credit',osl_amount(credit,cur),'open_items',jsonb_array_length(report->'open_items'));
  summary := summary||jsonb_build_object('digest',encode(sha256(convert_to(jsonb_build_array(summary,in_order,reconciled,
-  decisions,unresolved,policies,report,osl_csv_format())::text,'UTF8')||journal_csv),'hex'));
+  decisions,unresolved,conflicts,policies,report,osl_csv_format())::text,'UTF8')||journal_csv),'hex'));
 END $$;
 
 -- Prepares a close run under the entity lock and returns whether the month
@@ -605,6 +664,9 @@ BEGIN
  m := osl_close_material(ent,bk,month);
  IF NOT m.in_order THEN
   RAISE EXCEPTION 'close months in sequence from the first activity' USING ERRCODE='OSL01';
+ END IF;
+ IF (m.summary->>'blocked_by_quarantine')::boolean THEN
+  RAISE EXCEPTION 'unresolved conflicting events' USING ERRCODE='OSL05';
  END IF;
  IF NOT m.reconciled THEN
   RAISE EXCEPTION 'journal coverage or balance mismatch' USING ERRCODE='OSL02';
@@ -692,7 +754,9 @@ BEGIN
   osl_decide_close(text,text,boolean,text), osl_confirm_close(text) FROM PUBLIC';
  EXECUTE 'GRANT EXECUTE ON FUNCTION osl_lock_entity(text), osl_prepare_close(text,text,text,date), osl_confirm_close(text) TO osl_app';
  EXECUTE 'GRANT EXECUTE ON FUNCTION osl_decide_close(text,text,boolean,text) TO osl_approver';
- EXECUTE 'GRANT INSERT ON accounting_entities, accounting_books, accounting_policies, accounting_events, event_references,
+ EXECUTE 'REVOKE EXECUTE ON FUNCTION osl_dismiss_conflict(text,text,text,text,text,text) FROM PUBLIC';
+ EXECUTE 'GRANT EXECUTE ON FUNCTION osl_dismiss_conflict(text,text,text,text,text,text) TO osl_approver';
+ EXECUTE 'GRANT INSERT ON event_quarantine, accounting_entities, accounting_books, accounting_policies, accounting_events, event_references,
   event_processing, accounting_decisions, accounting_recognitions, recognition_coverage, journal_entries, journal_lines,
   allocations, counterparties, counterparty_roles, counterparty_refs TO osl_app';
  EXECUTE 'GRANT SELECT ON close_reviews, close_approvals, close_results TO osl_approver';

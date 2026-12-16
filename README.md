@@ -43,6 +43,8 @@ docker compose run --rm core show demo dispatch e1
 docker compose run --rm core replay demo primary dispatch e1
 ```
 
+Reusing a stored event ID with different content rejects the whole batch and quarantines the conflicting versions. Run `docker compose run --rm core quarantine demo primary 2026-12` to compare them with the original. Unresolved conflicts block affected closes. See [review and dismissal (日本語)](docs/accounting.md).
+
 ### Review and close December
 
 Run `docker compose run --rm core close demo primary 2026-12` to request a review. Copy the returned `run_id` into the commands below in place of RUN_ID. Wait for the worker to prepare the review. Check the monthly debit and credit totals, open items and source records before approving.

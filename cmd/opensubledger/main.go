@@ -26,6 +26,8 @@ opensubledger rules validate POLICY.yaml
 opensubledger rules apply POLICY.yaml [--acknowledge PURPOSE[,PURPOSE...]]
 opensubledger preview POLICY.yaml EVENT.json
 opensubledger submit EVENTS.json|EVENTS.jsonl
+opensubledger quarantine ENTITY BOOK YYYY-MM
+opensubledger dismiss-conflict ENTITY SOURCE EVENT_ID DIGEST REVIEWER REASON
 opensubledger show ENTITY SOURCE EVENT_ID
 opensubledger replay ENTITY BOOK SOURCE EVENT_ID
 opensubledger retry ENTITY BOOK SOURCE EVENT_ID OPERATION_ID [POLICY_VERSION]
@@ -38,7 +40,7 @@ opensubledger approve|reject RUN_ID REVIEWER`
 
 // arity lists the argument count of each command, including its name.
 var arity = map[string]int{
-	"init": 1, "parties": 3, "party-code": 5, "rules": 3, "preview": 3, "submit": 2, "show": 4, "replay": 5, "retry": 6,
+	"quarantine": 4, "dismiss-conflict": 7, "init": 1, "parties": 3, "party-code": 5, "rules": 3, "preview": 3, "submit": 2, "show": 4, "replay": 5, "retry": 6,
 	"trace": 4, "held": 4, "balances": 4, "journal": 4, "party-balances": 4, "close": 4, "review": 2, "approve": 3, "reject": 3,
 }
 
@@ -103,7 +105,7 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 	switch op {
 	case "init":
 		env = "OPENSUBLEDGER_ADMIN_URL"
-	case "approve", "reject":
+	case "approve", "reject", "dismiss-conflict":
 		env = "OPENSUBLEDGER_APPROVER_URL"
 	}
 	url := os.Getenv(env)
@@ -160,6 +162,10 @@ func execute(ctx context.Context, db accounting.DB, args []string, w io.Writer) 
 			return nil, err
 		}
 		return accounting.Submit(ctx, db, raws...)
+	case "quarantine":
+		return accounting.Quarantine(ctx, db, args[1], args[2], args[3])
+	case "dismiss-conflict":
+		return accounting.DismissConflict(ctx, db, args[1], args[2], args[3], args[4], args[5], args[6])
 	case "show":
 		return accounting.Lookup(ctx, db, args[1], args[2], args[3])
 	case "replay":
