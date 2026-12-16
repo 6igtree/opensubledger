@@ -96,10 +96,10 @@ func (p Policy) Evaluate(e Event) (Decision, error) {
 	if err != nil {
 		return Decision{}, err
 	}
-	return p.evaluateAt(e, date)
+	return p.evaluateAt(e, date, nil)
 }
 
-func (p Policy) evaluateAt(e Event, date string) (Decision, error) {
+func (p Policy) evaluateAt(e Event, date string, remaining balanceLookup) (Decision, error) {
 	var err error
 	if p.Entity != e.Entity || p.EffectiveFrom > date {
 		return Decision{}, fmt.Errorf("policy does not cover this entity or date")
@@ -137,10 +137,23 @@ rules:
 		if err != nil {
 			return Decision{}, fmt.Errorf("%s: %w", r.ID, err)
 		}
+		// An omitted reversal amount belongs to this purpose only. Never
+		// inject it into the source event or another matching rule.
+		input := e
+		if r.Series != nil && r.Series.Op == "reverse" && len(e.Amounts) == 0 {
+			if remaining == nil {
+				return Decision{}, fmt.Errorf("%s: preview requires an explicit reversal amount", r.ID)
+			}
+			value, err := remaining(r.Purpose)
+			if err != nil {
+				return Decision{}, err
+			}
+			input.Amounts = map[string]AmountFact{r.Series.Amount: {Value: value}}
+		}
 		rec := Recognition{Purpose: r.Purpose, Rule: r.ID, Currency: p.Currency, Coverage: covered}
 		sums := map[string]money.Amount{"debit": {Currency: cur.Code}, "credit": {Currency: cur.Code}}
 		for _, l := range r.Postings {
-			fact, ok := e.Amounts[l.Amount]
+			fact, ok := input.Amounts[l.Amount]
 			if !ok {
 				return Decision{}, fmt.Errorf("%s: missing amount %s", r.ID, l.Amount)
 			}
@@ -171,7 +184,7 @@ rules:
 		if sums["debit"] != sums["credit"] {
 			return Decision{}, fmt.Errorf("%s: unbalanced journal", r.ID)
 		}
-		if err := rec.measure(cur, rp, r.Series, e, sums["debit"]); err != nil {
+		if err := rec.measure(cur, rp, r.Series, input, sums["debit"]); err != nil {
 			return Decision{}, fmt.Errorf("%s: %w", r.ID, err)
 		}
 		out.Recognitions = append(out.Recognitions, rec)

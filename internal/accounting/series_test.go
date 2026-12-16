@@ -269,3 +269,73 @@ func TestSeriesIncrease(t *testing.T) {
 		t.Fatal(h, err)
 	}
 }
+
+func TestReversalWithoutAmounts(t *testing.T) {
+	ctx, c, c2 := testDB(t)
+	p, e := seriesExample(t)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(Apply(ctx, c, p))
+	_, err := post(ctx, c, e)
+	must(err)
+	_, err = post(ctx, c, changeFee(e, "discount", "adjust", "20000"))
+	must(err)
+	cancel := changeFee(e, "cancel", "reverse", "0")
+	cancel.Amounts = nil
+	if _, err := p.Evaluate(cancel); err == nil {
+		t.Fatal("preview guessed the balance")
+	}
+	typo := cancel
+	typo.ID = "typo"
+	typo.Amounts = amounts("other", "100")
+	s, err := post(ctx, c, typo)
+	must(err)
+	if only(t, s).Status != StatusFailed {
+		t.Fatal("ignored supplied amount")
+	}
+	type result struct {
+		s   Submission
+		err error
+	}
+	results := make(chan result, 2)
+	for i, db := range []*pgx.Conn{c, c2} {
+		x := cancel
+		if i == 1 {
+			x.ID = "second"
+		}
+		go func() { s, err := post(ctx, db, x); results <- result{s, err} }()
+	}
+	var posted, held int
+	for range 2 {
+		r := <-results
+		must(r.err)
+		b := only(t, r.s)
+		switch b.Status {
+		case StatusCompleted:
+			posted++
+			if r.s.Event.Amounts != nil || b.Decision.Recognitions[0].Effect != "-80000" {
+				t.Fatal(r.s)
+			}
+			_, err = post(ctx, c, r.s.Event)
+			must(err)
+			_, err = Replay(ctx, c, p.Entity, p.Book, r.s.Event.Source, r.s.Event.ID)
+			must(err)
+		case StatusHeld:
+			held++
+			if b.Hold.Reason != "SERIES_BALANCE_CONFLICT" {
+				t.Fatal(b)
+			}
+		default:
+			t.Fatal(b.Failure)
+		}
+	}
+	h, err := Series(ctx, c, p.Entity, p.Book, e.Source, e.ID, "service_revenue")
+	must(err)
+	if posted != 1 || held != 1 || len(h) != 3 || h[2].Balance != "0" {
+		t.Fatal(posted, held, h)
+	}
+}

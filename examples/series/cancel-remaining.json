@@ -1,0 +1,17 @@
+{
+  "schema": "opensubledger.accounting-event.v1",
+  "entity": "series_demo",
+  "source": "projects",
+  "id": "cancel",
+  "type": "fee.reverse",
+  "occurred_at": "2026-12-16T10:00:00+09:00",
+  "currency": "JPY",
+  "references": [
+    {
+      "relation": "reverses",
+      "type": "event",
+      "source": "projects",
+      "id": "e3"
+    }
+  ]
+}

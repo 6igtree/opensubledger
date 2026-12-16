@@ -715,7 +715,9 @@ BEGIN
  ELSIF nullif(btrim(fact->'attributes'->>'reason_code'),'') IS NULL THEN
   RAISE EXCEPTION 'increase requires reason';
  END IF;
- IF expected IS DISTINCT FROM osl_amount(NEW.effect,NEW.currency)::numeric THEN
+ -- Without input amounts, the locked balance check below is authoritative.
+ IF NOT (NEW.kind='reversal' AND NOT (fact ? 'amounts'))
+    AND expected IS DISTINCT FROM osl_amount(NEW.effect,NEW.currency)::numeric THEN
   RAISE EXCEPTION 'series input and effect differ';
  END IF;
  -- Serialize changes against the immutable initial recognition.

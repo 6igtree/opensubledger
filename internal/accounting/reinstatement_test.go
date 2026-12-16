@@ -44,7 +44,7 @@ func TestReinstatement(t *testing.T) {
 	if _, err = request(x); err == nil {
 		t.Fatal("active series")
 	}
-	_, err = Submit(ctx, c, read("cancel.json"))
+	_, err = Submit(ctx, c, read("cancel-remaining.json"))
 	must(err)
 	if _, err = post(ctx, c, x); err == nil {
 		t.Fatal("reserved source")
@@ -119,6 +119,8 @@ func TestReinstatement(t *testing.T) {
 			}
 		}
 	}
+	_, err = Replay(ctx, c, p.Entity, p.Book, e.Source, "cancel")
+	must(err)
 	_, err = Replay(ctx, c, p.Entity, p.Book, x.Source, x.ID)
 	must(err)
 	h, err := Series(ctx, c, p.Entity, p.Book, e.Source, e.ID, "service_revenue")

@@ -2,6 +2,7 @@ package accounting
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -164,4 +165,54 @@ func Series(ctx context.Context, db DB, entity, book, source, id, purpose string
 		return err
 	})
 	return out, err
+}
+
+type balanceLookup func(purpose string) (string, error)
+type balanceReadError struct{ err error }
+
+func (e balanceReadError) Error() string { return e.err.Error() }
+
+var errEmptySeries = errors.New("series already reversed")
+var errNoRecognition = errors.New("missing original recognition")
+
+// Posting holds the entity lock. Replay uses the position of the recorded
+// reversal, including when a later reinstatement has changed the balance.
+func reversalBalance(ctx context.Context, tx pgx.Tx, p Policy, e Event, replay bool) balanceLookup {
+	return func(purpose string) (string, error) {
+		var origin *Reference
+		for i := range e.References {
+			ref := &e.References[i]
+			if ref.Relation != "reverses" && ref.Relation != "corrects" {
+				continue
+			}
+			if origin != nil || ref.Relation != "reverses" || ref.Type != "event" {
+				return "", errors.New("expected one reverses event reference")
+			}
+			origin = ref
+		}
+		if origin == nil {
+			return "", errors.New("missing reverses event reference")
+		}
+		var amount *string
+		err := tx.QueryRow(ctx, `SELECT osl_amount(sum(r.effect),root.currency)
+ FROM accounting_events f
+ LEFT JOIN accounting_recognitions root ON (root.entity,root.source,root.event_id)=(f.entity,f.source,f.event_id)
+  AND root.book=$2 AND root.purpose=$5 AND root.kind='initial'
+ LEFT JOIN accounting_recognitions r ON r.series_id=root.id AND (NOT $6 OR r.id<(
+  SELECT id FROM accounting_recognitions WHERE entity=$1 AND book=$2 AND purpose=$5 AND source=$7 AND event_id=$8 AND kind='reversal'))
+ WHERE (f.entity,f.source,f.event_id)=($1,$3,$4) GROUP BY root.currency`, e.Entity, p.Book, origin.Source, origin.ID, purpose, replay, e.Source, e.ID).Scan(&amount)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", errors.New("missing series origin; retry after intake")
+		}
+		if err != nil {
+			return "", balanceReadError{err}
+		}
+		if amount == nil {
+			return "", errNoRecognition
+		}
+		if *amount == "0" {
+			return "", errEmptySeries
+		}
+		return *amount, nil
+	}
 }

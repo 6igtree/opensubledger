@@ -67,7 +67,7 @@ docker compose run --rm core series demo primary billing adjust-1 sales
 [方針例](../examples/scenarios/policy.yaml)の recognition で `measure: {accounts: [revenue], side: credit}` を指定すると、売上科目の貸方から借方を引いた純額が effect になります。amount は絶対値です。税等を含む仕訳全体では貸借一致を別途検証します。測定科目を省略した目的は借方合計で初回認識のみ行います。登録済みの測定定義は変更できません。
 
 - ルールの purpose は初回と同じにします。訂正は `series: {op: adjust, target: sales, amount: reduction, direction: decrease}` とし、入力の references で初回イベントを corrects として1件指定します。新しい coverage を指定しません。増額は increase と理由 attributes.reason_code が必要です。
-- 全額取消は `series: {op: reverse, target: sales, amount: cancellation, direction: decrease}` と reverses 参照を使います。取消額の指定が必要です。取消後も初回キーは保持されます。
+- 全額取消は `series: {op: reverse, target: sales, amount: cancellation, direction: decrease}` と reverses 参照を使います。イベントの `amounts` 全体を省略すると、帳簿・認識目的ごとに直前の系列残額を使います。YAML の amount は引き続き必要です。残額がゼロなら保留します。金額を明示する場合は指定した項目が必要で、残額と異なる取消額は保留します。取消後も初回キーは保持されます。
 - 残額を超える減額、残額をゼロにする部分減額、残額と一致しない全額取消は SERIES_BALANCE_CONFLICT で保留します。直前の計上より早い会計日は SERIES_DATE_CONFLICT で保留します。
 - 参照先のイベントが未着なら FAILED となり、到着後に retry できます。受信済みでも対象の初回認識がない場合は SERIES_ORIGIN_MISSING で保留します。preview は方針と入力だけを検証し、DBにある原認識・残額の照合は submit 時に行います。
 - 配賦は原認識の未消込項目に限定します。系列操作で新しい未消込項目を作るルールは未対応です。
@@ -83,6 +83,8 @@ docker compose run --rm core submit examples/series/cancel.json
 docker compose run --rm core request-reinstatement primary examples/series/restore.json
 docker compose run --rm core reinstatement series_demo restore
 ```
+
+全額取消の例では、上記の cancel.json の代わりに [cancel-remaining.json](../examples/series/cancel-remaining.json) を使うと、金額を省略できます。両者のイベントIDは同じなので、どちらか一方を送信します。10万円の認識を2万円減額していれば、取消額は8万円です。DBを参照しない preview では金額を明示してください。replay は再認識後も元の取消直前の残額を参照します。
 
 申請は帳簿ごとに行います。予約済みの発行元 `osl.reinstatement` と法人内で一意な操作IDを使います。通常の submit では受け付けません。初回イベントへの corrects 参照、証憑への supports 参照（document または external）、attributes.reason_code が必須です。証憑の実在と内容は担当者が確認してください。
 

@@ -665,7 +665,16 @@ func decide(ctx context.Context, tx pgx.Tx, bk string, p Policy, date string, e 
 	if closed != nil && date[:7] <= *closed {
 		return a.insert(ctx, tx, e, StatusHeld, &Hold{Reason: HoldClosedPeriod, ClosedThrough: *closed}, nil)
 	}
-	d, err := p.evaluateAt(e, date)
+	d, err := p.evaluateAt(e, date, reversalBalance(ctx, tx, p, e, false))
+	if errors.Is(err, errEmptySeries) {
+		return a.insert(ctx, tx, e, StatusHeld, &Hold{Reason: "SERIES_BALANCE_CONFLICT"}, nil)
+	}
+	if errors.Is(err, errNoRecognition) {
+		return a.insert(ctx, tx, e, StatusHeld, &Hold{Reason: "SERIES_ORIGIN_MISSING"}, nil)
+	}
+	if dbErr, ok := errors.AsType[balanceReadError](err); ok {
+		return dbErr.err
+	}
 	if err != nil {
 		return a.insert(ctx, tx, e, StatusFailed, nil, &Failure{Stage: "evaluate", Message: err.Error()})
 	}
@@ -912,19 +921,22 @@ func Replay(ctx context.Context, db DB, entity, bk, source, id string) (Decision
 		return Decision{}, fmt.Errorf("decided by %s; this build runs %s", b.Decision.Evaluator, Evaluator)
 	}
 	var p Policy
+	var got Decision
 	err = pgx.BeginTxFunc(ctx, db, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, "SELECT definition FROM accounting_policies WHERE entity=$1 AND book=$2 AND version=$3", entity, bk, b.Decision.PolicyVersion).Scan(&p)
+		if err := tx.QueryRow(ctx, "SELECT definition FROM accounting_policies WHERE entity=$1 AND book=$2 AND version=$3", entity, bk, b.Decision.PolicyVersion).Scan(&p); err != nil {
+			return err
+		}
+		var err error
+		got, err = p.evaluateAt(s.Event, b.AccountingDate, reversalBalance(ctx, tx, p, s.Event, true))
+		return err
 	})
 	if err != nil {
 		return Decision{}, err
 	}
-	got, err := p.evaluateAt(s.Event, b.AccountingDate)
+
 	if b.Decision.DateBasis == "approved" {
 		got.DateBasis = "approved"
 		got.DateReason = b.Decision.DateReason
-	}
-	if err != nil {
-		return Decision{}, err
 	}
 	if !reflect.DeepEqual(got, *b.Decision) {
 		return Decision{}, fmt.Errorf("%w: %s/%s", ErrReplayMismatch, source, id)
