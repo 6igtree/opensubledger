@@ -121,8 +121,7 @@ func TestPurposeIdentity(t *testing.T) {
 	// The database refuses a recognition under a retired purpose, whatever
 	// the writer.
 	err = pgx.BeginFunc(ctx, c, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `INSERT INTO accounting_events(entity,source,event_id,event_type,occurred_at,payload,raw,digest)
- VALUES('demo','direct','x','delivery.completed','2026-06-01T00:00:00Z','{}','','');
+		_, err := tx.Exec(ctx, factSQL("demo", "direct", "x", "delivery.completed", "2026-06-01T00:00:00Z")+`;
 INSERT INTO event_processing(entity,source,event_id,book,attempt,status,accounting_date,policy_version) VALUES('demo','direct','x','primary',1,'COMPLETED','2026-06-01',5);
 INSERT INTO accounting_decisions(entity,book,source,event_id,policy_version,evaluator,outcome,attempt,accounting_date,plan,created_xact)
  VALUES('demo','primary','direct','x',5,'sql','RECOGNIZE',1,'2026-06-01','[]','0');

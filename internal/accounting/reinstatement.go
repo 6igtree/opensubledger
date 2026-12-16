@@ -63,7 +63,7 @@ func RequestReinstatement(ctx context.Context, db DB, bookName string, raw json.
 		}
 		old, err := readReinstatement(ctx, tx, e.Entity, e.ID)
 		if err == nil {
-			if old.Book != bookName || !reflect.DeepEqual(old.Event, e) {
+			if old.Book != bookName || !sameEvent(old.Event, e) {
 				return ErrOperationUsed
 			}
 			r = old

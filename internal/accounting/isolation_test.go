@@ -98,8 +98,7 @@ func TestLockedWritesNeedReadCommitted(t *testing.T) {
 	// SQL in a transaction of another level is still refused.
 	tx, err := c.Begin(ctx)
 	must(err)
-	_, err = tx.Exec(ctx, `INSERT INTO accounting_events(entity,source,event_id,event_type,occurred_at,payload,raw,digest)
- VALUES('services','direct','x','t','2027-01-05T00:00:00Z','{}','','');
+	_, err = tx.Exec(ctx, factSQL("services", "direct", "x", "t", "2027-01-05T00:00:00Z")+`;
 INSERT INTO event_processing(entity,source,event_id,book,attempt,status,accounting_date,policy_version) VALUES('services','direct','x','primary',1,'HELD','2027-01-05',2)`)
 	tx.Rollback(ctx)
 	if err == nil || !strings.Contains(err.Error(), "READ COMMITTED") {

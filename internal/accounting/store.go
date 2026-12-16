@@ -3,7 +3,6 @@ package accounting
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -551,7 +550,7 @@ func (b book) effective(e Event) (Policy, string, bool, error) {
 func receive(ctx context.Context, tx pgx.Tx, books []book, e Event, raw json.RawMessage) (Submission, error) {
 	old, err := load(ctx, tx, e.Entity, e.Source, e.ID)
 	if err == nil {
-		if !reflect.DeepEqual(old.Event, e) {
+		if !sameEvent(old.Event, e) {
 			return Submission{}, ErrConflictingEvent
 		}
 		return old, nil
@@ -577,12 +576,9 @@ func receive(ctx context.Context, tx pgx.Tx, books []book, e Event, raw json.Raw
 	if len(targets) == 0 {
 		return Submission{}, fmt.Errorf("no book of %s handles %s at that date", e.Entity, e.Type)
 	}
-	var txn *string
-	if e.TransactionID != "" {
-		txn = &e.TransactionID
-	}
-	_, err = tx.Exec(ctx, `INSERT INTO accounting_events(entity,source,event_id,event_type,occurred_at,transaction_id,payload,raw,digest)
- VALUES($1,$2,$3,$4,$5::text::timestamptz,$6,$7,$8,$9)`, e.Entity, e.Source, e.ID, e.Type, e.OccurredAt, txn, e, []byte(raw), fmt.Sprintf("sha256:%x", sha256.Sum256(raw)))
+	// The database derives type, time, transaction and digest from these.
+	_, err = tx.Exec(ctx, `INSERT INTO accounting_events(entity,source,event_id,payload,raw) VALUES($1,$2,$3,$4,$5)`,
+		e.Entity, e.Source, e.ID, e, []byte(raw))
 	if err != nil {
 		return Submission{}, err
 	}

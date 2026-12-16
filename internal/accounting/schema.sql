@@ -53,20 +53,27 @@ CREATE TABLE accounting_policies (
  FOREIGN KEY (entity,book) REFERENCES accounting_books
 );
 
--- Facts, shared by every book of the entity. raw keeps the bytes received.
+-- Facts, shared by every book of the entity. raw keeps the bytes received
+-- and payload the normalized event, which identifies it. Type, time,
+-- transaction and digest are derived here from payload and raw, never taken
+-- from the writer, so every check that reads them sees the stored fact.
 CREATE TABLE accounting_events (
  entity text NOT NULL REFERENCES accounting_entities, source text NOT NULL, event_id text NOT NULL,
  event_type text NOT NULL, occurred_at timestamptz NOT NULL, transaction_id text,
- payload jsonb NOT NULL, raw bytea NOT NULL, digest text NOT NULL,
+ payload jsonb NOT NULL, raw bytea NOT NULL,
+ digest text NOT NULL GENERATED ALWAYS AS ('sha256:'||encode(sha256(raw),'hex')) STORED,
  received_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  PRIMARY KEY (entity,source,event_id)
 );
 CREATE INDEX accounting_events_transaction_idx ON accounting_events(entity,transaction_id) WHERE transaction_id IS NOT NULL;
 -- Conflicting resubmissions never replace facts or enter book processing.
+-- digest identifies the normalized content a dismissal applies to; it and
+-- the time are derived here like those of a fact.
 CREATE TABLE event_quarantine (
  entity text NOT NULL, source text NOT NULL, event_id text NOT NULL,
  digest text NOT NULL, occurred_at timestamptz NOT NULL,
- payload jsonb NOT NULL, raw bytea NOT NULL, raw_digest text NOT NULL,
+ payload jsonb NOT NULL, raw bytea NOT NULL,
+ raw_digest text NOT NULL GENERATED ALWAYS AS ('sha256:'||encode(sha256(raw),'hex')) STORED,
  received_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  PRIMARY KEY(entity,source,event_id,digest),
  FOREIGN KEY(entity,source,event_id) REFERENCES accounting_events
@@ -79,23 +86,38 @@ CREATE TABLE quarantine_dismissals (
  FOREIGN KEY(entity,source,event_id,digest) REFERENCES event_quarantine
 );
 
-CREATE FUNCTION osl_lock_quarantine() RETURNS trigger LANGUAGE plpgsql AS $$
+-- The occurrence of a stored payload, which must describe the row's event.
+-- Instants carry at most six fractional digits, what timestamptz holds
+-- exactly: a rounded time could move an event across midnight.
+CREATE FUNCTION osl_event_time(payload jsonb, ent text, src text, eid text) RETURNS timestamptz LANGUAGE plpgsql STABLE AS $$
 BEGIN
- PERFORM osl_lock_entity(NEW.entity);
+ IF payload->>'entity' IS DISTINCT FROM ent OR payload->>'source' IS DISTINCT FROM src OR payload->>'id' IS DISTINCT FROM eid THEN
+  RAISE EXCEPTION 'payload does not describe event %/%/%', ent, src, eid;
+ END IF;
+ IF NOT coalesce(payload->>'occurred_at' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?(Z|[+-][0-9]{2}:[0-9]{2})$',false) THEN
+  RAISE EXCEPTION 'occurred_at of %/%/% is not an instant with at most microseconds', ent, src, eid;
+ END IF;
+ RETURN (payload->>'occurred_at')::timestamptz;
+END $$;
+CREATE FUNCTION osl_derive_event() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ NEW.occurred_at := osl_event_time(NEW.payload,NEW.entity,NEW.source,NEW.event_id);
+ NEW.event_type := NEW.payload->>'type';
+ NEW.transaction_id := NEW.payload->>'transaction_id';
  RETURN NEW;
 END $$;
-CREATE TRIGGER lock_quarantine BEFORE INSERT ON event_quarantine
- FOR EACH ROW EXECUTE FUNCTION osl_lock_quarantine();
-
--- Use the earlier occurrence in each book's timezone. A changed timestamp
--- cannot move a conflict out of a month about to close.
-CREATE FUNCTION osl_quarantine_scope(ent text,bk text,period date)
- RETURNS TABLE(entity text,source text,event_id text,digest text) LANGUAGE sql STABLE AS $$
- SELECT q.entity,q.source,q.event_id,q.digest
- FROM event_quarantine q JOIN accounting_events e USING(entity,source,event_id)
- JOIN accounting_books b ON b.entity=q.entity AND b.book=bk
- WHERE q.entity=ent AND (least(e.occurred_at,q.occurred_at) AT TIME ZONE b.timezone)<period+interval '1 month'
-$$;
+CREATE TRIGGER derive_event BEFORE INSERT ON accounting_events FOR EACH ROW EXECUTE FUNCTION osl_derive_event();
+-- The digest is computed before ON CONFLICT compares keys, so the same
+-- normalized content is quarantined once, with its first wire form.
+CREATE FUNCTION osl_derive_quarantine() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ PERFORM osl_lock_entity(NEW.entity);
+ NEW.occurred_at := osl_event_time(NEW.payload,NEW.entity,NEW.source,NEW.event_id);
+ NEW.digest := 'sha256:'||encode(sha256(convert_to(NEW.payload::text,'UTF8')),'hex');
+ RETURN NEW;
+END $$;
+CREATE TRIGGER derive_quarantine BEFORE INSERT ON event_quarantine
+ FOR EACH ROW EXECUTE FUNCTION osl_derive_quarantine();
 
 CREATE FUNCTION osl_dismiss_conflict(ent text,src text,eid text,reviewed text,who text,why text)
  RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$
@@ -150,6 +172,20 @@ CREATE INDEX event_processing_date_idx ON event_processing(entity,book,accountin
 CREATE VIEW osl_processing AS
  SELECT DISTINCT ON (entity,source,event_id,book) * FROM event_processing
  ORDER BY entity,source,event_id,book,attempt DESC;
+
+-- A conflict blocks the closes from the earliest month it may touch in the
+-- book: the earlier occurrence in the book's timezone, or an earlier
+-- accounting date the book recorded for the original, so a changed timestamp
+-- cannot move a conflict out of a month about to close.
+CREATE FUNCTION osl_quarantine_scope(ent text,bk text,period date)
+ RETURNS TABLE(entity text,source text,event_id text,digest text) LANGUAGE sql STABLE AS $$
+ SELECT q.entity,q.source,q.event_id,q.digest
+ FROM event_quarantine q JOIN accounting_events e USING(entity,source,event_id)
+ JOIN accounting_books b ON b.entity=q.entity AND b.book=bk
+ WHERE q.entity=ent AND least((e.occurred_at AT TIME ZONE b.timezone)::date,(q.occurred_at AT TIME ZONE b.timezone)::date,
+  (SELECT min(p.accounting_date) FROM event_processing p WHERE (p.entity,p.source,p.event_id,p.book)=(q.entity,q.source,q.event_id,bk)))
+  <(period+interval '1 month')::date
+$$;
 
 CREATE FUNCTION osl_policy_in_force(ent text, bk text, d date) RETURNS bigint LANGUAGE sql STABLE AS $$
  SELECT version FROM accounting_policies WHERE entity=ent AND book=bk AND effective_from<=d
@@ -391,7 +427,7 @@ BEGIN
   RAISE EXCEPTION 'invalid reinstatement request or missing evidence';
  END IF;
  NEW.policy_version:=(NEW.decision->>'policy_version')::bigint;
- SELECT ( (NEW.payload->>'occurred_at')::timestamptz AT TIME ZONE timezone )::date INTO NEW.accounting_date
+ SELECT (osl_event_time(NEW.payload,NEW.entity,'osl.reinstatement',NEW.operation_id) AT TIME ZONE timezone)::date INTO NEW.accounting_date
  FROM accounting_books WHERE entity=NEW.entity AND book=NEW.book;
  IF NEW.accounting_date IS DISTINCT FROM (NEW.decision->>'accounting_date')::date
  OR NEW.policy_version IS DISTINCT FROM osl_policy_in_force(NEW.entity,NEW.book,NEW.accounting_date)

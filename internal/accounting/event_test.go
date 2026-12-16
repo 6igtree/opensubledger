@@ -63,13 +63,14 @@ func TestSchemaRejects(t *testing.T) {
 		`,"parties":[{"role":"customer","id":"a"},{"role":"customer","id":"b"}]}`,
 		`,"currency":"JPY","allocations":[{"item":"a","purpose":"p","amount":"0"}]}`,
 		`,"source_period":{"from":"2027-01-01T00:00:00Z","to":"2026-12-01T00:00:00Z"}}`,
+		`,"source_period":{"from":"2026-12-01T00:00:00.0000001Z","to":"2027-01-01T00:00:00Z"}}`, // beyond microseconds
 		`,"currency":"USD","amounts":{"a":{"value":"1"}}}`,
 	} {
 		if _, err := DecodeEvent([]byte(valid + tail)); err == nil {
 			t.Errorf("accepted %s", tail)
 		}
 	}
-	for _, change := range []string{`"occurred_at":"2026-12-01T00:00:00"`, `"occurred_at":"2026-12-01"`, `"schema":"v0"`} {
+	for _, change := range []string{`"occurred_at":"2026-12-01T00:00:00"`, `"occurred_at":"2026-12-01"`, `"occurred_at":"2026-12-01T00:00:00.1234567+09:00"`, `"schema":"v0"`} {
 		doc := valid[:strings.Index(valid, `"occurred_at"`)] + change + "}"
 		if strings.HasPrefix(change, `"schema"`) {
 			doc = strings.Replace(valid, `"schema":"opensubledger.accounting-event.v1"`, change, 1) + "}"

@@ -43,8 +43,7 @@ func TestPeriodBoundary(t *testing.T) {
 	if _, err = post(ctx, c, dec); !errors.Is(err, ErrConflictingEvent) {
 		t.Fatal("reused held ID", err)
 	}
-	_, err = c.Exec(ctx, `INSERT INTO accounting_events(entity,source,event_id,event_type,occurred_at,payload,raw,digest)
- VALUES('services','direct','late','t','2026-12-01T00:00:00Z','{}','','');
+	_, err = c.Exec(ctx, factSQL("services", "direct", "late", "t", "2026-12-01T00:00:00Z")+`;
  INSERT INTO event_processing(entity,source,event_id,book,attempt,status,accounting_date,policy_version) VALUES('services','direct','late','primary',1,'COMPLETED','2026-12-01',1)`)
 	if err == nil {
 		t.Fatal("direct backdating succeeded")
@@ -147,8 +146,7 @@ func TestCommitChecks(t *testing.T) {
 					if scenario == "wrong_version" {
 						version = 2
 					}
-					err := exec(`INSERT INTO accounting_events(entity,source,event_id,event_type,occurred_at,payload,raw,digest)
- VALUES('services','direct','x','service.completed','2026-12-15T00:00:00Z','{}','','')`)
+					err := exec(factSQL("services", "direct", "x", "service.completed", "2026-12-15T00:00:00Z"))
 					if err == nil {
 						err = exec(`INSERT INTO event_processing(entity,source,event_id,book,attempt,status,accounting_date,policy_version) VALUES('services','direct','x','primary',1,'COMPLETED','2026-12-15',$1)`, version)
 					}

@@ -131,6 +131,20 @@ func DecodeEvents(data []byte) ([]Event, error) {
 
 func parseInstant(s string) (time.Time, error) { return time.Parse(time.RFC3339Nano, s) }
 
+// sameEvent reports whether two events are the same fact. An event is
+// identified by its normalized payload, the JSON stored with it, in which
+// empty optional members are omitted: `"references": []` and no references
+// are the same event. The quarantine preflight compares the same JSON in
+// the database.
+func sameEvent(a, b Event) bool {
+	x, err := json.Marshal(a)
+	if err != nil {
+		return false
+	}
+	y, err := json.Marshal(b)
+	return err == nil && bytes.Equal(x, y)
+}
+
 // Validate re-checks the schema's structural rules on values built in Go and
 // adds the semantic rules JSON Schema cannot express.
 func (e Event) Validate() error {

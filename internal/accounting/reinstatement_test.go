@@ -56,6 +56,14 @@ func TestReinstatement(t *testing.T) {
 	if r.Status != "PENDING" {
 		t.Fatal(r)
 	}
+	// Empty optional members are the same request.
+	raw, err := json.Marshal(x)
+	must(err)
+	same, err := RequestReinstatement(ctx, c, p.Book, append(raw[:len(raw)-1], `,"dimensions":{},"taxes":[]}`...))
+	must(err)
+	if same.Digest != r.Digest {
+		t.Fatal(same)
+	}
 	bad = x
 	bad.Amounts = amounts("fee", "70000")
 	if _, err = request(bad); !errors.Is(err, ErrOperationUsed) {

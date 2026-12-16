@@ -2,7 +2,6 @@ package accounting
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -27,14 +26,10 @@ func quarantineConflicts(ctx context.Context, tx pgx.Tx, events []Event, raws []
 	}
 	for _, i := range indexes {
 		e := events[i]
-		// Deduplicate by normalized content, retaining the first wire representation.
-		normalized, err := json.Marshal(e)
-		if err != nil {
-			return false, err
-		}
-		_, err = tx.Exec(ctx, `INSERT INTO event_quarantine(entity,source,event_id,digest,occurred_at,payload,raw,raw_digest)
- VALUES($1,$2,$3,$4,$5::text::timestamptz,$6,$7,$8) ON CONFLICT DO NOTHING`,
-			e.Entity, e.Source, e.ID, fmt.Sprintf("sha256:%x", sha256.Sum256(normalized)), e.OccurredAt, normalized, []byte(raws[i]), fmt.Sprintf("sha256:%x", sha256.Sum256(raws[i])))
+		// The database derives the digest of the normalized content and
+		// keeps the first wire form of each content.
+		_, err = tx.Exec(ctx, `INSERT INTO event_quarantine(entity,source,event_id,payload,raw) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`,
+			e.Entity, e.Source, e.ID, e, []byte(raws[i]))
 		if err != nil {
 			return false, err
 		}

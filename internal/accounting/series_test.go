@@ -203,8 +203,8 @@ func TestSeriesDatabaseChecks(t *testing.T) {
 			}
 		}
 		err = pgx.BeginFunc(ctx, c, func(tx pgx.Tx) error {
-			_, err := tx.Exec(ctx, `INSERT INTO accounting_events(entity,source,event_id,event_type,occurred_at,payload,raw,digest)
- VALUES($1,$2,$3,$4,$5::text::timestamptz,$6,'','')`, x.Entity, x.Source, x.ID, x.Type, x.OccurredAt, x)
+			_, err := tx.Exec(ctx, `INSERT INTO accounting_events(entity,source,event_id,payload,raw) VALUES($1,$2,$3,$4,'')`,
+				x.Entity, x.Source, x.ID, x)
 			if err != nil {
 				return err
 			}
