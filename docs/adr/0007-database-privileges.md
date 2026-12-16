@@ -89,6 +89,8 @@ GoとSQLで同じ会計ロジックを持たないよう、役割を次のよう
 
 - 関数とロールは [schema.sql](../../internal/accounting/schema.sql)、ロールの作成と所有者での作成は `Init`、締めの呼び出しは [close.go](../../internal/accounting/close.go) にある。受入条件は [締めの統制の試験](../../internal/accounting/close_control_test.go)、[締めWorkflowの試験](../../internal/closing/closing_test.go)、`scripts/test-temporal.sh` で確認する。
 - `osl_lock_entity` も所有者権限で実行する。行ロック（FOR UPDATE）には UPDATE 権限が要るが、osl_app には与えないため。
+- 法人ロックを取る書き込み（受付、方針の登録、配賦、締めの準備・承認・確定）は READ COMMITTED を必須とし、`osl_lock_entity` がそれ以外の分離レベルを拒否する。REPEATABLE READ や SERIALIZABLE のトランザクションは、ロックを待つ前に取ったスナップショットで検査を続けるため、承認後に追加された仕訳を含まないダイジェストで締めを確定できてしまう（回帰試験で再現を確認した）。読み取り専用の照会は対象外。
+- 方針の版の登録も DB で検査する。osl_app は accounting_policies に直接 INSERT できるため、法人ロックの取得、版番号と適用開始日の単調増加、判断済みの会計日・締め済みの月への版の追加の禁止、定義の内容（法人・帳簿・版・適用開始日・帳簿の通貨とタイムゾーン）と列の一致をトリガー `osl_check_policy` で保証する。方針の妥当性と潜在的な重複認識の判定は Go に置く。定義のダイジェストは Go の JSON から計算するため DB では再計算しない。
 - SECURITY DEFINER の関数だけでなく、トリガー関数を含むすべての関数の search_path を、作成時のスキーマ（pg_catalog が先、pg_temp が最後）に固定する。osl_app が一時表で会計表を隠し、トリガーの検査を欺くことを防ぐ。
 - 月末残高と未消込明細はビューの拡張ではなく SQL 関数 `osl_month_report` で一度だけ定義し、残高照会・ダイジェスト・スナップショットが共有する。仕訳CSVは `osl_journal_csv`（出力仕様の版は `osl_csv_format`、現在1）で生成し、未締めの月の CSV 出力も同じ関数を使う。
 - osl_approver はレビューを読むため、close_reviews・close_approvals・close_results の SELECT を持つ。承認には自己申告の承認者IDと、接続したロール（`decided_by`、`session_user`）の両方を記録する。

@@ -10,11 +10,18 @@
 CREATE FUNCTION osl_immutable() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN RAISE EXCEPTION '% is append-only', TG_TABLE_NAME; END $$;
 
--- Serializes intake, allocation and closing within one legal entity, also
--- for writers that bypass the application and use SQL directly. Runs as the
--- owner: osl_app cannot lock rows it cannot update.
+-- Serializes intake, policy registration, allocation and closing within
+-- one legal entity, also for writers that bypass the application and use
+-- SQL directly. Runs as the owner: osl_app cannot lock rows it cannot
+-- update. The checks after the lock must see what earlier holders
+-- committed, which only READ COMMITTED does: under REPEATABLE READ or
+-- SERIALIZABLE the transaction keeps the snapshot it took before waiting.
 CREATE FUNCTION osl_lock_entity(ent text) RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$
 BEGIN
+ IF current_setting('transaction_isolation')<>'read committed' THEN
+  RAISE EXCEPTION 'accounting writes need READ COMMITTED, not %', current_setting('transaction_isolation')
+   USING ERRCODE='25000';
+ END IF;
  PERFORM 1 FROM accounting_entities WHERE entity=ent FOR UPDATE;
  IF NOT FOUND THEN RAISE EXCEPTION 'unknown entity %', ent; END IF;
 END $$;
@@ -221,6 +228,30 @@ BEGIN
   EXECUTE format('CREATE TRIGGER immutable_truncate BEFORE TRUNCATE ON %I FOR EACH STATEMENT EXECUTE FUNCTION osl_immutable()', t);
  END LOOP;
 END $$;
+
+-- Policy versions advance under the entity lock without changing decided or
+-- closed history, and the stored definition is the version it claims to
+-- be. Validity and possible double recognition are checked in Go.
+CREATE FUNCTION osl_check_policy() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ PERFORM osl_lock_entity(NEW.entity);
+ IF NOT EXISTS (SELECT FROM accounting_books b WHERE (b.entity,b.book)=(NEW.entity,NEW.book)
+     AND NEW.definition->>'timezone'=b.timezone AND NEW.definition->>'currency'=b.currency)
+  OR NEW.definition->>'entity' IS DISTINCT FROM NEW.entity OR NEW.definition->>'book' IS DISTINCT FROM NEW.book
+  OR NEW.definition->'version' IS DISTINCT FROM to_jsonb(NEW.version)
+  OR NEW.definition->>'effectiveFrom' IS DISTINCT FROM to_char(NEW.effective_from,'YYYY-MM-DD') THEN
+  RAISE EXCEPTION 'policy definition does not match version % of %/%', NEW.version, NEW.entity, NEW.book;
+ END IF;
+ IF EXISTS (SELECT FROM accounting_policies p WHERE (p.entity,p.book)=(NEW.entity,NEW.book)
+     AND (p.version>=NEW.version OR p.effective_from>=NEW.effective_from))
+  OR EXISTS (SELECT FROM accounting_decisions d WHERE (d.entity,d.book)=(NEW.entity,NEW.book) AND d.accounting_date>=NEW.effective_from)
+  OR EXISTS (SELECT FROM accounting_closes c WHERE (c.entity,c.book)=(NEW.entity,NEW.book)
+     AND c.period>=date_trunc('month',NEW.effective_from)::date) THEN
+  RAISE EXCEPTION 'version and effective date must advance without changing decided or closed history';
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER check_policy BEFORE INSERT ON accounting_policies FOR EACH ROW EXECUTE FUNCTION osl_check_policy();
 
 -- A month is open if it is after the latest close. The first close fixes the
 -- start: no decision may precede it.

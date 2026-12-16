@@ -253,14 +253,12 @@ func Apply(ctx context.Context, db DB, p Policy, acknowledge ...string) error {
 		if overlaps == nil {
 			overlaps = []Overlap{}
 		}
-		tag, err := tx.Exec(ctx, `INSERT INTO accounting_policies(entity,book,version,effective_from,definition,digest,acknowledged)
- SELECT $1,$2,$3,$4::text::date,$5::jsonb,$6,$7
- WHERE NOT EXISTS (SELECT FROM accounting_policies WHERE entity=$1 AND book=$2 AND (version >= $3 OR effective_from >= $4::text::date))
- AND NOT EXISTS (SELECT FROM accounting_decisions WHERE entity=$1 AND book=$2 AND accounting_date >= $4::text::date)
- AND NOT EXISTS (SELECT FROM accounting_closes WHERE entity=$1 AND book=$2 AND period >= date_trunc('month',$4::text::date)::date)`,
-			p.Entity, p.Book, p.Version, p.EffectiveFrom, p, p.Digest(), overlaps)
-		if err == nil && tag.RowsAffected() != 1 {
-			return fmt.Errorf("version and effective date must advance without changing decided or closed history")
+		// The database refuses versions that do not advance or would change
+		// decided or closed history (osl_check_policy).
+		_, err = tx.Exec(ctx, `INSERT INTO accounting_policies(entity,book,version,effective_from,definition,digest,acknowledged)
+ VALUES($1,$2,$3,$4::text::date,$5::jsonb,$6,$7)`, p.Entity, p.Book, p.Version, p.EffectiveFrom, p, p.Digest(), overlaps)
+		if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code == "P0001" {
+			return errors.New(pg.Message)
 		}
 		return err
 	})
