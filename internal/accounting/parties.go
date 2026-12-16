@@ -40,7 +40,7 @@ func ImportParties(ctx context.Context, db DB, data []byte) error {
 	if dec.Decode(new(any)) != io.EOF || !token.MatchString(d.Entity) || len(d.Parties) == 0 {
 		return fmt.Errorf("expected one entity with parties")
 	}
-	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+	return writeTx(ctx, db, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "INSERT INTO accounting_entities VALUES($1) ON CONFLICT DO NOTHING", d.Entity); err != nil {
 			return err
 		}

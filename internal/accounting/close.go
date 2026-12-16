@@ -35,7 +35,7 @@ type Request struct{ Entity, Book, Month, RunID string }
 
 // call runs one close function in its own transaction.
 func call(ctx context.Context, db DB, dst any, sql string, args ...any) error {
-	return closeError(pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error { return tx.QueryRow(ctx, sql, args...).Scan(dst) }))
+	return closeError(writeTx(ctx, db, func(tx pgx.Tx) error { return tx.QueryRow(ctx, sql, args...).Scan(dst) }))
 }
 
 // closeError maps the errors the close functions raise.

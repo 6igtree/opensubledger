@@ -80,6 +80,14 @@ SET LOCAL ROLE osl_owner`)
 	})
 }
 
+// writeTx runs fn in a READ COMMITTED transaction. Checks made after the
+// entity lock must see what earlier holders committed, so the database
+// refuses other isolation levels (osl_lock_entity). Naming the level here
+// keeps writes working whatever default the database or login role sets.
+func writeTx(ctx context.Context, db DB, fn func(pgx.Tx) error) error {
+	return pgx.BeginTxFunc(ctx, db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, fn)
+}
+
 // lock serializes all accounting writes of the entity after checking the book.
 func lock(ctx context.Context, tx pgx.Tx, entity, book string) error {
 	var one int
@@ -197,7 +205,7 @@ func Apply(ctx context.Context, db DB, p Policy, acknowledge ...string) error {
 	if err := p.Validate(); err != nil {
 		return err
 	}
-	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+	return writeTx(ctx, db, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "INSERT INTO accounting_entities VALUES($1) ON CONFLICT DO NOTHING", p.Entity); err != nil {
 			return err
 		}
@@ -438,7 +446,7 @@ func Submit(ctx context.Context, db DB, raws ...json.RawMessage) ([]Submission, 
 	entity := events[0].Entity
 	results := make([]Submission, len(events))
 	var quarantined bool
-	err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+	err := writeTx(ctx, db, func(tx pgx.Tx) error {
 		var known bool
 		if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM accounting_entities WHERE entity=$1)", entity).Scan(&known); err != nil {
 			return err
@@ -791,7 +799,7 @@ func Retry(ctx context.Context, db DB, entity, bk, source, id, op string, versio
 		return RetryResult{}, errors.New("invalid operation ID")
 	}
 	out := RetryResult{OperationID: op, Source: source, EventID: id, RequestedVersion: version}
-	err := pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+	err := writeTx(ctx, db, func(tx pgx.Tx) error {
 		if err := lock(ctx, tx, entity, bk); err != nil {
 			return err
 		}

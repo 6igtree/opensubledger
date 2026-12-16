@@ -1,6 +1,7 @@
 package accounting
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -9,7 +10,8 @@ import (
 
 // The entity lock only serializes writers that read after acquiring it. A
 // transaction with an older snapshot (REPEATABLE READ, SERIALIZABLE) would
-// check against data from before the lock, so every locked write refuses it.
+// check against data from before the lock, so every locked write in the
+// database refuses it, while the Go API always asks for READ COMMITTED.
 func TestLockedWritesNeedReadCommitted(t *testing.T) {
 	ctx, c, c2 := testDB(t)
 	must := func(err error) {
@@ -53,20 +55,55 @@ func TestLockedWritesNeedReadCommitted(t *testing.T) {
 		t.Fatal("a journal added after approval did not make the run stale", got, err)
 	}
 
-	// Intake and policy registration refuse older snapshots the same way.
-	for _, sql := range []string{"SET default_transaction_isolation = 'repeatable read'", "SET default_transaction_isolation = 'serializable'"} {
-		_, err = c.Exec(ctx, sql)
-		must(err)
+	// Through the Go API every write names READ COMMITTED itself, so a
+	// stricter default on the connection, database or login role does not
+	// stop intake, policy registration, retries or the close.
+	approver := connectAs(t, ctx, c, RoleApprover)
+	for n, level := range []string{"repeatable read", "serializable"} {
+		for _, db := range []*pgx.Conn{c, approver} {
+			_, err = db.Exec(ctx, "SET default_transaction_isolation = '"+level+"'")
+			must(err)
+		}
 		late := service[0]
-		late.ID, late.Coverage = "isolated", &Coverage{Items: []string{"service:isolated"}}
-		if _, err := post(ctx, c, late); err == nil || !strings.Contains(err.Error(), "READ COMMITTED") {
-			t.Fatal(sql, "accepted an event", err)
+		late.ID, late.Coverage = fmt.Sprintf("isolated-%d", n), &Coverage{Items: []string{fmt.Sprintf("service:isolated-%d", n)}}
+		_, err = post(ctx, c, late)
+		must(err)
+		v := paymentPolicy(t)
+		v.Version, v.EffectiveFrom = n+2, fmt.Sprintf("2027-0%d-01", n+1)
+		must(Apply(ctx, c, v))
+		// A deposit the book cannot decide, retried unchanged.
+		stray := fmt.Sprintf("stray-%d", n)
+		_, err = Submit(ctx, c, []byte(`{"schema":"opensubledger.accounting-event.v1","entity":"services","source":"bank","id":"`+stray+`",
+"type":"bank.deposit_confirmed","occurred_at":"2027-01-20T10:00:00+09:00","currency":"JPY","amounts":{"gross":{"value":"100"},"net":{"value":"100"},"fee":{"value":"0"}},
+"parties":[{"role":"processor","id":"psp:1"}],"coverage":{"items":["deposit:`+stray+`"]},
+"allocations":[{"item":"capture:unknown","purpose":"capture","amount":"100"}],"transaction_id":"order:42"}`))
+		must(err)
+		retried, err := Retry(ctx, c, p.Entity, p.Book, "bank", stray, "retry-"+stray, 0)
+		must(err)
+		if retried.Result.Status != StatusFailed || retried.Result.Attempt != 2 {
+			t.Fatalf("%+v", retried)
 		}
-		v2 := paymentPolicy(t)
-		v2.Version, v2.EffectiveFrom = 2, "2027-01-01"
-		if err := Apply(ctx, c, v2); err == nil || !strings.Contains(err.Error(), "READ COMMITTED") {
-			t.Fatal(sql, "applied a policy", err)
-		}
+	}
+	closing := Request{p.Entity, p.Book, "2026-12", "serializable-default"}
+	_, err = closing.Prepare(ctx, c)
+	must(err)
+	review, err := LoadReview(ctx, approver, closing.RunID)
+	must(err)
+	_, err = Decide(ctx, approver, closing.RunID, review.Summary.Digest, "tester", true)
+	must(err)
+	if got, err := Confirm(ctx, c, closing.RunID); err != nil || got != "CLOSED" {
+		t.Fatal(got, err)
+	}
+
+	// SQL in a transaction of another level is still refused.
+	tx, err := c.Begin(ctx)
+	must(err)
+	_, err = tx.Exec(ctx, `INSERT INTO accounting_events(entity,source,event_id,event_type,occurred_at,payload,raw,digest)
+ VALUES('services','direct','x','t','2027-01-05T00:00:00Z','{}','','');
+INSERT INTO event_processing(entity,source,event_id,book,attempt,status,accounting_date,policy_version) VALUES('services','direct','x','primary',1,'HELD','2027-01-05',2)`)
+	tx.Rollback(ctx)
+	if err == nil || !strings.Contains(err.Error(), "READ COMMITTED") {
+		t.Fatal("wrote processing under serializable", err)
 	}
 	_, err = c.Exec(ctx, "RESET default_transaction_isolation")
 	must(err)
