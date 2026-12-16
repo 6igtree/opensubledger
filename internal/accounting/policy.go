@@ -20,7 +20,7 @@ import (
 
 // Evaluator identifies the code that turns a policy and an event into a
 // decision. Change it whenever the same inputs could produce another result.
-const Evaluator = "opensubledger-evaluator/1"
+const Evaluator = "opensubledger-evaluator/2"
 
 // A policy is a complete, immutable chart, recognition policy and rule set
 // for one book.
@@ -54,6 +54,7 @@ type CounterpartyRequirement struct {
 // later versions keep it, with the same coverage, or retire it. Name is a
 // display label and may change.
 type Recognizing struct {
+	Measure    *Measure `yaml:"measure" json:"measure,omitempty"`
 	Purpose    string   `yaml:"purpose" json:"purpose"`
 	Name       string   `yaml:"name" json:"name,omitempty"`
 	Status     string   `yaml:"status" json:"status,omitempty"`
@@ -81,6 +82,7 @@ func (r Recognizing) identity() Recognizing {
 }
 
 type Rule struct {
+	Series     *SeriesOperation  `yaml:"series" json:"series,omitempty"`
 	ID         string            `yaml:"id" json:"id"`
 	Event      string            `yaml:"event" json:"event"`
 	Purpose    string            `yaml:"purpose" json:"purpose"`
@@ -207,6 +209,9 @@ func (p Policy) Validate() error {
 		if err := r.validate(); err != nil {
 			return err
 		}
+		if err := r.Measure.validate(accounts); err != nil {
+			return fmt.Errorf("%s: %w", r.Purpose, err)
+		}
 		if purposes[r.Purpose] {
 			return fmt.Errorf("one coverage mode per purpose: %s", r.Purpose)
 		}
@@ -231,7 +236,7 @@ func (p Policy) Validate() error {
 		}
 		switch r.Outcome {
 		case OutcomeNoPosting:
-			if len(r.Postings) != 0 || strings.TrimSpace(r.Reason) == "" {
+			if r.Series != nil || len(r.Postings) != 0 || strings.TrimSpace(r.Reason) == "" {
 				return fmt.Errorf("%s: %s requires a reason and no postings", r.ID, OutcomeNoPosting)
 			}
 			continue
@@ -247,6 +252,10 @@ func (p Policy) Validate() error {
 		}
 		if c, _ := p.recognizing(r.Purpose); c.retired() {
 			return fmt.Errorf("%s: purpose %s is retired", r.ID, r.Purpose)
+		}
+		rp, _ := p.recognizing(r.Purpose)
+		if err := r.Series.validate(r, rp); err != nil {
+			return err
 		}
 		var debit, credit bool
 		tracked := map[string]bool{}

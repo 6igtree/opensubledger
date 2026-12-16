@@ -180,17 +180,23 @@ CREATE TABLE accounting_decisions (
 CREATE INDEX accounting_decisions_period_idx ON accounting_decisions(entity,book,accounting_date);
 
 CREATE TABLE accounting_recognitions (
+ kind text NOT NULL DEFAULT 'initial' CHECK (kind IN ('initial','adjustment','reversal')),
+ series_id bigint NOT NULL REFERENCES accounting_recognitions(id),
+ effect bigint NOT NULL CHECK (effect<>0),
  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
  entity text NOT NULL, book text NOT NULL, source text NOT NULL, event_id text NOT NULL,
  ordinal integer NOT NULL CHECK (ordinal>=0), purpose text NOT NULL, rule_id text NOT NULL,
  coverage_mode text NOT NULL CHECK (coverage_mode IN ('item','scope')), namespace text NOT NULL,
  coverage_count bigint, coverage_total bigint,
- CHECK ((coverage_mode='scope') = (coverage_count>=1 AND coverage_total>=0)),
- CHECK (coverage_mode='scope' OR (coverage_count IS NULL AND coverage_total IS NULL)),
+ CHECK (CASE WHEN kind='initial' AND coverage_mode='scope'
+    THEN coverage_count IS NOT NULL AND coverage_count>=1 AND coverage_total IS NOT NULL AND coverage_total>=0
+    ELSE coverage_count IS NULL AND coverage_total IS NULL END),
  currency text NOT NULL REFERENCES currencies, amount bigint NOT NULL CHECK (amount>0),
+ CHECK (effect=amount OR effect= -amount),
  UNIQUE (entity,book,source,event_id,ordinal), UNIQUE (id,entity,book,purpose), UNIQUE (id,entity,book,currency),
  FOREIGN KEY (entity,book,source,event_id) REFERENCES accounting_decisions
 );
+CREATE INDEX series_history ON accounting_recognitions(series_id,id);
 -- The Registry. One row per purpose and key per book: the final guard
 -- against recognizing the same object twice, whatever the arrival order.
 CREATE TABLE recognition_coverage (
@@ -200,6 +206,7 @@ CREATE TABLE recognition_coverage (
  FOREIGN KEY (recognition_id,entity,book,purpose) REFERENCES accounting_recognitions(id,entity,book,purpose)
 );
 
+CREATE INDEX coverage_by_recognition ON recognition_coverage(recognition_id);
 CREATE TABLE journal_entries (
  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
  recognition_id bigint NOT NULL UNIQUE,
@@ -295,6 +302,13 @@ BEGIN
   OR NEW.definition->'version' IS DISTINCT FROM to_jsonb(NEW.version)
   OR NEW.definition->>'effectiveFrom' IS DISTINCT FROM to_char(NEW.effective_from,'YYYY-MM-DD') THEN
   RAISE EXCEPTION 'policy definition does not match version % of %/%', NEW.version, NEW.entity, NEW.book;
+ END IF;
+ IF EXISTS (SELECT FROM accounting_policies p
+  CROSS JOIN jsonb_array_elements(p.definition->'recognition') a
+  CROSS JOIN jsonb_array_elements(NEW.definition->'recognition') b
+  WHERE (p.entity,p.book)=(NEW.entity,NEW.book) AND a->>'purpose'=b->>'purpose'
+    AND a->'measure' IS DISTINCT FROM b->'measure') THEN
+  RAISE EXCEPTION 'measurement cannot change';
  END IF;
  IF EXISTS (SELECT FROM accounting_policies p WHERE (p.entity,p.book)=(NEW.entity,NEW.book)
      AND (p.version>=NEW.version OR p.effective_from>=NEW.effective_from))
@@ -401,7 +415,8 @@ BEGIN
 END $$;
 -- A recognition needs an active purpose with the same coverage in the
 -- policy version its decision pinned.
-CREATE FUNCTION osl_check_recognition() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION osl_check_recognition() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+DECLARE op jsonb; fact jsonb; origin jsonb; remaining numeric; expected numeric; rel text; posting_date date; latest date;
 BEGIN
  PERFORM osl_require_current(NEW.entity,NEW.book,NEW.source,NEW.event_id);
  IF NOT EXISTS (SELECT FROM accounting_decisions d
@@ -412,6 +427,59 @@ BEGIN
     AND x->>'coverage'=NEW.coverage_mode AND x->>'namespace'=NEW.namespace) THEN
   RAISE EXCEPTION 'purpose % is not active with this coverage in the pinned policy', NEW.purpose;
  END IF;
+ SELECT rule->'series',e.payload,d.accounting_date INTO op,fact,posting_date
+ FROM accounting_decisions d JOIN accounting_policies p ON (p.entity,p.book,p.version)=(d.entity,d.book,d.policy_version)
+ JOIN accounting_events e ON (e.entity,e.source,e.event_id)=(d.entity,d.source,d.event_id)
+ CROSS JOIN jsonb_array_elements(p.definition->'rules') rule
+ WHERE (d.entity,d.book,d.source,d.event_id)=(NEW.entity,NEW.book,NEW.source,NEW.event_id)
+ AND rule->>'id'=NEW.rule_id AND rule->>'purpose'=NEW.purpose AND rule->>'event'=e.event_type;
+ IF NOT FOUND THEN RAISE EXCEPTION 'unknown recognition rule for event'; END IF;
+ IF NEW.kind='initial' THEN
+  IF op IS NOT NULL THEN RAISE EXCEPTION 'series operation cannot claim coverage'; END IF;
+  NEW.series_id:=NEW.id;
+  NEW.effect:=coalesce(NEW.effect,NEW.amount);
+  IF NEW.effect<=0 THEN RAISE EXCEPTION 'initial effect must be positive'; END IF;
+  RETURN NEW;
+ END IF;
+ IF op->>'target' IS DISTINCT FROM NEW.purpose OR op->>'op' IS DISTINCT FROM
+    (CASE NEW.kind WHEN 'adjustment' THEN 'adjust' ELSE 'reverse' END) THEN
+  RAISE EXCEPTION 'series operation does not match policy';
+ END IF;
+ rel:=CASE NEW.kind WHEN 'adjustment' THEN 'corrects' ELSE 'reverses' END;
+ SELECT x INTO STRICT origin FROM jsonb_array_elements(fact->'references') x
+ WHERE x->>'relation' IN ('corrects','reverses');
+ IF origin->>'type' IS DISTINCT FROM 'event' OR origin->>'relation' IS DISTINCT FROM rel THEN
+  RAISE EXCEPTION 'wrong series reference';
+ END IF;
+ expected:=(fact->'amounts'->(op->>'amount')->>'value')::numeric;
+ IF op->>'direction'='decrease' THEN expected:=-expected;
+ ELSIF nullif(btrim(fact->'attributes'->>'reason_code'),'') IS NULL THEN
+  RAISE EXCEPTION 'increase requires reason';
+ END IF;
+ IF expected IS DISTINCT FROM osl_amount(NEW.effect,NEW.currency)::numeric THEN
+  RAISE EXCEPTION 'series input and effect differ';
+ END IF;
+ -- Serialize changes against the immutable initial recognition.
+ SELECT id INTO NEW.series_id FROM accounting_recognitions
+ WHERE (entity,book,purpose,currency)=(NEW.entity,NEW.book,NEW.purpose,NEW.currency)
+ AND source=origin->>'source' AND event_id=origin->>'id' AND kind='initial' FOR UPDATE;
+ IF NOT FOUND THEN
+  IF NOT EXISTS (SELECT FROM accounting_events WHERE entity=NEW.entity AND source=origin->>'source' AND event_id=origin->>'id') THEN
+   RAISE EXCEPTION 'missing series origin; retry after intake';
+  END IF;
+  RAISE EXCEPTION 'SERIES_ORIGIN_MISSING' USING ERRCODE='OSL07';
+ END IF;
+ SELECT sum(r.effect),max(d.accounting_date) INTO remaining,latest FROM accounting_recognitions r
+ JOIN accounting_decisions d ON (d.entity,d.book,d.source,d.event_id)=(r.entity,r.book,r.source,r.event_id)
+ WHERE r.series_id=NEW.series_id;
+ -- An earlier decrease could otherwise make an intermediate balance negative.
+ IF posting_date<latest THEN
+  RAISE EXCEPTION 'SERIES_DATE_CONFLICT' USING ERRCODE='OSL07';
+ END IF;
+ IF remaining<=0 OR (NEW.kind='adjustment' AND remaining+NEW.effect<=0)
+    OR (NEW.kind='reversal' AND remaining+NEW.effect<>0) THEN
+  RAISE EXCEPTION 'SERIES_BALANCE_CONFLICT' USING ERRCODE='OSL07';
+ END IF;
  RETURN NEW;
 END $$;
 CREATE TRIGGER current_decision BEFORE INSERT ON accounting_recognitions FOR EACH ROW EXECUTE FUNCTION osl_check_recognition();
@@ -419,7 +487,7 @@ CREATE FUNCTION osl_check_child() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE r accounting_recognitions;
 BEGIN
  IF TG_TABLE_NAME='recognition_coverage' THEN
-  SELECT * INTO STRICT r FROM accounting_recognitions WHERE id=NEW.recognition_id;
+  SELECT * INTO STRICT r FROM accounting_recognitions WHERE id=NEW.recognition_id AND kind='initial';
  ELSIF TG_TABLE_NAME='journal_entries' THEN
   SELECT * INTO STRICT r FROM accounting_recognitions WHERE id=NEW.recognition_id;
   NEW.accounting_date := (SELECT accounting_date FROM accounting_decisions
@@ -438,7 +506,9 @@ CREATE TRIGGER current_decision BEFORE INSERT ON allocations FOR EACH ROW EXECUT
 -- The recognition and journal exactly as stored, in the shape of the plan.
 CREATE FUNCTION osl_recognition_json(rid bigint) RETURNS jsonb LANGUAGE sql STABLE AS $$
  SELECT jsonb_strip_nulls(jsonb_build_object(
-  'purpose',r.purpose,'rule',r.rule_id,'currency',r.currency,
+  'purpose',r.purpose,'rule',r.rule_id,'currency',r.currency,'kind',r.kind,'effect',osl_amount(r.effect,r.currency),
+  'origin',CASE WHEN r.kind<>'initial' THEN (SELECT jsonb_build_object('source',a.source,'id',a.event_id)
+   FROM accounting_recognitions a WHERE a.id=r.series_id) END,
   'coverage',jsonb_build_object('mode',r.coverage_mode,'namespace',r.namespace,
     'keys',(SELECT jsonb_agg(c.key ORDER BY c.key COLLATE "C") FROM recognition_coverage c WHERE c.recognition_id=r.id),
     'count',r.coverage_count,'total',osl_amount(r.coverage_total,r.currency)),
@@ -457,7 +527,7 @@ CREATE FUNCTION osl_decision_matches(ent text, bk text, src text, ev text) RETUR
  FROM accounting_decisions d WHERE (d.entity,d.book,d.source,d.event_id)=(ent,bk,src,ev)
 $$;
 -- At commit: each entry balanced with both sides, each recognition amount
--- equal to one side, settlements fully allocated, and the whole journal
+-- measured from its journal, settlements fully allocated, and the whole journal
 -- equal to the frozen plan.
 -- Verifies one decision's recognitions and journal. The deferred trigger
 -- runs it at commit on the final state; intake also calls it per book so a
@@ -466,10 +536,16 @@ CREATE FUNCTION osl_verify_decision(ent text, bk text, src text, ev text) RETURN
 BEGIN
  IF EXISTS (SELECT FROM accounting_recognitions r LEFT JOIN journal_entries j ON j.recognition_id=r.id
    LEFT JOIN journal_lines l ON l.entry_id=j.id
-   WHERE (r.entity,r.book,r.source,r.event_id)=(ent,bk,src,ev)
-   GROUP BY r.id,r.amount
-   HAVING count(l.*)<2 OR sum(l.amount) FILTER (WHERE l.side='debit') IS DISTINCT FROM r.amount
-       OR sum(l.amount) FILTER (WHERE l.side='credit') IS DISTINCT FROM r.amount) THEN
+   JOIN accounting_decisions d ON (d.entity,d.book,d.source,d.event_id)=(r.entity,r.book,r.source,r.event_id)
+   JOIN accounting_policies p ON (p.entity,p.book,p.version)=(d.entity,d.book,d.policy_version)
+   CROSS JOIN jsonb_array_elements(p.definition->'recognition') rp
+   WHERE (r.entity,r.book,r.source,r.event_id)=(ent,bk,src,ev) AND rp->>'purpose'=r.purpose
+   GROUP BY r.id,rp
+   HAVING count(l.*)<2 OR sum(l.amount) FILTER (WHERE l.side='debit') IS DISTINCT FROM sum(l.amount) FILTER (WHERE l.side='credit')
+       OR r.effect IS DISTINCT FROM CASE WHEN rp ? 'measure' THEN
+         sum(CASE WHEN l.side=rp->'measure'->>'side' THEN l.amount ELSE -l.amount END)
+           FILTER (WHERE rp->'measure'->'accounts' ? l.account)
+         ELSE sum(l.amount) FILTER (WHERE l.side='debit') END) THEN
   RAISE EXCEPTION 'unbalanced or incomplete journal for %/%', src, ev;
  END IF;
  IF EXISTS (SELECT FROM journal_lines l JOIN journal_entries j ON j.id=l.entry_id
@@ -477,6 +553,11 @@ BEGIN
    WHERE (r.entity,r.book,r.source,r.event_id)=(ent,bk,src,ev) AND l.item='settle'
    AND l.amount IS DISTINCT FROM (SELECT sum(a.amount) FROM allocations a WHERE (a.entry_id,a.line_no)=(l.entry_id,l.line_no))) THEN
   RAISE EXCEPTION 'settlement not fully allocated for %/%', src, ev;
+ END IF;
+ IF EXISTS (SELECT FROM accounting_recognitions r
+   WHERE (r.entity,r.book,r.source,r.event_id)=(ent,bk,src,ev) AND r.kind='initial'
+   AND NOT EXISTS (SELECT FROM recognition_coverage c WHERE c.recognition_id=r.id)) THEN
+  RAISE EXCEPTION 'initial recognition without coverage';
  END IF;
  IF NOT osl_decision_matches(ent,bk,src,ev) THEN
   RAISE EXCEPTION 'journal differs from the decision plan for %/%', src, ev;
@@ -528,6 +609,10 @@ BEGIN
  SELECT * INTO o FROM journal_lines WHERE (entry_id,line_no)=(NEW.target_entry_id,NEW.target_line_no);
  SELECT accounting_date INTO s_date FROM journal_entries WHERE id=s.entry_id;
  SELECT accounting_date INTO o_date FROM journal_entries WHERE id=o.entry_id;
+ IF EXISTS (SELECT FROM journal_entries j JOIN accounting_recognitions r ON r.id=j.recognition_id
+    WHERE j.id=s.entry_id AND r.kind<>'initial' AND r.series_id<>(SELECT recognition_id FROM journal_entries WHERE id=o.entry_id)) THEN
+  RAISE EXCEPTION 'allocation outside the series';
+ END IF;
  IF s.item IS DISTINCT FROM 'settle' OR o.item IS DISTINCT FROM 'open'
     OR (o.entity,o.book,o.account,o.party) IS DISTINCT FROM (s.entity,s.book,s.account,s.party)
     OR o.side=s.side OR o_date>s_date

@@ -697,11 +697,21 @@ func decide(ctx context.Context, tx pgx.Tx, bk string, p Policy, date string, e 
 	if rb := sp.Rollback(ctx); rb != nil {
 		return errors.Join(err, rb)
 	}
+	if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code == "OSL07" {
+		return a.insert(ctx, tx, e, StatusHeld, &Hold{Reason: pg.Message}, nil)
+	}
 	f := bookFailure(ctx, err)
 	if f == nil {
 		return err
 	}
 	return a.insert(ctx, tx, e, StatusFailed, nil, f)
+}
+
+func signedMinor(s string, minor func(string) int64) int64 {
+	if n, neg := strings.CutPrefix(s, "-"); neg {
+		return -minor(n)
+	}
+	return minor(s)
 }
 
 // record writes a decision and everything recognized under it.
@@ -719,13 +729,13 @@ func record(ctx context.Context, tx pgx.Tx, a attempt, p Policy, d Decision, e E
 	minor := func(s string) int64 { n, _ := money.Parse(cur, s); return n.Minor }
 	for i, r := range d.Recognitions {
 		var count, total *int64
-		if r.Coverage.Mode == CoverageScope {
+		if r.Kind == "initial" && r.Coverage.Mode == CoverageScope {
 			t := minor(r.Coverage.Total)
 			count, total = &r.Coverage.Count, &t
 		}
 		var rid, entry int64
-		err = tx.QueryRow(ctx, `INSERT INTO accounting_recognitions(entity,book,source,event_id,ordinal,purpose,rule_id,coverage_mode,namespace,coverage_count,coverage_total,currency,amount)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id`, e.Entity, bk, e.Source, e.ID, i, r.Purpose, r.Rule, r.Coverage.Mode, r.Coverage.Namespace, count, total, r.Currency, minor(r.Amount)).Scan(&rid)
+		err = tx.QueryRow(ctx, `INSERT INTO accounting_recognitions(entity,book,source,event_id,ordinal,purpose,rule_id,coverage_mode,namespace,coverage_count,coverage_total,currency,amount,kind,effect)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING id`, e.Entity, bk, e.Source, e.ID, i, r.Purpose, r.Rule, r.Coverage.Mode, r.Coverage.Namespace, count, total, r.Currency, minor(r.Amount), r.Kind, signedMinor(r.Effect, minor)).Scan(&rid)
 		if err != nil {
 			return err
 		}

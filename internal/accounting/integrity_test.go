@@ -148,7 +148,7 @@ func TestCommitChecks(t *testing.T) {
 						version = 2
 					}
 					err := exec(`INSERT INTO accounting_events(entity,source,event_id,event_type,occurred_at,payload,raw,digest)
- VALUES('services','direct','x','t','2026-12-15T00:00:00Z','{}','','')`)
+ VALUES('services','direct','x','service.completed','2026-12-15T00:00:00Z','{}','','')`)
 					if err == nil {
 						err = exec(`INSERT INTO event_processing(entity,source,event_id,book,attempt,status,accounting_date,policy_version) VALUES('services','direct','x','primary',1,'COMPLETED','2026-12-15',$1)`, version)
 					}
@@ -159,7 +159,7 @@ func TestCommitChecks(t *testing.T) {
 					}
 					if err == nil && scenario == "no_posting_journal" {
 						err = exec(`INSERT INTO accounting_recognitions(entity,book,source,event_id,ordinal,purpose,rule_id,coverage_mode,namespace,currency,amount)
- VALUES('services','primary','direct','x',0,'service','r','item','services','JPY',1)`)
+ VALUES('services','primary','direct','x',0,'service','service-revenue','item','services','JPY',1)`)
 					}
 					return err
 				case "over_allocation":

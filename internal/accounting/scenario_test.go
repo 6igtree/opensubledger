@@ -84,6 +84,11 @@ func TestScenarios(t *testing.T) {
 	expect("05-partial-payment.jsonl", "COMPLETED/RECOGNIZE")
 	// 6. A reduction is a new recognition linked to the original, not an edit.
 	expect("06-correction.jsonl", "COMPLETED/RECOGNIZE")
+	series, err := Series(ctx, c, p.Entity, p.Book, "dispatch", "d1", "sales")
+	must(err)
+	if len(series) != 2 || series[1].Effect != "-2000" || series[1].Balance != "18000" {
+		t.Fatal(series)
+	}
 	// 7. A delivery that happened in closed December is held with its
 	// occurrence date; nothing is posted into December or moved to January.
 	late := expect("07-late-event.jsonl", "HELD/CLOSED_PERIOD")[0]
@@ -92,7 +97,7 @@ func TestScenarios(t *testing.T) {
 	}
 	// 8. Externally calculated tax is posted as supplied and kept on the event.
 	taxed := expect("08-external-tax.jsonl", "COMPLETED/RECOGNIZE")[0].Decision.Recognitions[0]
-	if taxed.Amount != "22000" || taxed.Lines[2].Account != "tax_received" || taxed.Lines[2].Amount != "2000" {
+	if taxed.Amount != "20000" || taxed.Effect != "20000" || taxed.Lines[2].Account != "tax_received" || taxed.Lines[2].Amount != "2000" {
 		t.Fatal(taxed)
 	}
 	s, err := Lookup(ctx, c, "demo", "billing", "invoice-2")

@@ -22,8 +22,11 @@ type Decision struct {
 }
 
 // Recognition fixes what was recognized, for which purpose and amount. Its
-// journal entry is balanced and the amount counts one side only.
+// journal entry is balanced and measurement excludes unrelated accounts.
 type Recognition struct {
+	Kind     string        `json:"kind"`
+	Effect   string        `json:"effect"`
+	Origin   *Origin       `json:"origin,omitempty"`
 	Purpose  string        `json:"purpose"`
 	Rule     string        `json:"rule"`
 	Currency string        `json:"currency"`
@@ -36,7 +39,7 @@ type Recognition struct {
 type Covered struct {
 	Mode      string   `json:"mode"`
 	Namespace string   `json:"namespace"`
-	Keys      []string `json:"keys"`
+	Keys      []string `json:"keys,omitempty"`
 	Count     int64    `json:"count,omitempty"`
 	Total     string   `json:"total,omitempty"`
 }
@@ -104,7 +107,12 @@ rules:
 			return out, nil
 		}
 		rp, _ := p.recognizing(r.Purpose)
-		covered, err := p.cover(rp, e)
+		covered := Covered{Mode: rp.Coverage, Namespace: rp.Namespace}
+		if r.Series == nil {
+			covered, err = p.cover(rp, e)
+		} else if e.Coverage != nil {
+			return Decision{}, fmt.Errorf("%s: series operation cannot claim new coverage", r.ID)
+		}
 		if err != nil {
 			return Decision{}, fmt.Errorf("%s: %w", r.ID, err)
 		}
@@ -142,7 +150,9 @@ rules:
 		if sums["debit"] != sums["credit"] {
 			return Decision{}, fmt.Errorf("%s: unbalanced journal", r.ID)
 		}
-		rec.Amount = sums["debit"].String()
+		if err := rec.measure(cur, rp, r.Series, e, sums["debit"]); err != nil {
+			return Decision{}, fmt.Errorf("%s: %w", r.ID, err)
+		}
 		out.Recognitions = append(out.Recognitions, rec)
 	}
 	if len(out.Recognitions) == 0 {

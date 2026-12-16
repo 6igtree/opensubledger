@@ -49,6 +49,29 @@ Go 1.26 以上の環境では `docker compose run --rm core` の部分を `go ru
 
 対象はスキーマ検証に成功した入力と登録済み原本との衝突です。初回バッチ内だけで同じキーの内容が競合した場合は、どちらも原本に選ばずバッチ全体をロールバックします。開発用DBの既存スキーマは init で更新されないため、新規DBで検証してください。
 
+## 認識系列と金額の確認
+
+[共通シナリオ](../examples/scenarios/README.md)で配送、部分入金、減額を登録後、次のコマンドで認識系列を取得します。起点と訂正のどちらを指定しても、同じ履歴を登録順で返します。
+
+```sh
+docker compose run --rm core series demo primary dispatch d1 sales
+docker compose run --rm core series demo primary billing adjust-1 sales
+```
+
+| 記録 | 認識額への影響 effect | 売上の系列残額 balance | 売掛残額（balancesで確認） |
+|---|---:|---:|---:|
+| 配送完了 | +20,000 | 20,000 | 20,000 |
+| 12,000入金 | 売上系列への追加なし | 20,000 | 8,000 |
+| 2,000減額 | −2,000 | 18,000 | 6,000 |
+
+[方針例](../examples/scenarios/policy.yaml)の recognition で `measure: {accounts: [revenue], side: credit}` を指定すると、売上科目の貸方から借方を引いた純額が effect になります。amount は絶対値です。税等を含む仕訳全体では貸借一致を別途検証します。測定科目を省略した目的は借方合計で初回認識のみ行います。登録済みの測定定義は変更できません。
+
+- ルールの purpose は初回と同じにします。訂正は `series: {op: adjust, target: sales, amount: reduction, direction: decrease}` とし、入力の references で初回イベントを corrects として1件指定します。新しい coverage を指定しません。増額は increase と理由 attributes.reason_code が必要です。
+- 全額取消は `series: {op: reverse, target: sales, amount: cancellation, direction: decrease}` と reverses 参照を使います。取消額の指定が必要です。取消後も初回キーは保持されます。承認付き再認識は未実装です。
+- 残額を超える減額、残額をゼロにする部分減額、残額と一致しない全額取消は SERIES_BALANCE_CONFLICT で保留します。直前の計上より早い会計日は SERIES_DATE_CONFLICT で保留します。
+- 参照先のイベントが未着なら FAILED となり、到着後に retry できます。受信済みでも対象の初回認識がない場合は SERIES_ORIGIN_MISSING で保留します。preview は方針と入力だけを検証し、DBにある原認識・残額の照合は submit 時に行います。
+- 配賦は原認識の未消込項目に限定します。系列操作で新しい未消込項目を作るルールは未対応です。
+
 ## 月次締めと Temporal
 
 CLIとWorkerは同じ版を使います。正式リリース前はDBの移行を提供しないため、スキーマが変わったら開発用DBを作り直してください（`docker compose down -v`）。締めの申請と判断には TEMPORAL_ADDRESS が必要です。

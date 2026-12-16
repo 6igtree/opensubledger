@@ -1,10 +1,10 @@
 # 0005 対象の占有と認識の系列を分ける
 
-2026-12-16 採用。Phase 2 で実装する。[0004](0004-recognition-policy.md) の Registry を前提に、訂正・取消・再認識を扱う。
+2026-12-16 採用。Phase 2 の目標仕様。現在の実装範囲は[利用手順](../accounting.md)と[ロードマップ](../../ROADMAP.md)に記す。[0004](0004-recognition-policy.md) の Registry を前提に、訂正・取消・再認識を扱う。
 
 ## 背景
 
-Phase 1 の訂正（[06-correction](../../examples/scenarios/06-correction.jsonl)）は、元の売上とは別の目的 `sales_adjustment` と別のキー `adjustment:1` を使う独立した認識である。元イベントへの `corrects` 参照は記録するが、次のことは保証していない。
+Phase 1 の旧訂正例は、元の売上とは別の目的 `sales_adjustment` と別のキー `adjustment:1` を使う独立した認識である。元イベントへの `corrects` 参照は記録するが、次のことは保証していない。
 
 - 訂正が元の認識に結び付くこと（参照のない減額も登録できる）。
 - 減額の累計が元の認識額を超えないこと（現状は売掛金の消込残額でしか止まらない。全額入金後の減額は別の科目に逃がせてしまう）。

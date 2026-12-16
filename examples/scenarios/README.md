@@ -30,6 +30,7 @@ docker compose run --rm core submit examples/scenarios/04-payment-failed.jsonl
 docker compose run --rm core submit examples/scenarios/02-campaign-rebate.jsonl
 docker compose run --rm core submit examples/scenarios/05-partial-payment.jsonl
 docker compose run --rm core submit examples/scenarios/06-correction.jsonl
+docker compose run --rm core series demo primary dispatch d1 sales
 docker compose run --rm core submit examples/scenarios/07-late-event.jsonl
 docker compose run --rm core submit examples/scenarios/08-external-tax.jsonl
 docker compose run --rm core held demo primary 2026-12
@@ -40,5 +41,5 @@ docker compose run --rm core balances demo primary 2027-01
 
 ## この例で扱わないこと
 
-- 保留の解決（承認して計上・却下）と、訂正額が原認識を超えないことの検査は Phase 2 です。
+- [売上系列](../../docs/accounting.md)では減額後の残額を検査します。保留の解決と承認付き再認識は未実装です。
 - 税額の計算・検証はしません。税額は上流から受け取り、方針が科目に振り分けるだけです。
