@@ -30,7 +30,7 @@ docker compose run --rm -v "$HOME/accounting:/config:ro" core rules apply /confi
 docker compose run --rm -v "$HOME/accounting:/config:ro" core submit /config/event.json
 ```
 
-Go 1.26 以上の環境では `docker compose run --rm core` の部分を `go run ./cmd/opensubledger` に置き換えられます。validate と preview は Go 単体で動きます。DBを使う処理は、ロールごとの接続先を環境変数で指定します。`init` は OPENSUBLEDGER_ADMIN_URL（ロールを作成でき osl_owner になれる管理者）、`approve`・`reject`・`approve-reinstatement`・`reject-reinstatement`・`dismiss-conflict` は OPENSUBLEDGER_APPROVER_URL（osl_approver）、その他は OPENSUBLEDGER_DATABASE_URL（osl_app）です。`init` は osl_owner・osl_app・osl_approver がなければログインなしで作成し、スキーマのすべてのオブジェクトを osl_owner の所有にします。ログインの付与は環境ごとに行います。Compose は [scripts/postgres-roles.sql](../scripts/postgres-roles.sql) で開発用のログインを作ります。
+Go 1.26 以上の環境では `docker compose run --rm core` の部分を `go run ./cmd/opensubledger` に置き換えられます。validate と preview は Go 単体で動きます。DBを使う処理は、ロールごとの接続先を環境変数で指定します。`init` は OPENSUBLEDGER_ADMIN_URL（ロールを作成でき osl_owner になれる管理者）、`approve`・`reject`・`approve-reinstatement`・`reject-reinstatement`・`withdraw-reinstatement`・`dismiss-conflict` は OPENSUBLEDGER_APPROVER_URL（osl_approver）、その他は OPENSUBLEDGER_DATABASE_URL（osl_app）です。`init` は osl_owner・osl_app・osl_approver がなければログインなしで作成し、スキーマのすべてのオブジェクトを osl_owner の所有にします。ログインの付与は環境ごとに行います。Compose は [scripts/postgres-roles.sql](../scripts/postgres-roles.sql) で開発用のログインを作ります。
 
 ## 登録済みイベントと内容が異なる再送
 
@@ -94,7 +94,15 @@ docker compose run --rm core post-reinstatement series_demo restore
 docker compose run --rm core series series_demo primary projects e3 service_revenue
 ```
 
-申請と承認はDBに保存され、計上時に内部イベントと仕訳を同時に確定します。通信断後は同じ操作IDで再実行できます。対象月までに PENDING（未承認）または APPROVED（承認後、未計上）の申請があると締めは止まります。先に別の再認識が計上された場合や、対象日に適用される方針版が変わった場合は STALE となり、その承認は再利用できません。却下・失効後に改めて申請する場合は新しい操作IDを使います。
+申請と承認はDBに保存され、計上時に内部イベントと仕訳を同時に確定します。通信断後は同じ操作IDで再実行できます。対象月までに PENDING（未承認）または APPROVED（承認後、未計上）の申請があると締めは止まります。先に別の再認識が計上された場合や、対象日に適用される方針版が変わった場合は STALE となり、その承認は再利用できません。
+
+承認後・計上前に金額や証憑の誤りが判明した場合は、承認者が理由を付けて取り下げます。承認の記録は変えずに取り下げを追記し、申請は WITHDRAWN となって計上できず、締めも止めません。取り下げの記録は締めのダイジェストに含まれます。
+
+```sh
+docker compose run --rm core withdraw-reinstatement series_demo restore DIGEST reviewer1 "証憑の金額は70,000円"
+```
+
+却下・失効・取り下げの後に改めて申請する場合は新しい操作IDを使います。
 
 ## 月次締めと Temporal
 

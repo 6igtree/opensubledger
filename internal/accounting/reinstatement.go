@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -27,13 +28,31 @@ type Reinstatement struct {
 	Reviewer    string     `json:"reviewer,omitempty"`
 	DecidedBy   string     `json:"decided_by,omitempty"`
 	DecidedAt   *time.Time `json:"decided_at,omitempty"`
+	// Withdrawal is recorded besides the approval, which stays as it was.
+	Withdrawal *Withdrawal `json:"withdrawal,omitempty"`
+}
+
+type Withdrawal struct {
+	Reviewer  string    `json:"reviewer"`
+	Reason    string    `json:"reason"`
+	DecidedBy string    `json:"decided_by"`
+	DecidedAt time.Time `json:"decided_at"`
 }
 
 func readReinstatement(ctx context.Context, tx pgx.Tx, entity, id string) (Reinstatement, error) {
 	var r Reinstatement
+	var w struct {
+		reviewer, reason, by *string
+		at                   *time.Time
+	}
 	err := tx.QueryRow(ctx, `SELECT book,payload,decision,reversal_id,digest,status,requested_at,requested_by,
- coalesce(reviewer,''),coalesce(decided_by,''),decided_at FROM osl_reinstatements WHERE entity=$1 AND operation_id=$2`, entity, id).
-		Scan(&r.Book, &r.Event, &r.Decision, &r.ReversalID, &r.Digest, &r.Status, &r.RequestedAt, &r.RequestedBy, &r.Reviewer, &r.DecidedBy, &r.DecidedAt)
+ coalesce(reviewer,''),coalesce(decided_by,''),decided_at,withdrawal_reviewer,withdrawal_reason,withdrawn_by,withdrawn_at
+ FROM osl_reinstatements WHERE entity=$1 AND operation_id=$2`, entity, id).
+		Scan(&r.Book, &r.Event, &r.Decision, &r.ReversalID, &r.Digest, &r.Status, &r.RequestedAt, &r.RequestedBy, &r.Reviewer, &r.DecidedBy, &r.DecidedAt,
+			&w.reviewer, &w.reason, &w.by, &w.at)
+	if err == nil && w.at != nil {
+		r.Withdrawal = &Withdrawal{*w.reviewer, *w.reason, *w.by, *w.at}
+	}
 	return r, err
 }
 
@@ -113,6 +132,17 @@ func DecideReinstatement(ctx context.Context, db DB, entity, id, digest, reviewe
 	}
 	var state string
 	err := call(ctx, db, &state, "SELECT osl_decide_reinstatement($1,$2,$3,$4,$5)", entity, id, digest, reviewer, approve)
+	return state, err
+}
+
+// WithdrawReinstatement takes back an approval found wrong before posting,
+// with the reason. Only the approver role can.
+func WithdrawReinstatement(ctx context.Context, db DB, entity, id, digest, reviewer, reason string) (string, error) {
+	if !ValidReviewer(reviewer) || strings.TrimSpace(reason) == "" {
+		return "", errors.New("reviewer and reason required")
+	}
+	var state string
+	err := call(ctx, db, &state, "SELECT osl_withdraw_reinstatement($1,$2,$3,$4,$5)", entity, id, digest, reviewer, reason)
 	return state, err
 }
 

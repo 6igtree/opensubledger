@@ -229,6 +229,9 @@ CREATE TABLE accounting_recognitions (
     ELSE coverage_count IS NULL AND coverage_total IS NULL END),
  currency text NOT NULL REFERENCES currencies, amount bigint NOT NULL CHECK (amount>0),
  CHECK (effect=amount OR effect= -amount),
+ -- The evaluator matches at most one rule per purpose, so an event has one
+ -- recognition per purpose and book, and a series one origin.
+ UNIQUE (entity,book,source,event_id,purpose),
  UNIQUE (entity,book,source,event_id,ordinal), UNIQUE (id,entity,book,purpose), UNIQUE (id,entity,book,currency),
  FOREIGN KEY (entity,book,source,event_id) REFERENCES accounting_decisions
 );
@@ -326,12 +329,18 @@ CREATE TABLE reinstatement_reviews (
  decided_by text NOT NULL, decided_at timestamptz NOT NULL DEFAULT clock_timestamp(),
  PRIMARY KEY(entity,operation_id), FOREIGN KEY(entity,operation_id) REFERENCES reinstatement_requests
 );
+-- An approval found wrong before posting is withdrawn, never changed.
+CREATE TABLE reinstatement_withdrawals (
+ entity text, operation_id text, reviewer text NOT NULL CHECK(btrim(reviewer)<>''), reason text NOT NULL CHECK(btrim(reason)<>''),
+ decided_by text NOT NULL, decided_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ PRIMARY KEY(entity,operation_id), FOREIGN KEY(entity,operation_id) REFERENCES reinstatement_reviews
+);
 
 -- Every accounting record is append-only, including TRUNCATE.
 DO $$
 DECLARE t text;
 BEGIN
- FOREACH t IN ARRAY ARRAY['reinstatement_requests','reinstatement_reviews','currencies','accounting_entities','accounting_books','accounting_policies',
+ FOREACH t IN ARRAY ARRAY['reinstatement_requests','reinstatement_reviews','reinstatement_withdrawals','currencies','accounting_entities','accounting_books','accounting_policies',
   'event_quarantine','quarantine_dismissals','accounting_events','event_references','event_processing','accounting_closes','accounting_decisions',
   'accounting_recognitions','recognition_coverage','journal_entries','journal_lines','allocations',
   'accounting_snapshots','close_reviews','close_approvals','close_results','counterparties','counterparty_roles','counterparty_refs'] LOOP
@@ -455,14 +464,17 @@ CREATE TRIGGER request_reinstatement BEFORE INSERT ON reinstatement_requests
 
 CREATE VIEW osl_reinstatements AS
  SELECT q.*,a.approve,a.reviewer,a.decided_by,a.decided_at,
+ w.reviewer AS withdrawal_reviewer,w.reason AS withdrawal_reason,w.decided_by AS withdrawn_by,w.decided_at AS withdrawn_at,
  CASE WHEN NOT a.approve THEN 'REJECTED'
  WHEN EXISTS(SELECT FROM accounting_recognitions r WHERE r.entity=q.entity AND r.book=q.book
   AND r.source='osl.reinstatement' AND r.event_id=q.operation_id AND r.kind='re_recognition') THEN 'POSTED'
+ WHEN w.operation_id IS NOT NULL THEN 'WITHDRAWN'
  WHEN q.policy_version IS DISTINCT FROM osl_policy_in_force(q.entity,q.book,q.accounting_date)
  OR EXISTS(SELECT FROM accounting_recognitions r WHERE r.series_id=rev.series_id AND r.id>rev.id) THEN 'STALE'
  WHEN a.approve THEN 'APPROVED' ELSE 'PENDING' END AS status
  FROM reinstatement_requests q JOIN accounting_recognitions rev ON rev.id=q.reversal_id
- LEFT JOIN reinstatement_reviews a ON (a.entity,a.operation_id)=(q.entity,q.operation_id);
+ LEFT JOIN reinstatement_reviews a ON (a.entity,a.operation_id)=(q.entity,q.operation_id)
+ LEFT JOIN reinstatement_withdrawals w ON (w.entity,w.operation_id)=(q.entity,q.operation_id);
 
 -- Even direct inserts must commit the reserved event with its approved recognition.
 CREATE FUNCTION osl_check_reinstatement_event() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -491,6 +503,24 @@ BEGIN
  IF r.status<>'PENDING' THEN RAISE EXCEPTION 'stale request' USING ERRCODE='OSL04'; END IF;
  INSERT INTO reinstatement_reviews(entity,operation_id,approve,reviewer,decided_by) VALUES(ent,op,yes,who,session_user);
  RETURN CASE WHEN yes THEN 'APPROVED' ELSE 'REJECTED' END;
+END $$;
+
+-- Only an approved request that is not posted can be withdrawn. It then
+-- cannot be posted and no longer blocks closes; the approval stays as
+-- recorded. Repeating the same withdrawal returns the same state.
+CREATE FUNCTION osl_withdraw_reinstatement(ent text,op text,reviewed text,who text,why text)
+RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$
+DECLARE r osl_reinstatements%ROWTYPE;
+BEGIN
+ PERFORM osl_lock_entity(ent);
+ SELECT * INTO STRICT r FROM osl_reinstatements WHERE entity=ent AND operation_id=op;
+ IF r.digest IS DISTINCT FROM reviewed THEN RAISE EXCEPTION 'digest mismatch' USING ERRCODE='OSL03'; END IF;
+ IF r.status='WITHDRAWN' AND (r.withdrawal_reviewer,r.withdrawal_reason,r.withdrawn_by)=(who,why,session_user::text) THEN
+  RETURN r.status;
+ END IF;
+ IF r.status<>'APPROVED' THEN RAISE EXCEPTION 'reinstatement % is %', op, r.status USING ERRCODE='OSL09'; END IF;
+ INSERT INTO reinstatement_withdrawals(entity,operation_id,reviewer,reason,decided_by) VALUES(ent,op,who,why,session_user);
+ RETURN 'WITHDRAWN';
 END $$;
 
 CREATE FUNCTION osl_check_processing() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -614,6 +644,12 @@ BEGIN
    RAISE EXCEPTION 'missing series origin; retry after intake';
   END IF;
   RAISE EXCEPTION 'SERIES_ORIGIN_MISSING' USING ERRCODE='OSL07';
+ END IF;
+ -- A series is ordered by id: stale approvals, the latest reversal and the
+ -- history read it so. Under the origin's lock, a record must follow every
+ -- record of its series, whatever id a writer supplies.
+ IF EXISTS (SELECT FROM accounting_recognitions WHERE series_id=NEW.series_id AND id>=NEW.id) THEN
+  RAISE EXCEPTION 'series records must be appended in order';
  END IF;
  SELECT sum(r.effect),max(d.accounting_date) INTO remaining,latest FROM accounting_recognitions r
  JOIN accounting_decisions d ON (d.entity,d.book,d.source,d.event_id)=(r.entity,r.book,r.source,r.event_id)
@@ -865,7 +901,8 @@ BEGIN
     ORDER BY q.source COLLATE "C",q.event_id COLLATE "C",q.digest COLLATE "C"),'[]')
  INTO blocked,conflicts FROM osl_quarantine_scope(ent,bk,period) q
  LEFT JOIN quarantine_dismissals d USING(entity,source,event_id,digest);
- SELECT jsonb_agg(jsonb_build_array(operation_id,digest,status) ORDER BY operation_id COLLATE "C"),
+ SELECT jsonb_agg(jsonb_build_array(operation_id,digest,status,withdrawal_reviewer,withdrawal_reason,withdrawn_by,withdrawn_at AT TIME ZONE 'UTC')
+   ORDER BY operation_id COLLATE "C"),
   coalesce(bool_or(status IN ('PENDING','APPROVED')),false) INTO requests,pending
  FROM osl_reinstatements WHERE entity=ent AND book=bk AND accounting_date<next;
  reconciled := NOT pending AND NOT mismatch AND debit=credit AND NOT blocked;
@@ -1005,6 +1042,8 @@ BEGIN
  EXECUTE 'GRANT EXECUTE ON FUNCTION osl_dismiss_conflict(text,text,text,text,text,text) TO osl_approver';
  EXECUTE 'REVOKE EXECUTE ON FUNCTION osl_decide_reinstatement(text,text,text,text,boolean) FROM PUBLIC';
  EXECUTE 'GRANT EXECUTE ON FUNCTION osl_decide_reinstatement(text,text,text,text,boolean) TO osl_approver';
+ EXECUTE 'REVOKE EXECUTE ON FUNCTION osl_withdraw_reinstatement(text,text,text,text,text) FROM PUBLIC';
+ EXECUTE 'GRANT EXECUTE ON FUNCTION osl_withdraw_reinstatement(text,text,text,text,text) TO osl_approver';
  EXECUTE 'GRANT INSERT ON reinstatement_requests, event_quarantine, accounting_entities, accounting_books, accounting_policies, accounting_events, event_references,
   event_processing, accounting_decisions, accounting_recognitions, recognition_coverage, journal_entries, journal_lines,
   allocations, counterparties, counterparty_roles, counterparty_refs TO osl_app';

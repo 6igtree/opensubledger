@@ -16,6 +16,7 @@ var (
 	ErrPeriodOrder          = errors.New("close months in sequence from the first activity, check for gaps in existing closes")
 	ErrDigest               = errors.New("the digest differs from the stored review")
 	ErrDecided              = errors.New("the review was already decided or is no longer pending")
+	ErrNotWithdrawable      = errors.New("only an approved reinstatement that is not posted can be withdrawn")
 )
 
 // Review is what an approver sees and approves; the digest identifies its
@@ -59,6 +60,8 @@ func closeError(err error) error {
 		return ErrQuarantine
 	case pg.Code == "OSL04":
 		return ErrDecided
+	case pg.Code == "OSL09":
+		return ErrNotWithdrawable
 	}
 	return err
 }

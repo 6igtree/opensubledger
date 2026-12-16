@@ -96,10 +96,11 @@ func TestPeriodOrderDuringReview(t *testing.T) {
 
 // Writers that bypass the application, including SQL in the same
 // transaction as a genuine decision, cannot commit a journal that differs
-// from the plan frozen with its decision.
+// from the plan frozen with its decision. A second recognition of the same
+// event and purpose is refused when written.
 func TestCommitChecks(t *testing.T) {
 	for scenario, want := range map[string]string{
-		"extra_line": "unbalanced or incomplete", "extra_recognition": "incomplete journal", "decision_only": "differs from the decision plan",
+		"extra_line": "unbalanced or incomplete", "extra_recognition": "event_id_purpose_key", "decision_only": "differs from the decision plan",
 		"no_posting_journal": "incomplete journal", "wrong_version": "not in force", "over_allocation": "exceeds the remainder",
 	} {
 		t.Run(scenario, func(t *testing.T) {

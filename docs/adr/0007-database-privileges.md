@@ -16,7 +16,7 @@ Phase 1 は、アプリケーションもテストもテーブルの所有者（
 |---|---|---|
 | osl_owner | スキーマ・関数・トリガーの所有。`init` だけが使う | ログイン不可。`init` は SET ROLE で使う |
 | osl_app | CLI・Worker・API の実行 | 会計表の SELECT と、下記の INSERT のみ。UPDATE・DELETE・TRUNCATE・TRIGGER・スキーマへの CREATE は与えない。承認関数の実行権限も与えない |
-| osl_approver | 締めの承認・差し戻し | 承認関数の実行のみ。会計表への書き込み権限はない |
+| osl_approver | 締めの承認・差し戻し、衝突の却下、再認識の承認・却下・取り下げ | 承認関数の実行のみ。会計表への書き込み権限はない |
 
 所有者でない osl_app はトリガーを無効化・変更できない。PostgreSQL 15 以降で付与できる `session_replication_role` の SET 権限も与えない。スーパーユーザーは引き続きすべてを迂回できるため、締め時の再照合（多重防御）は残す。
 

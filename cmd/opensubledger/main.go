@@ -31,6 +31,7 @@ opensubledger dismiss-conflict ENTITY SOURCE EVENT_ID DIGEST REVIEWER REASON
 opensubledger request-reinstatement BOOK EVENT.json
 opensubledger reinstatement ENTITY OPERATION_ID
 opensubledger approve-reinstatement|reject-reinstatement ENTITY OPERATION_ID DIGEST REVIEWER
+opensubledger withdraw-reinstatement ENTITY OPERATION_ID DIGEST REVIEWER REASON
 opensubledger post-reinstatement ENTITY OPERATION_ID
 opensubledger series ENTITY BOOK SOURCE EVENT_ID PURPOSE
 opensubledger show ENTITY SOURCE EVENT_ID
@@ -45,7 +46,7 @@ opensubledger approve|reject RUN_ID REVIEWER`
 
 // arity lists the argument count of each command, including its name.
 var arity = map[string]int{
-	"request-reinstatement": 3, "reinstatement": 3, "approve-reinstatement": 5, "reject-reinstatement": 5, "post-reinstatement": 3,
+	"request-reinstatement": 3, "reinstatement": 3, "approve-reinstatement": 5, "reject-reinstatement": 5, "withdraw-reinstatement": 6, "post-reinstatement": 3,
 	"series": 6, "quarantine": 4, "dismiss-conflict": 7, "init": 1, "parties": 3, "party-code": 5, "rules": 3, "preview": 3, "submit": 2, "show": 4, "replay": 5, "retry": 6,
 	"trace": 4, "held": 4, "balances": 4, "journal": 4, "party-balances": 4, "close": 4, "review": 2, "approve": 3, "reject": 3,
 }
@@ -111,7 +112,7 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 	switch op {
 	case "init":
 		env = "OPENSUBLEDGER_ADMIN_URL"
-	case "approve", "reject", "dismiss-conflict", "approve-reinstatement", "reject-reinstatement":
+	case "approve", "reject", "dismiss-conflict", "approve-reinstatement", "reject-reinstatement", "withdraw-reinstatement":
 		env = "OPENSUBLEDGER_APPROVER_URL"
 	}
 	url := os.Getenv(env)
@@ -182,6 +183,8 @@ func execute(ctx context.Context, db accounting.DB, args []string, w io.Writer) 
 		return accounting.GetReinstatement(ctx, db, args[1], args[2])
 	case "approve-reinstatement", "reject-reinstatement":
 		return accounting.DecideReinstatement(ctx, db, args[1], args[2], args[3], args[4], args[0] == "approve-reinstatement")
+	case "withdraw-reinstatement":
+		return accounting.WithdrawReinstatement(ctx, db, args[1], args[2], args[3], args[4], args[5])
 	case "post-reinstatement":
 		return accounting.PostReinstatement(ctx, db, args[1], args[2])
 	case "series":

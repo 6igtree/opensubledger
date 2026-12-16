@@ -216,6 +216,34 @@ func TestSeriesDatabaseChecks(t *testing.T) {
 	}
 }
 
+// The evaluator recognizes an event once per purpose and book, so a series
+// has one origin. A writer cannot commit a second recognition of the same
+// purpose, even with its own plan, journal and coverage key.
+func TestSeriesOriginUnique(t *testing.T) {
+	ctx, c, _ := testDB(t)
+	p, e := seriesExample(t)
+	if err := Apply(ctx, c, p); err != nil {
+		t.Fatal(err)
+	}
+	d, err := p.Evaluate(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := d.Recognitions[0]
+	second.Coverage.Keys = []string{"duplicate"}
+	d.Recognitions = append(d.Recognitions, second)
+	err = pgx.BeginFunc(ctx, c, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `INSERT INTO accounting_events(entity,source,event_id,payload,raw) VALUES($1,$2,$3,$4,'')`, e.Entity, e.Source, e.ID, e)
+		if err != nil {
+			return err
+		}
+		return record(ctx, tx, attempt{book: p.Book, date: d.AccountingDate, number: 1, version: 1}, p, d, e)
+	})
+	if err == nil || !strings.Contains(err.Error(), "event_id_purpose_key") {
+		t.Fatal("recognized one event twice for a purpose", err)
+	}
+}
+
 func TestSeriesIncrease(t *testing.T) {
 	ctx, c, _ := testDB(t)
 	p, e := seriesExample(t)
