@@ -141,6 +141,11 @@ rules:
 		// inject it into the source event or another matching rule.
 		input := e
 		if r.Series != nil && r.Series.Op == "reverse" && len(e.Amounts) == 0 {
+			for _, line := range r.Postings {
+				if line.Amount != r.Series.Amount {
+					return Decision{}, fmt.Errorf("%s: reversal requires explicit amounts for multiple fields (%s, %s)", r.ID, r.Series.Amount, line.Amount)
+				}
+			}
 			if remaining == nil {
 				return Decision{}, fmt.Errorf("%s: preview requires an explicit reversal amount", r.ID)
 			}

@@ -129,8 +129,28 @@ func TestReinstatement(t *testing.T) {
 		t.Fatal(h)
 	}
 	// A second cancellation never revives an old approval.
-	_, err = post(ctx, c, changeFee(e, "cancel2", "reverse", "80000"))
+	cancel := changeFee(e, "old-notice", "reverse", "80000")
+	cancel.Amounts = nil
+	stale, err := post(ctx, c, cancel)
 	must(err)
+	if b := only(t, stale); b.Status != StatusHeld || b.Hold.Reason != "SERIES_GENERATION_CONFLICT" {
+		t.Fatal(b)
+	}
+	dismissAttempt(t, ctx, c, p, cancel.Source, cancel.ID, 1)
+	cancel.ID = "cancel2"
+	cancel.References = append(cancel.References, Reference{Relation: "relates_to", Type: "event", Source: reinstatementSource, ID: x.ID})
+	second, err := post(ctx, c, cancel)
+	must(err)
+	if only(t, second).Status != StatusCompleted {
+		t.Fatal(second)
+	}
+	for id, want := range map[string]string{"cancel": "-100000", "cancel2": "-80000"} {
+		d, err := Replay(ctx, c, p.Entity, p.Book, e.Source, id)
+		must(err)
+		if d.Recognitions[0].Effect != want {
+			t.Fatal(d)
+		}
+	}
 	if _, err = PostReinstatement(ctx, c, p.Entity, "competitor"); err == nil {
 		t.Fatal("revived stale approval")
 	}
@@ -328,6 +348,7 @@ func TestReinstatementSeriesOrder(t *testing.T) {
 	_, err = PostReinstatement(ctx, c, p.Entity, x.ID)
 	must(err)
 	cancel := changeFee(e, "cancel2", "reverse", "80000")
+	cancel.References = append(cancel.References, Reference{Relation: "relates_to", Type: "event", Source: reinstatementSource, ID: x.ID})
 	d, err := p.Evaluate(cancel)
 	must(err)
 	raw, err = json.Marshal(cancel)

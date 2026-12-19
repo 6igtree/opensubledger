@@ -49,7 +49,12 @@ func TestLateResolution(t *testing.T) {
 	if approve(c, "2027-01-10", 2) == nil || approve(a, "2026-12-31", 1) == nil || approve(a, "2027-01-10", 1) == nil {
 		t.Fatal("invalid approval")
 	}
+	_, err = Resolve(ctx, a, p.Entity, p.Book, e.Source, e.ID, 1, "old", "2027-01-05", 2, "alice", "first date")
+	must(err)
 	must(approve(a, "2027-01-10", 2))
+	if _, err = Retry(ctx, c, p.Entity, p.Book, e.Source, e.ID, "old", 2); !errors.Is(err, ErrNotRetryable) {
+		t.Fatal("obsolete approval", err)
+	}
 	must(approve(a, "2027-01-10", 2))
 	if err = closeForTest(ctx, c, p.Entity, p.Book, "2027-01"); !errors.Is(err, ErrUnresolved) {
 		t.Fatal(err)
@@ -70,7 +75,7 @@ func TestLateResolution(t *testing.T) {
 	must(err)
 	s, err = Lookup(ctx, c, p.Entity, e.Source, e.ID)
 	must(err)
-	if !reflect.DeepEqual(s.Event, e) {
+	if len(only(t, s).Resolutions) != 2 || !reflect.DeepEqual(s.Event, e) {
 		t.Fatal(s)
 	}
 	pending, err = Unresolved(ctx, c, p.Entity, p.Book, "2027-01")

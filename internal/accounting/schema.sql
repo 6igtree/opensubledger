@@ -173,6 +173,13 @@ CREATE VIEW osl_processing AS
  SELECT DISTINCT ON (entity,source,event_id,book) * FROM event_processing
  ORDER BY entity,source,event_id,book,attempt DESC;
 
+CREATE FUNCTION osl_policy_date(fact jsonb,occurred timestamptz,zone_name text,basis text)
+RETURNS date LANGUAGE sql STABLE AS $$
+ SELECT CASE WHEN basis='source_period_end' AND fact->'source_period' IS NOT NULL
+  THEN (((fact#>>'{source_period,to}')::timestamptz-interval '1 microsecond') AT TIME ZONE zone_name)::date
+  ELSE (occurred AT TIME ZONE zone_name)::date END
+$$;
+
 -- A conflict blocks the closes from the earliest month it may touch in the
 -- book: the earlier occurrence in the book's timezone, or an earlier
 -- accounting date the book recorded for the original, so a changed timestamp
@@ -182,7 +189,10 @@ CREATE FUNCTION osl_quarantine_scope(ent text,bk text,period date)
  SELECT q.entity,q.source,q.event_id,q.digest
  FROM event_quarantine q JOIN accounting_events e USING(entity,source,event_id)
  JOIN accounting_books b ON b.entity=q.entity AND b.book=bk
- WHERE q.entity=ent AND least((e.occurred_at AT TIME ZONE b.timezone)::date,(q.occurred_at AT TIME ZONE b.timezone)::date,
+ LEFT JOIN LATERAL (SELECT definition->>'dateBasis' AS basis FROM accounting_policies
+   WHERE (entity,book)=(b.entity,b.book) ORDER BY version DESC LIMIT 1) policy ON true
+ WHERE q.entity=ent AND least(osl_policy_date(e.payload,e.occurred_at,b.timezone,policy.basis),
+  osl_policy_date(q.payload,q.occurred_at,b.timezone,policy.basis),
   (SELECT min(p.accounting_date) FROM event_processing p WHERE (p.entity,p.source,p.event_id,p.book)=(q.entity,q.source,q.event_id,bk)))
   <(period+interval '1 month')::date
 $$;
@@ -339,6 +349,7 @@ CREATE TABLE reinstatement_withdrawals (
 -- An approval is bound to one attempt and one book. A later policy
 -- cannot silently change the version approved for the new posting date.
 CREATE TABLE event_resolutions (
+ revision bigint GENERATED ALWAYS AS IDENTITY,
  entity text, book text, source text, event_id text, attempt integer,
  operation_id text NOT NULL, posting_date date, version bigint,
  reviewer text NOT NULL CHECK(btrim(reviewer)<>''), reason text NOT NULL CHECK(btrim(reason)<>''),
@@ -348,6 +359,10 @@ CREATE TABLE event_resolutions (
  FOREIGN KEY(entity,book,version) REFERENCES accounting_policies,
  CHECK ((posting_date IS NULL)=(version IS NULL))
 );
+CREATE INDEX resolution_history ON event_resolutions(entity,book,source,event_id,attempt,revision DESC);
+CREATE VIEW osl_latest_resolution AS
+ SELECT DISTINCT ON (entity,book,source,event_id,attempt) * FROM event_resolutions
+ ORDER BY entity,book,source,event_id,attempt,revision DESC;
 CREATE UNIQUE INDEX one_dismissal ON event_resolutions(entity,book,source,event_id,attempt) WHERE posting_date IS NULL;
 
 -- Every accounting record is append-only, including TRUNCATE.
@@ -454,9 +469,8 @@ BEGIN
   RAISE EXCEPTION 'invalid reinstatement request or missing evidence';
  END IF;
  NEW.policy_version:=(NEW.decision->>'policy_version')::bigint;
- SELECT CASE WHEN p.definition->>'dateBasis'='source_period_end' AND NEW.payload->'source_period' IS NOT NULL
-  THEN (((NEW.payload#>>'{source_period,to}')::timestamptz-interval '1 microsecond') AT TIME ZONE b.timezone)::date
-  ELSE (osl_event_time(NEW.payload,NEW.entity,'osl.reinstatement',NEW.operation_id) AT TIME ZONE b.timezone)::date END INTO NEW.accounting_date
+ SELECT osl_policy_date(NEW.payload,osl_event_time(NEW.payload,NEW.entity,'osl.reinstatement',NEW.operation_id),
+   b.timezone,p.definition->>'dateBasis') INTO NEW.accounting_date
  FROM accounting_books b JOIN accounting_policies p USING(entity,book)
  WHERE b.entity=NEW.entity AND b.book=NEW.book AND p.version=NEW.policy_version;
  IF NEW.accounting_date IS DISTINCT FROM (NEW.decision->>'accounting_date')::date
@@ -573,6 +587,17 @@ BEGIN
   SELECT payload INTO STRICT original FROM accounting_events WHERE (entity,source,event_id)=(ent,src,eid);
   SELECT DISTINCT e.payload INTO STRICT existing FROM jsonb_array_elements(current_attempt.hold->'conflicts') c
    JOIN accounting_events e ON (e.entity,e.source,e.event_id)=(ent,c->>'source',c->>'event_id');
+  -- Compare all expected purposes with the recorded series, including keys,
+  -- amounts and actual lines. A collision on one key alone proves nothing.
+  IF jsonb_array_length(current_attempt.hold->'expected') IS NULL OR
+    (SELECT jsonb_agg(x-'rule' ORDER BY (x->>'purpose') COLLATE "C")
+     FROM jsonb_array_elements(current_attempt.hold->'expected') x)
+    IS DISTINCT FROM
+    (SELECT jsonb_agg(osl_recognition_json(r.id)-'rule' ORDER BY r.purpose COLLATE "C")
+     FROM accounting_recognitions r WHERE (r.entity,r.book,r.source,r.event_id)=
+     (ent,bk,existing->>'source',existing->>'id')) THEN
+   RAISE EXCEPTION 'expected recognitions differ from posted recognitions';
+  END IF;
   IF (original->'dimensions',original->'source_period',original->'taxes',original->'allocations')
     IS DISTINCT FROM (existing->'dimensions',existing->'source_period',existing->'taxes',existing->'allocations')
    OR (original->'coverage',original->'currency',original->'parties',original->'type',original->'attributes',
@@ -599,9 +624,10 @@ BEGIN
   RAISE EXCEPTION 'approved reinstatement required';
  END IF;
  SELECT * INTO approval FROM event_resolutions WHERE entity=NEW.entity AND operation_id=NEW.operation_id;
- SELECT CASE WHEN p.definition->>'dateBasis'='source_period_end' AND e.payload->'source_period' IS NOT NULL
-  THEN (((e.payload#>>'{source_period,to}')::timestamptz-interval '1 microsecond') AT TIME ZONE b.timezone)::date
-  ELSE (e.occurred_at AT TIME ZONE b.timezone)::date END INTO expected_date
+ IF FOUND AND NOT EXISTS(SELECT FROM osl_latest_resolution a WHERE (a.entity,a.operation_id)=(NEW.entity,NEW.operation_id)) THEN
+  RAISE EXCEPTION 'superseded approval';
+ END IF;
+ SELECT osl_policy_date(e.payload,e.occurred_at,b.timezone,p.definition->>'dateBasis') INTO expected_date
  FROM accounting_events e JOIN accounting_books b ON b.entity=e.entity
  JOIN accounting_policies p ON (p.entity,p.book,p.version)=(b.entity,b.book,NEW.policy_version)
  WHERE (e.entity,e.source,e.event_id,b.book)=(NEW.entity,NEW.source,NEW.event_id,NEW.book);
@@ -742,6 +768,15 @@ BEGIN
  -- An earlier decrease could otherwise make an intermediate balance negative.
  IF posting_date<latest THEN
   RAISE EXCEPTION 'SERIES_DATE_CONFLICT' USING ERRCODE='OSL07';
+ END IF;
+ -- A reversal after reinstatement must identify the latest approved
+ -- generation. The reverses reference still identifies the original.
+ IF NEW.kind='reversal' AND
+  ARRAY(SELECT x->>'id' FROM jsonb_array_elements(fact->'references') x
+    WHERE x->>'relation'='relates_to' AND x->>'type'='event' AND x->>'source'='osl.reinstatement')
+  IS DISTINCT FROM ARRAY(SELECT r.event_id FROM accounting_recognitions r
+    WHERE r.series_id=NEW.series_id AND r.kind='re_recognition' ORDER BY r.id DESC LIMIT 1) THEN
+  RAISE EXCEPTION 'SERIES_GENERATION_CONFLICT' USING ERRCODE='OSL07';
  END IF;
  IF NEW.kind='re_recognition' THEN
   IF remaining<>0 OR NEW.effect<=0 OR NOT EXISTS (

@@ -333,9 +333,10 @@ const (
 
 // Hold explains why a person must look at an event before a book decides.
 type Hold struct {
-	Reason        string     `json:"reason"`
-	ClosedThrough string     `json:"closed_through,omitempty"`
-	Conflicts     []Conflict `json:"conflicts,omitempty"`
+	Expected      []Recognition `json:"expected,omitempty"`
+	Reason        string        `json:"reason"`
+	ClosedThrough string        `json:"closed_through,omitempty"`
+	Conflicts     []Conflict    `json:"conflicts,omitempty"`
 }
 type Conflict struct {
 	Purpose string `json:"purpose"`
@@ -366,11 +367,17 @@ func load(ctx context.Context, tx pgx.Tx, entity, source, id string) (Submission
 // bookResults reads processing attempts with their decisions. from is the
 // current-state view or the attempt table, narrowed by extra conditions.
 func bookResults(ctx context.Context, tx pgx.Tx, from, where string, args ...any) ([]BookResult, error) {
+	// Lookup includes subsequent reviews. A retry response stops at the
+	// preceding attempt, including the approval used to produce this one.
+	filter := ""
+	if from == "event_processing p" {
+		filter = " AND x.attempt<p.attempt"
+	}
 	rows, err := tx.Query(ctx, `SELECT p.book,p.status,p.attempt,to_char(p.accounting_date,'YYYY-MM-DD'),p.policy_version,p.hold,p.failure,
  CASE WHEN a.posting_date IS NOT NULL THEN 'approved' WHEN policy.definition->>'dateBasis'='source_period_end'
  AND event.payload->'source_period' IS NOT NULL THEN 'source_period_end' ELSE 'occurrence' END,coalesce(a.reason,''),
- (SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.approved_at),'[]') FROM event_resolutions x
- WHERE (x.entity,x.book,x.source,x.event_id)=(p.entity,p.book,p.source,p.event_id)),
+ (SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.revision),'[]') FROM event_resolutions x
+ WHERE (x.entity,x.book,x.source,x.event_id)=(p.entity,p.book,p.source,p.event_id)`+filter+`),
  d.outcome,coalesce(d.policy_version,0),coalesce(d.evaluator,''),coalesce(d.rule_id,''),coalesce(d.reason,''),
  (SELECT coalesce(jsonb_agg(osl_recognition_json(r.id) ORDER BY r.ordinal),'[]') FROM accounting_recognitions r
   WHERE d.outcome IS NOT NULL AND (r.entity,r.book,r.source,r.event_id)=(p.entity,p.book,p.source,p.event_id)),
@@ -696,7 +703,7 @@ func decide(ctx context.Context, tx pgx.Tx, bk string, p Policy, date string, e 
 		return err
 	}
 	if len(conflicts) > 0 {
-		return a.insert(ctx, tx, e, StatusHeld, &Hold{Reason: HoldCoverageConflict, Conflicts: conflicts}, nil)
+		return a.insert(ctx, tx, e, StatusHeld, &Hold{Reason: HoldCoverageConflict, Conflicts: conflicts, Expected: d.Recognitions}, nil)
 	}
 	sp, err := tx.Begin(ctx)
 	if err != nil {
@@ -854,7 +861,7 @@ func Retry(ctx context.Context, db DB, entity, bk, source, id, op string, versio
 			}
 			var approvedDate string
 			if status == StatusHeld {
-				err = tx.QueryRow(ctx, `SELECT to_char(posting_date,'YYYY-MM-DD') FROM event_resolutions
+				err = tx.QueryRow(ctx, `SELECT to_char(posting_date,'YYYY-MM-DD') FROM osl_latest_resolution
  WHERE (entity,book,source,event_id,attempt,operation_id,version)=($1,$2,$3,$4,$5,$6,$7)`, entity, bk, source, id, number, op, version).Scan(&approvedDate)
 				if errors.Is(err, pgx.ErrNoRows) {
 					return ErrNotRetryable

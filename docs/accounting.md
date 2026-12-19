@@ -45,7 +45,7 @@ Go 1.26 以上の環境では `docker compose run --rm core` の部分を `go ru
 
 3. 却下は法人共通で、確認した内容だけに適用されます。同じ内容の再送は引き続き拒否し、同一の隔離案件を再作成しません。別の変更内容には個別の確認が必要です。原本自体が誤っている場合は未解決のまま調査してください。却下コマンドは原本を置換せず、訂正仕訳も生成しません。
 
-未解決の案件があれば締め準備を拒否します。審査中に隔離・却下が発生した場合も、承認した内容から変わるため確定時に STALE となります。既存の確定月は変更しません。別IDによる認識範囲の重複（COVERAGE_CONFLICT）は従来どおり帳簿別の HELD です。
+隔離した再送と原本の双方に帳簿の会計日基準を適用し、記録済み会計日も含めて最も早い月から未解決案件が締めを止めます。審査中に隔離・却下が発生した場合も、承認した内容から変わるため確定時に STALE となります。既存の確定月は変更しません。別IDによる認識範囲の重複（COVERAGE_CONFLICT）は従来どおり帳簿別の HELD です。
 
 対象はスキーマ検証に成功した入力と登録済み原本との衝突です。初回バッチ内だけで同じキーの内容が競合した場合は、どちらも原本に選ばずバッチ全体をロールバックします。開発用DBの既存スキーマは init で更新されないため、新規DBで検証してください。
 
@@ -67,7 +67,7 @@ docker compose run --rm core series demo primary billing adjust-1 sales
 [方針例](../examples/scenarios/policy.yaml)の recognition で `measure: {accounts: [revenue], side: credit}` を指定すると、売上科目の貸方から借方を引いた純額が effect になります。amount は絶対値です。税等を含む仕訳全体では貸借一致を別途検証します。測定科目を省略した目的は借方合計で初回認識のみ行います。登録済みの測定定義は変更できません。
 
 - ルールの purpose は初回と同じにします。訂正は `series: {op: adjust, target: sales, amount: reduction, direction: decrease}` とし、入力の references で初回イベントを corrects として1件指定します。新しい coverage を指定しません。増額は increase と理由 attributes.reason_code が必要です。
-- 全額取消は `series: {op: reverse, target: sales, amount: cancellation, direction: decrease}` と reverses 参照を使います。イベントの `amounts` 全体を省略すると、帳簿・認識目的ごとに直前の系列残額を使います。YAML の amount は引き続き必要です。残額がゼロなら保留します。金額を明示する場合は指定した項目が必要で、残額と異なる取消額は保留します。取消後も初回キーは保持されます。
+- 全額取消は `series: {op: reverse, target: sales, amount: cancellation, direction: decrease}` と reverses 参照を使います。イベントの `amounts` 全体を省略すると、帳簿・認識目的ごとに直前の系列残額を使います。省略できるのは、各取消ルールの全明細がそのルールの `series.amount` だけを使う場合です。売上・税・税込総額など複数の金額を使う場合はすべてを明示してください。省略すると FAILED になります。税額は外部で計算します。残額がゼロなら保留します。金額を明示する場合は指定した項目が必要で、残額と異なる取消額は保留します。取消後も初回キーは保持されます。
 - 残額を超える減額、残額をゼロにする部分減額、残額と一致しない全額取消は SERIES_BALANCE_CONFLICT で保留します。直前の計上より早い会計日は SERIES_DATE_CONFLICT で保留します。
 - 参照先のイベントが未着なら FAILED となり、到着後に retry できます。受信済みでも対象の初回認識がない場合は SERIES_ORIGIN_MISSING で保留します。preview は方針と入力だけを検証し、DBにある原認識・残額の照合は submit 時に行います。
 - 配賦は原認識の未消込項目に限定します。系列操作で新しい未消込項目を作るルールは未対応です。
@@ -106,6 +106,8 @@ docker compose run --rm core withdraw-reinstatement series_demo restore DIGEST r
 
 却下・失効・取り下げの後に改めて申請する場合は新しい操作IDを使います。
 
+再認識後にもう一度全額取消する場合は、金額指定の有無を問わず、初回イベントへの `reverses` に加えて最新の再認識イベントへの `relates_to` が必要です。[取消例](../examples/series/cancel-restored.json)では発行元に `osl.reinstatement`、ID に `restore` を指定します。対象が異なる場合や参照が不足する場合は SERIES_GENERATION_CONFLICT で保留します。同じ操作の再送では元のイベントIDを維持してください。
+
 ## 遅延と未解決案件
 
 帳簿の YAML の `dateBasis` は既定で `occurrence`（帳簿の現地発生日）です。`source_period_end` では対象期間の終了日時を含めず、その直前の日付を使います。期間のないイベントは発生日を使います。方針版を選ぶ前に会計日を一意に決めるため、同じ帳簿では基準を固定します。
@@ -119,9 +121,9 @@ docker compose run --rm core retry demo primary dispatch d2 late-d2 1
 docker compose run --rm core show demo dispatch d2
 ```
 
-resolve の引数は法人、帳簿、発行元、イベントID、現在の試行番号、操作ID、会計日、方針版、承認者、理由です。接続は OPENSUBLEDGER_APPROVER_URL を使い、承認者名は自己申告です。承認後も計上完了まで締めは止まります。適用版が変われば新しい操作IDで再承認してください。原本、保留時の会計日、承認理由・接続者と確定した判断は show で追跡できます。
+resolve の引数は法人、帳簿、発行元、イベントID、現在の試行番号、操作ID、会計日、方針版、承認者、理由です。接続は OPENSUBLEDGER_APPROVER_URL を使い、承認者名は自己申告です。承認後も計上完了まで締めは止まります。適用版が変われば新しい操作IDで再承認してください。同じ保留の同じ試行については最新の承認だけが有効です。古い操作IDで再送しても承認は復活しません。retry は確定した試行時点の結果を返し、show はその後の解決も含めて表示します。原本、保留時の会計日、承認理由・接続者と確定した判断は show で追跡できます。
 
-誤送信等で計上しない場合は日付と版に `dismiss 0` を指定します。元の試行は保持されます。認識範囲の重複では単一の既存イベントと対象・金額・取引先等を照合し、部分重複や金額の差異は却下できません。未解決のまま再締めが必要な案件も締めを止めます。unresolved は対象月以前のイベントを返します。隔離案件と再認識申請は別途確認してください。
+誤送信等で計上しない場合は日付と版に `dismiss 0` を指定します。元の試行は保持されます。認識範囲の重複では保留した判断の `hold.expected` と単一の既存イベントの全認識を照合します。目的・対象キー・金額・明細を比較し、ルールIDだけの変更は許容します。新しい認識目的が増えた場合や、部分重複や金額の差異は却下できません。未解決のまま再締めが必要な案件も締めを止めます。unresolved は対象月以前のイベントを返します。隔離案件と再認識申請は別途確認してください。
 
 ## 月次締めと Temporal
 
