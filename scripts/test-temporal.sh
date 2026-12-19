@@ -62,3 +62,19 @@ core review "$run_id" | grep CLOSED
 test "$(counts)" = '1|1|1|1|2'
 core replay demo primary dispatch e1 >/dev/null
 echo "Temporal recovery and idempotency verified"
+
+# No dispatch call follows Submit: the worker must recover the backlog
+# directly from PostgreSQL after it starts again.
+docker compose stop worker
+core rules apply examples/payment-events/policy.yaml
+core submit examples/payment-events/collection.jsonl | grep WAITING_DEPENDENCY
+core submit examples/payment-events/service.jsonl >/dev/null
+docker compose up -d --wait worker
+for attempt in $(seq 1 60); do
+ recovered=$(docker compose exec -T db psql -U subledger -Atc "SELECT count(*) FROM osl_processing WHERE entity='services' AND status='COMPLETED' AND attempt=2")
+ if [ "$recovered" = 2 ]; then break; fi
+ sleep 1
+done
+test "$recovered" = 2
+test "$(docker compose exec -T db psql -U subledger -Atc "SELECT count(*) FROM journal_entries WHERE entity='services'")" = 3
+echo "Dependency recovery after worker restart verified"

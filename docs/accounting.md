@@ -69,7 +69,7 @@ docker compose run --rm core series demo primary billing adjust-1 sales
 - ルールの purpose は初回と同じにします。訂正は `series: {op: adjust, target: sales, amount: reduction, direction: decrease}` とし、入力の references で初回イベントを corrects として1件指定します。新しい coverage を指定しません。増額は increase と理由 attributes.reason_code が必要です。
 - 全額取消は `series: {op: reverse, target: sales, amount: cancellation, direction: decrease}` と reverses 参照を使います。イベントの `amounts` 全体を省略すると、帳簿・認識目的ごとに直前の系列残額を使います。省略できるのは、各取消ルールの全明細がそのルールの `series.amount` だけを使う場合です。売上・税・税込総額など複数の金額を使う場合はすべてを明示してください。省略すると FAILED になります。税額は外部で計算します。残額がゼロなら保留します。金額を明示する場合は指定した項目が必要で、残額と異なる取消額は保留します。取消後も初回キーは保持されます。
 - 残額を超える減額、残額をゼロにする部分減額、残額と一致しない全額取消は SERIES_BALANCE_CONFLICT で保留します。直前の計上より早い会計日は SERIES_DATE_CONFLICT で保留します。
-- 参照先のイベントが未着なら FAILED となり、到着後に retry できます。受信済みでも対象の初回認識がない場合は SERIES_ORIGIN_MISSING で保留します。preview は方針と入力だけを検証し、DBにある原認識・残額の照合は submit 時に行います。
+- 参照先のイベントが未着なら WAITING_DEPENDENCY となり、到着後に自動で再処理します。受信済みでも対象の初回認識がない場合は SERIES_ORIGIN_MISSING で保留します。preview は方針と入力だけを検証し、DBにある原認識・残額の照合は submit 時に行います。
 - 配賦は原認識の未消込項目に限定します。系列操作で新しい未消込項目を作るルールは未対応です。
 
 ## 全額取消後の再認識
@@ -125,6 +125,24 @@ resolve の引数は法人、帳簿、発行元、イベントID、現在の試�
 
 誤送信等で計上しない場合は日付と版に `dismiss 0` を指定します。元の試行は保持されます。認識範囲の重複では保留した判断の `hold.expected` と単一の既存イベントの全認識を照合します。目的・対象キー・金額・明細を比較し、ルールIDだけの変更は許容します。新しい認識目的が増えた場合や、部分重複や金額の差異は却下できません。未解決のまま再締めが必要な案件も締めを止めます。unresolved は対象月以前のイベントを返します。隔離案件と再認識申請は別途確認してください。
 
+## 依存待ちと自動再処理
+
+次の例では、売上より先に銀行入金と決済結果を登録します。初期化済みの検証用DBで、services 法人のサンプルを初めて登録する場合に試せます。
+
+```sh
+docker compose run --rm core rules apply examples/payment-events/policy.yaml
+docker compose run --rm core submit examples/payment-events/collection.jsonl
+docker compose run --rm core unresolved services primary 2027-01
+docker compose run --rm core submit examples/payment-events/service.jsonl
+docker compose run --rm core trace services primary order:42
+```
+
+最初の取込では2件とも WAITING_DEPENDENCY になります。売上が届くと、Worker が決済、銀行入金の順に処理します。trace で各イベントの `earlier_attempts` と最新の判断を確認できます。処理中は時間を置いて再照会してください。
+
+- 消込先の目的とキーが帳簿にそろうまで ALLOCATION_TARGET_PENDING、訂正・取消の原イベントが届くまで SERIES_ORIGIN_PENDING として待機します。待機中に仕訳やキーの占有は発生せず、対象月以降の締めは止まります。入金の会計日が元の債権より早い場合や相手先が異なる場合は FAILED となります。
+- Compose の worker は専用キュー `opensubledger-dependencies` で1つの Workflow を維持します。Activity は処理可能な試行を1回最大100件取得し、法人ロック内で状態を再確認して1件ずつ確定します。処理対象がなければ15秒後に確認します。停止中に届いた分も再起動後にDBから取得します。開発構成では1つの Temporal 名前空間に1つの会計DBを接続してください。
+- 待機試行の登録から24時間を過ぎると DEPENDENCY_TIMEOUT、会計日の適用版が変わると DEPENDENCY_POLICY_CHANGED で HELD になります。担当者が原因を確認して retry してください。版変更時には有効な方針版の明示が必要です。誤送信の場合は理由付きで却下できます。
+
 ## 月次締めと Temporal
 
 CLIとWorkerは同じ版を使います。正式リリース前はDBの移行を提供しないため、スキーマが変わったら開発用DBを作り直してください（`docker compose down -v`）。締めの申請と判断には TEMPORAL_ADDRESS が必要です。
@@ -158,16 +176,17 @@ review の decision は、確定前は PENDING（判断なし）・APPROVED・RE
 |---|---|
 | COMPLETED | 判断済み。`decision.outcome` が RECOGNIZE（認識と仕訳あり）か NO_POSTING_REQUIRED（理由付きで仕訳なし） |
 | HELD | 人の確認が必要。`hold.reason` が CLOSED_PERIOD（最新の締め月以前に発生）か COVERAGE_CONFLICT（同じ目的・対象キーが認識済み。`conflicts` に既存の認識元） |
+| WAITING_DEPENDENCY | 消込先または訂正・取消の原イベントが未着。Worker が再処理する |
 | FAILED | その帳簿の方針・マスタ・DB の検査で判断を記録できなかった。`failure` に段階（evaluate・record）と理由、`policy_version` に試した版。他の帳簿の結果は確定する |
 
-保留と失敗は判断を作らず、対象キーも消費しません。部分重複でもイベント全体を保留します。スキーマ違反など全帳簿に共通の誤りは受付全体を拒否し、何も保存しません。バッチ内で拒否が一つでもあれば、保留や失敗の記録も含めてロールバックします。`held ENTITY BOOK YYYY-MM` は帳簿の会計日で絞り、保留と失敗のイベント、受信日時、理由を返します。解決済みの履歴も含みます。
+保留と失敗は判断を作らず、対象キーも消費しません。部分重複でもイベント全体を保留します。スキーマ違反など全帳簿に共通の誤りは受付全体を拒否し、何も保存しません。バッチ内で拒否が一つでもあれば、保留や失敗の記録も含めてロールバックします。`held ENTITY BOOK YYYY-MM` は帳簿の会計日で絞り、保留・待機・失敗のイベント、受信日時、理由を返します。解決済みの履歴も含みます。
 
 失敗の原因（方針・取引先マスタ・消込先の未着など）を直したら、`retry ENTITY BOOK SOURCE EVENT_ID OPERATION_ID [POLICY_VERSION]` でその帳簿だけを再処理します。
 
 - 処理記録は試行番号付きで追記され、`show` の `earlier_attempts` に過去の試行が残ります。
 - 操作の入力は OPERATION_ID・帳簿・イベント・POLICY_VERSION の組です。同じ入力の再実行は、その操作が作った試行を記録どおりに返します（`replayed: true`）。後から別の再試行で状態が進んでいても変わりません。最新の状態は `show` で確認します。
 - 同じ OPERATION_ID で入力が違う要求は拒否します。拒否された要求は何も記録しないので、そのIDは未使用のままです。
-- 通常の再処理は最新の試行が未解決の FAILED の帳簿に限ります。承認済みの遅延計上は下記の操作IDと版を使います。確定済みの判断は変わりません。
+- 未解決の FAILED・WAITING_DEPENDENCY と、依存待ちから期限切れ・方針変更で保留された試行は再処理できます。承認済みの遅延計上は下記の操作IDと版を使います。確定済みの判断は変わりません。
 - 会計日に有効な版が失敗時と異なる場合は、POLICY_VERSION にその版を指定しない限り拒否します。
 
 初回は指定月より前に判断があると締められません。初回確定後は取引のない月も含め、翌月から順に締めます。

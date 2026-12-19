@@ -92,7 +92,11 @@ func TestMonthEnd(t *testing.T) {
 		bad.ID = fmt.Sprintf("bad%d", n)
 		bad.Coverage = &Coverage{Items: []string{"deposit:" + bad.ID}}
 		s, err := post(ctx, c, bad)
-		if b := only(t, s); err != nil || b.Status != StatusFailed || b.Decision != nil {
+		want := StatusFailed
+		if n == 2 {
+			want = StatusWaiting
+		}
+		if b := only(t, s); err != nil || b.Status != want || b.Decision != nil {
 			t.Fatal("partially committed", bad, s, err)
 		}
 	}

@@ -127,10 +127,10 @@ func TestAcceptanceCaptureBeforeSale(t *testing.T) {
 	}
 	capture := paymentExample(t, "collection")[1]
 	sale := paymentExample(t, "service")[0]
-	// Without its receivable the capture fails in the book, keeping the
+	// Without its receivable the capture waits in the book, keeping the
 	// fact; once the sale arrives an explicit retry posts it.
 	s, err := post(ctx, c, capture)
-	if b := only(t, s); err != nil || b.Status != StatusFailed || !strings.Contains(b.Failure.Message, "no open") {
+	if b := only(t, s); err != nil || b.Status != StatusWaiting || b.Hold.Reason != "ALLOCATION_TARGET_PENDING" {
 		t.Fatal("cleared a missing receivable", s, err)
 	}
 	assertCounts(t, ctx, c, 0, 0)

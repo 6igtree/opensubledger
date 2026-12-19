@@ -173,6 +173,7 @@ type balanceReadError struct{ err error }
 func (e balanceReadError) Error() string { return e.err.Error() }
 
 var errEmptySeries = errors.New("series already reversed")
+var errMissingOrigin = errors.New("missing series origin")
 var errNoRecognition = errors.New("missing original recognition")
 
 // Posting holds the entity lock. Replay uses the position of the recorded
@@ -202,7 +203,7 @@ func reversalBalance(ctx context.Context, tx pgx.Tx, p Policy, e Event, replay b
   SELECT id FROM accounting_recognitions WHERE entity=$1 AND book=$2 AND purpose=$5 AND source=$7 AND event_id=$8 AND kind='reversal'))
  WHERE (f.entity,f.source,f.event_id)=($1,$3,$4) GROUP BY root.currency`, e.Entity, p.Book, origin.Source, origin.ID, purpose, replay, e.Source, e.ID).Scan(&amount)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return "", errors.New("missing series origin; retry after intake")
+			return "", errMissingOrigin
 		}
 		if err != nil {
 			return "", balanceReadError{err}

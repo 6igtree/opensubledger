@@ -136,7 +136,7 @@ The engine resolves each amount from the event, checks that debits equal credits
 
 ## Architecture and roadmap
 
-Go evaluates rules and writes journals in PostgreSQL transactions. A dedicated Temporal worker coordinates monthly locking in Compose. PostgreSQL holds the accounting record independently of workflow history.
+Go evaluates rules and writes journals in PostgreSQL transactions. The Compose worker coordinates monthly locking and resumes events waiting for earlier records on separate Temporal task queues. See [out-of-order intake](docs/accounting.md#依存待ちと自動再処理). PostgreSQL holds the accounting record independently of workflow history.
 
 | Stage | Scope |
 |---|---|

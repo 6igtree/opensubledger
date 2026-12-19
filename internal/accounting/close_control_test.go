@@ -107,7 +107,7 @@ func TestCloseControl(t *testing.T) {
 	// ... another attempt of the failed event, with the same counts ...
 	b := run("b")
 	decide(b)
-	// A deposit the book cannot decide stays FAILED in the month.
+	// A deposit the book cannot decide waits for its capture in the month.
 	_, err = Submit(ctx, c, []byte(`{"schema":"opensubledger.accounting-event.v1","entity":"services","source":"bank","id":"stray",
 "type":"bank.deposit_confirmed","occurred_at":"2026-12-20T10:00:00+09:00","currency":"JPY","amounts":{"gross":{"value":"100"},"net":{"value":"100"},"fee":{"value":"0"}},
 "parties":[{"role":"processor","id":"psp:1"}],"coverage":{"items":["deposit:stray"]},

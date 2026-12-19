@@ -191,7 +191,7 @@ func TestOmittedReversalPerBookAndPurpose(t *testing.T) {
 		t.Fatal(err, s)
 	}
 	for _, b := range s.Books {
-		if b.Status != StatusFailed {
+		if b.Status != StatusWaiting {
 			t.Fatal(b)
 		}
 	}

@@ -326,6 +326,7 @@ const (
 	StatusCompleted = "COMPLETED"
 	StatusHeld      = "HELD"
 	StatusFailed    = "FAILED"
+	StatusWaiting   = "WAITING_DEPENDENCY"
 
 	HoldClosedPeriod     = "CLOSED_PERIOD"
 	HoldCoverageConflict = "COVERAGE_CONFLICT"
@@ -509,8 +510,15 @@ func Submit(ctx context.Context, db DB, raws ...json.RawMessage) ([]Submission, 
 				results[i] = s
 			}
 			if len(next) == len(pending) {
-				e := events[next[0]]
-				return fmt.Errorf("%s/%s: missing or cyclic allocation dependency", e.Source, e.ID)
+				// No more targets in this batch. Persist unresolved work per book.
+				for _, i := range next {
+					s, err := receive(ctx, tx, books, events[i], raws[i])
+					if err != nil {
+						return err
+					}
+					results[i] = s
+				}
+				break
 			}
 			pending = next
 		}
@@ -673,6 +681,9 @@ func decide(ctx context.Context, tx pgx.Tx, bk string, p Policy, date string, e 
 		return a.insert(ctx, tx, e, StatusHeld, &Hold{Reason: HoldClosedPeriod, ClosedThrough: *closed}, nil)
 	}
 	d, err := p.evaluateAt(e, date, reversalBalance(ctx, tx, p, e, false))
+	if errors.Is(err, errMissingOrigin) {
+		return a.insert(ctx, tx, e, StatusWaiting, &Hold{Reason: "SERIES_ORIGIN_PENDING"}, nil)
+	}
 	if errors.Is(err, errEmptySeries) {
 		return a.insert(ctx, tx, e, StatusHeld, &Hold{Reason: "SERIES_BALANCE_CONFLICT"}, nil)
 	}
@@ -705,6 +716,17 @@ func decide(ctx context.Context, tx pgx.Tx, bk string, p Policy, date string, e 
 	if len(conflicts) > 0 {
 		return a.insert(ctx, tx, e, StatusHeld, &Hold{Reason: HoldCoverageConflict, Conflicts: conflicts, Expected: d.Recognitions}, nil)
 	}
+	if len(e.Allocations) > 0 {
+		var missing bool
+		err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM jsonb_to_recordset($3::jsonb) a(item text,purpose text)
+ WHERE NOT EXISTS(SELECT FROM recognition_coverage c WHERE (c.entity,c.book,c.purpose,c.key)=($1,$2,a.purpose,a.item)))`, e.Entity, bk, e.Allocations).Scan(&missing)
+		if err != nil {
+			return err
+		}
+		if missing {
+			return a.insert(ctx, tx, e, StatusWaiting, &Hold{Reason: "ALLOCATION_TARGET_PENDING"}, nil)
+		}
+	}
 	sp, err := tx.Begin(ctx)
 	if err != nil {
 		return err
@@ -721,6 +743,9 @@ func decide(ctx context.Context, tx pgx.Tx, bk string, p Policy, date string, e 
 	}
 	if rb := sp.Rollback(ctx); rb != nil {
 		return errors.Join(err, rb)
+	}
+	if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code == "OSL11" {
+		return a.insert(ctx, tx, e, StatusWaiting, &Hold{Reason: "SERIES_ORIGIN_PENDING"}, nil)
 	}
 	if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code == "OSL07" {
 		return a.insert(ctx, tx, e, StatusHeld, &Hold{Reason: pg.Message}, nil)
@@ -802,7 +827,7 @@ func record(ctx context.Context, tx pgx.Tx, a attempt, p Policy, d Decision, e E
 }
 
 var (
-	ErrNotRetryable  = errors.New("only a book whose latest attempt FAILED can be retried")
+	ErrNotRetryable  = errors.New("this processing attempt cannot be retried")
 	ErrOperationUsed = errors.New("operation ID already used with a different input")
 	ErrVersionChange = errors.New("the policy version in force differs from the failed attempt: pass the version to confirm it")
 )
@@ -819,8 +844,8 @@ type RetryResult struct {
 	Result           BookResult `json:"result"`
 }
 
-// Retry processes a FAILED event again in one book, after its policy or
-// master data was fixed. Other books are not touched.
+// Retry resumes a failed or waiting book, an escalated dependency, or an
+// approved late posting. Other books are not touched.
 //
 // The operation ID, with the book, event and requested version, is the
 // operation's input. Sending the same ID and input again returns what the
@@ -851,16 +876,16 @@ func Retry(ctx context.Context, db DB, entity, bk, source, id, op string, versio
 		} else if !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		} else {
-			var status string
+			var status, holdReason string
 			var tried int
 			var e Event
-			err = tx.QueryRow(ctx, `SELECT p.status,p.attempt,p.policy_version,e.payload FROM osl_processing p JOIN accounting_events e USING (entity,source,event_id)
- WHERE p.entity=$1 AND p.book=$2 AND p.source=$3 AND p.event_id=$4`, entity, bk, source, id).Scan(&status, &number, &tried, &e)
+			err = tx.QueryRow(ctx, `SELECT p.status,p.attempt,p.policy_version,e.payload,coalesce(p.hold->>'reason','') FROM osl_processing p JOIN accounting_events e USING (entity,source,event_id)
+ WHERE p.entity=$1 AND p.book=$2 AND p.source=$3 AND p.event_id=$4`, entity, bk, source, id).Scan(&status, &number, &tried, &e, &holdReason)
 			if err != nil {
 				return err
 			}
 			var approvedDate string
-			if status == StatusHeld {
+			if status == StatusHeld && holdReason != "DEPENDENCY_TIMEOUT" && holdReason != "DEPENDENCY_POLICY_CHANGED" {
 				err = tx.QueryRow(ctx, `SELECT to_char(posting_date,'YYYY-MM-DD') FROM osl_latest_resolution
  WHERE (entity,book,source,event_id,attempt,operation_id,version)=($1,$2,$3,$4,$5,$6,$7)`, entity, bk, source, id, number, op, version).Scan(&approvedDate)
 				if errors.Is(err, pgx.ErrNoRows) {
@@ -869,7 +894,7 @@ func Retry(ctx context.Context, db DB, entity, bk, source, id, op string, versio
 				if err != nil {
 					return err
 				}
-			} else if status != StatusFailed {
+			} else if status != StatusFailed && status != StatusWaiting && status != StatusHeld {
 				return ErrNotRetryable
 			}
 			books, err := loadBooks(ctx, tx, entity)
@@ -895,7 +920,7 @@ func Retry(ctx context.Context, db DB, entity, bk, source, id, op string, versio
 			if !ok {
 				return fmt.Errorf("policy version %d does not handle %s on %s", p.Version, e.Type, date)
 			}
-			if version == 0 && p.Version != tried || version != 0 && version != p.Version {
+			if version == 0 && (p.Version != tried || holdReason == "DEPENDENCY_POLICY_CHANGED") || version != 0 && version != p.Version {
 				return fmt.Errorf("%w: tried v%d, in force v%d", ErrVersionChange, tried, p.Version)
 			}
 			number++
@@ -995,7 +1020,7 @@ func Held(ctx context.Context, db DB, entity, bk, month string) ([]Submission, e
 		return nil, err
 	}
 	return listEvents(ctx, db, bk, `SELECT p.entity,p.source,p.event_id FROM osl_processing p JOIN accounting_events e USING (entity,source,event_id)
- WHERE p.entity=$1 AND p.book=$2 AND p.status IN ('HELD','FAILED')
+ WHERE p.entity=$1 AND p.book=$2 AND p.status IN ('HELD','FAILED','WAITING_DEPENDENCY')
  AND p.accounting_date >= $3::text::date AND p.accounting_date < $3::text::date + interval '1 month'
  ORDER BY e.received_at,p.source,p.event_id`, entity, bk, month+"-01")
 }

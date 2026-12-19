@@ -142,7 +142,7 @@ func TestSeriesOriginAndMeasure(t *testing.T) {
 	}
 	x := changeFee(e, "early", "adjust", "1000")
 	s, err := post(ctx, c, x)
-	if err != nil || only(t, s).Status != StatusFailed {
+	if err != nil || only(t, s).Status != StatusWaiting {
 		t.Fatal(s, err)
 	}
 	if _, err := post(ctx, c, e); err != nil {

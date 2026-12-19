@@ -154,8 +154,8 @@ CREATE INDEX event_references_target_idx ON event_references(entity,ref_type,ref
 CREATE TABLE event_processing (
  entity text NOT NULL, source text NOT NULL, event_id text NOT NULL, book text NOT NULL,
  attempt integer NOT NULL CHECK (attempt>=1),
- status text NOT NULL CHECK (status IN ('COMPLETED','HELD','FAILED')),
- hold jsonb CHECK ((status='HELD') = (hold IS NOT NULL)),
+ status text NOT NULL CHECK (status IN ('COMPLETED','HELD','FAILED','WAITING_DEPENDENCY')),
+ hold jsonb CHECK ((status IN ('HELD','WAITING_DEPENDENCY')) = (hold IS NOT NULL)),
  failure jsonb CHECK ((status='FAILED') = (failure IS NOT NULL)),
  accounting_date date NOT NULL, policy_version bigint NOT NULL,
  operation_id text CHECK ((attempt=1) = (operation_id IS NULL)),
@@ -558,8 +558,28 @@ BEGIN
  RETURN 'WITHDRAWN';
 END $$;
 
+-- A waiting attempt is its own durable work item. Check every target
+-- in this book before consuming it. Superseded attempts stay in history.
+CREATE INDEX dependency_queue ON event_processing(processed_at) WHERE status='WAITING_DEPENDENCY';
+CREATE VIEW osl_dependency_queue AS
+ SELECT p.entity,p.book,p.source,p.event_id,p.attempt,p.processed_at,p.accounting_date,p.policy_version,
+  CASE WHEN p.processed_at <= statement_timestamp()-interval '24 hours' THEN 'DEPENDENCY_TIMEOUT'
+   WHEN p.policy_version IS DISTINCT FROM osl_policy_in_force(p.entity,p.book,p.accounting_date) THEN 'DEPENDENCY_POLICY_CHANGED'
+   WHEN NOT EXISTS (
+    SELECT FROM jsonb_array_elements(e.payload->'allocations') a WHERE NOT EXISTS (
+     SELECT FROM recognition_coverage c WHERE (c.entity,c.book,c.purpose,c.key)=(p.entity,p.book,a->>'purpose',a->>'item')))
+   AND NOT EXISTS (
+    SELECT FROM event_references r WHERE (r.entity,r.source,r.event_id)=(p.entity,p.source,p.event_id)
+    AND r.relation IN ('corrects','reverses') AND r.ref_type='event' AND NOT EXISTS (
+     SELECT FROM accounting_events f WHERE (f.entity,f.source,f.event_id)=(p.entity,r.ref_source,r.ref_id)))
+   THEN 'READY' END AS action
+ FROM event_processing p JOIN accounting_events e USING(entity,source,event_id)
+ WHERE p.status='WAITING_DEPENDENCY'
+ AND NOT EXISTS (SELECT FROM event_processing n WHERE (n.entity,n.book,n.source,n.event_id)=(p.entity,p.book,p.source,p.event_id) AND n.attempt>p.attempt)
+ AND NOT EXISTS (SELECT FROM event_resolutions x WHERE (x.entity,x.book,x.source,x.event_id,x.attempt)=(p.entity,p.book,p.source,p.event_id,p.attempt) AND x.posting_date IS NULL);
+
 CREATE VIEW osl_unresolved AS
- SELECT p.* FROM osl_processing p WHERE p.status IN ('HELD','FAILED')
+ SELECT p.* FROM osl_processing p WHERE p.status IN ('HELD','FAILED','WAITING_DEPENDENCY')
  AND NOT EXISTS (SELECT FROM event_resolutions a WHERE a.posting_date IS NULL
  AND (a.entity,a.book,a.source,a.event_id,a.attempt)=(p.entity,p.book,p.source,p.event_id,p.attempt));
 
@@ -648,8 +668,8 @@ BEGIN
    OR prev.hold->>'reason' IS DISTINCT FROM 'CLOSED_PERIOD' OR NEW.status<>'COMPLETED' THEN
    RAISE EXCEPTION 'invalid late posting approval';
   END IF;
- ELSIF FOUND AND (prev.status<>'FAILED' OR NEW.attempt<>prev.attempt+1) THEN
-  RAISE EXCEPTION 'only the latest failed attempt can be retried: % %/% attempt %', NEW.book, NEW.source, NEW.event_id, prev.attempt;
+ ELSIF FOUND AND ((prev.status NOT IN ('FAILED','WAITING_DEPENDENCY') AND NOT (prev.status='HELD' AND coalesce(prev.hold->>'reason','') IN ('DEPENDENCY_TIMEOUT','DEPENDENCY_POLICY_CHANGED'))) OR NEW.attempt<>prev.attempt+1) THEN
+  RAISE EXCEPTION 'only the latest failed attempt or a resumable dependency can be retried: % %/% attempt %', NEW.book, NEW.source, NEW.event_id, prev.attempt;
  END IF;
  IF NEW.policy_version IS DISTINCT FROM osl_policy_in_force(NEW.entity,NEW.book,NEW.accounting_date) THEN
   RAISE EXCEPTION 'policy version % is not in force on %', NEW.policy_version, NEW.accounting_date;
@@ -752,7 +772,7 @@ BEGIN
  AND source=origin->>'source' AND event_id=origin->>'id' AND kind='initial' FOR UPDATE;
  IF NOT FOUND THEN
   IF NOT EXISTS (SELECT FROM accounting_events WHERE entity=NEW.entity AND source=origin->>'source' AND event_id=origin->>'id') THEN
-   RAISE EXCEPTION 'missing series origin; retry after intake';
+   RAISE EXCEPTION 'missing series origin' USING ERRCODE='OSL11';
   END IF;
   RAISE EXCEPTION 'SERIES_ORIGIN_MISSING' USING ERRCODE='OSL07';
  END IF;
@@ -1006,7 +1026,7 @@ BEGIN
  INTO n,no_posting,mismatch,decisions
  FROM accounting_decisions d JOIN accounting_policies p ON (p.entity,p.book,p.version)=(d.entity,d.book,d.policy_version)
  WHERE d.entity=ent AND d.book=bk AND d.accounting_date<next;
- SELECT count(*) FILTER (WHERE status='HELD'),count(*) FILTER (WHERE status='FAILED'),
+ SELECT count(*) FILTER (WHERE status IN ('HELD','WAITING_DEPENDENCY')),count(*) FILTER (WHERE status='FAILED'),
   coalesce(jsonb_agg(jsonb_build_array(source,event_id,status,attempt) ORDER BY source COLLATE "C",event_id COLLATE "C"),'[]')
  INTO held,failed,unresolved
  FROM osl_unresolved WHERE entity=ent AND book=bk AND accounting_date<next;

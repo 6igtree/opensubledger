@@ -3,7 +3,6 @@ package accounting
 import (
 	"os"
 	"reflect"
-	"strings"
 	"testing"
 )
 
@@ -136,8 +135,11 @@ func TestBatchAtomicity(t *testing.T) {
 	}
 	dec := paymentExample(t, "service")
 	jan := paymentExample(t, "collection")
-	if _, err := postAll(ctx, c, append(dec, jan[0])...); err == nil || !strings.Contains(err.Error(), "dependency") {
-		t.Fatal(err)
+	bad := jan[0]
+	bad.Type = "missing.rule"
+	bad.Allocations = nil
+	if _, err := postAll(ctx, c, append(dec, bad)...); err == nil {
+		t.Fatal("unhandled event after valid events")
 	}
 	got, err := Trace(ctx, c, p.Entity, p.Book, "order:42")
 	if err != nil || len(got) > 0 {
