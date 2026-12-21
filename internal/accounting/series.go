@@ -209,6 +209,13 @@ func reversalBalance(ctx context.Context, tx pgx.Tx, p Policy, e Event, replay b
 			return "", balanceReadError{err}
 		}
 		if amount == nil {
+			var pending bool
+			if err := tx.QueryRow(ctx, "SELECT osl_origin_pending($1,$2,$3,$4,$5)", e.Entity, p.Book, origin.Source, origin.ID, purpose).Scan(&pending); err != nil {
+				return "", balanceReadError{err}
+			}
+			if pending {
+				return "", errMissingOrigin
+			}
 			return "", errNoRecognition
 		}
 		if *amount == "0" {

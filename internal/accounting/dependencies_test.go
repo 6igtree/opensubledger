@@ -74,7 +74,7 @@ func TestDependencyChain(t *testing.T) {
 }
 
 func TestDependencyPolicyAndTimeout(t *testing.T) {
-	for _, reason := range []string{"DEPENDENCY_POLICY_CHANGED", "DEPENDENCY_TIMEOUT"} {
+	for _, reason := range []string{"DEPENDENCY_POLICY_CHANGED", "DEPENDENCY_TIMEOUT", "both"} {
 		t.Run(reason, func(t *testing.T) {
 			ctx, c, c2 := testDB(t)
 			must := func(err error) {
@@ -88,10 +88,11 @@ func TestDependencyPolicyAndTimeout(t *testing.T) {
 			e := paymentExample(t, "collection")[1]
 			_, err := post(ctx, c, e)
 			must(err)
-			if reason == "DEPENDENCY_POLICY_CHANGED" {
+			if reason != "DEPENDENCY_TIMEOUT" {
 				p.Version, p.EffectiveFrom = 2, "2027-01-01"
 				must(Apply(ctx, c, p))
-			} else {
+			}
+			if reason != "DEPENDENCY_POLICY_CHANGED" {
 				// Age only the test row in this isolated schema.
 				_, err = c2.Exec(ctx, `RESET ROLE; ALTER TABLE event_processing DISABLE TRIGGER USER;
  UPDATE event_processing SET processed_at=now()-interval '25 hours';
@@ -102,7 +103,11 @@ func TestDependencyPolicyAndTimeout(t *testing.T) {
 			must(err)
 			s, err := Lookup(ctx, c, p.Entity, e.Source, e.ID)
 			must(err)
-			if b := only(t, s); n != 1 || b.Status != StatusHeld || b.Hold.Reason != reason {
+			want := reason
+			if reason == "both" {
+				want = "DEPENDENCY_POLICY_CHANGED"
+			}
+			if b := only(t, s); n != 1 || b.Status != StatusHeld || b.Hold.Reason != want {
 				t.Fatal(n, b)
 			}
 			_, err = post(ctx, c, paymentExample(t, "service")[0])
@@ -110,7 +115,7 @@ func TestDependencyPolicyAndTimeout(t *testing.T) {
 			if n, err := ResumeDependencies(ctx, c); err != nil || n != 0 {
 				t.Fatal(n, err)
 			}
-			if reason == "DEPENDENCY_POLICY_CHANGED" {
+			if reason != "DEPENDENCY_TIMEOUT" {
 				if _, err := Retry(ctx, c, e.Entity, p.Book, e.Source, e.ID, "implicit", 0); !errors.Is(err, ErrVersionChange) {
 					t.Fatal(err)
 				}

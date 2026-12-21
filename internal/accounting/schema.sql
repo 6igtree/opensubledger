@@ -558,30 +558,41 @@ BEGIN
  RETURN 'WITHDRAWN';
 END $$;
 
+CREATE VIEW osl_unresolved AS
+ SELECT p.* FROM osl_processing p WHERE p.status IN ('HELD','FAILED','WAITING_DEPENDENCY')
+ AND NOT EXISTS (SELECT FROM event_resolutions a WHERE a.posting_date IS NULL
+ AND (a.entity,a.book,a.source,a.event_id,a.attempt)=(p.entity,p.book,p.source,p.event_id,p.attempt));
+
+-- A received event can still produce its initial recognition after retry.
+-- No applicable book, dismissal and completed non-posting are terminal.
+CREATE FUNCTION osl_origin_pending(ent text,bk text,src text,eid text,target text)
+RETURNS boolean LANGUAGE sql STABLE AS $$
+ SELECT NOT EXISTS (SELECT FROM accounting_events WHERE (entity,source,event_id)=(ent,src,eid))
+ OR (EXISTS (SELECT FROM osl_unresolved WHERE (entity,book,source,event_id)=(ent,bk,src,eid))
+ AND NOT EXISTS (SELECT FROM accounting_recognitions WHERE (entity,book,source,event_id,purpose)=(ent,bk,src,eid,target)
+ AND kind='initial'))
+$$;
+
 -- A waiting attempt is its own durable work item. Check every target
 -- in this book before consuming it. Superseded attempts stay in history.
 CREATE INDEX dependency_queue ON event_processing(processed_at) WHERE status='WAITING_DEPENDENCY';
 CREATE VIEW osl_dependency_queue AS
  SELECT p.entity,p.book,p.source,p.event_id,p.attempt,p.processed_at,p.accounting_date,p.policy_version,
-  CASE WHEN p.processed_at <= statement_timestamp()-interval '24 hours' THEN 'DEPENDENCY_TIMEOUT'
-   WHEN p.policy_version IS DISTINCT FROM osl_policy_in_force(p.entity,p.book,p.accounting_date) THEN 'DEPENDENCY_POLICY_CHANGED'
+  CASE WHEN p.policy_version IS DISTINCT FROM osl_policy_in_force(p.entity,p.book,p.accounting_date) THEN 'DEPENDENCY_POLICY_CHANGED'
+   WHEN p.processed_at <= statement_timestamp()-interval '24 hours' THEN 'DEPENDENCY_TIMEOUT'
    WHEN NOT EXISTS (
     SELECT FROM jsonb_array_elements(e.payload->'allocations') a WHERE NOT EXISTS (
      SELECT FROM recognition_coverage c WHERE (c.entity,c.book,c.purpose,c.key)=(p.entity,p.book,a->>'purpose',a->>'item')))
    AND NOT EXISTS (
-    SELECT FROM event_references r WHERE (r.entity,r.source,r.event_id)=(p.entity,p.source,p.event_id)
-    AND r.relation IN ('corrects','reverses') AND r.ref_type='event' AND NOT EXISTS (
-     SELECT FROM accounting_events f WHERE (f.entity,f.source,f.event_id)=(p.entity,r.ref_source,r.ref_id)))
+    SELECT FROM event_references r CROSS JOIN jsonb_array_elements_text(p.hold->'series_purposes') AS t(purpose)
+    WHERE (r.entity,r.source,r.event_id)=(p.entity,p.source,p.event_id)
+    AND r.relation IN ('corrects','reverses') AND r.ref_type='event'
+    AND osl_origin_pending(p.entity,p.book,r.ref_source,r.ref_id,t.purpose))
    THEN 'READY' END AS action
  FROM event_processing p JOIN accounting_events e USING(entity,source,event_id)
  WHERE p.status='WAITING_DEPENDENCY'
  AND NOT EXISTS (SELECT FROM event_processing n WHERE (n.entity,n.book,n.source,n.event_id)=(p.entity,p.book,p.source,p.event_id) AND n.attempt>p.attempt)
  AND NOT EXISTS (SELECT FROM event_resolutions x WHERE (x.entity,x.book,x.source,x.event_id,x.attempt)=(p.entity,p.book,p.source,p.event_id,p.attempt) AND x.posting_date IS NULL);
-
-CREATE VIEW osl_unresolved AS
- SELECT p.* FROM osl_processing p WHERE p.status IN ('HELD','FAILED','WAITING_DEPENDENCY')
- AND NOT EXISTS (SELECT FROM event_resolutions a WHERE a.posting_date IS NULL
- AND (a.entity,a.book,a.source,a.event_id,a.attempt)=(p.entity,p.book,p.source,p.event_id,p.attempt));
 
 CREATE FUNCTION osl_resolve(ent text,bk text,src text,eid text,n integer,op text,target date,v bigint,who text,why text)
 RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$
@@ -609,7 +620,11 @@ BEGIN
    JOIN accounting_events e ON (e.entity,e.source,e.event_id)=(ent,c->>'source',c->>'event_id');
   -- Compare all expected purposes with the recorded series, including keys,
   -- amounts and actual lines. A collision on one key alone proves nothing.
-  IF jsonb_array_length(current_attempt.hold->'expected') IS NULL OR
+  IF coalesce(jsonb_array_length(current_attempt.hold->'expected'),0)=0 OR EXISTS (
+    SELECT FROM jsonb_array_elements(current_attempt.hold->'conflicts') c WHERE NOT EXISTS (
+     SELECT FROM recognition_coverage k JOIN accounting_recognitions r ON r.id=k.recognition_id
+     WHERE (k.entity,k.book,k.purpose,k.key,r.source,r.event_id)=
+      (ent,bk,c->>'purpose',c->>'key',c->>'source',c->>'event_id'))) OR
     (SELECT jsonb_agg(x-'rule' ORDER BY (x->>'purpose') COLLATE "C")
      FROM jsonb_array_elements(current_attempt.hold->'expected') x)
     IS DISTINCT FROM
@@ -771,7 +786,7 @@ BEGIN
  WHERE (entity,book,purpose,currency)=(NEW.entity,NEW.book,NEW.purpose,NEW.currency)
  AND source=origin->>'source' AND event_id=origin->>'id' AND kind='initial' FOR UPDATE;
  IF NOT FOUND THEN
-  IF NOT EXISTS (SELECT FROM accounting_events WHERE entity=NEW.entity AND source=origin->>'source' AND event_id=origin->>'id') THEN
+  IF osl_origin_pending(NEW.entity,NEW.book,origin->>'source',origin->>'id',NEW.purpose) THEN
    RAISE EXCEPTION 'missing series origin' USING ERRCODE='OSL11';
   END IF;
   RAISE EXCEPTION 'SERIES_ORIGIN_MISSING' USING ERRCODE='OSL07';
@@ -793,7 +808,12 @@ BEGIN
  -- generation. The reverses reference still identifies the original.
  IF NEW.kind='reversal' AND
   ARRAY(SELECT x->>'id' FROM jsonb_array_elements(fact->'references') x
-    WHERE x->>'relation'='relates_to' AND x->>'type'='event' AND x->>'source'='osl.reinstatement')
+    WHERE x->>'relation'='relates_to' AND x->>'type'='event' AND x->>'source'='osl.reinstatement'
+    -- Ignore only proven sibling series of this same original event.
+    AND NOT EXISTS (SELECT FROM accounting_recognitions g JOIN accounting_recognitions root ON root.id=g.series_id
+     WHERE (g.entity,g.source,g.event_id)=(NEW.entity,'osl.reinstatement',x->>'id')
+     AND g.kind='re_recognition' AND g.series_id<>NEW.series_id
+     AND (root.source,root.event_id)=(origin->>'source',origin->>'id')))
   IS DISTINCT FROM ARRAY(SELECT r.event_id FROM accounting_recognitions r
     WHERE r.series_id=NEW.series_id AND r.kind='re_recognition' ORDER BY r.id DESC LIMIT 1) THEN
   RAISE EXCEPTION 'SERIES_GENERATION_CONFLICT' USING ERRCODE='OSL07';
@@ -890,6 +910,19 @@ BEGIN
    WHERE (r.entity,r.book,r.source,r.event_id)=(ent,bk,src,ev) AND r.kind='initial'
    AND NOT EXISTS (SELECT FROM recognition_coverage c WHERE c.recognition_id=r.id)) THEN
   RAISE EXCEPTION 'initial recognition without coverage';
+ END IF;
+ -- An omitted amount can supply exactly one field, with the full locked balance.
+ IF EXISTS (SELECT FROM accounting_recognitions r JOIN accounting_events e USING(entity,source,event_id)
+   JOIN accounting_decisions d USING(entity,book,source,event_id)
+   JOIN accounting_policies p ON (p.entity,p.book,p.version)=(d.entity,d.book,d.policy_version)
+   CROSS JOIN jsonb_array_elements(p.definition->'rules') rule
+   WHERE (r.entity,r.book,r.source,r.event_id)=(ent,bk,src,ev) AND r.kind='reversal'
+   AND NOT (e.payload ? 'amounts') AND rule->>'id'=r.rule_id AND (
+    EXISTS (SELECT FROM jsonb_array_elements(rule->'postings') line
+     WHERE line->>'amount' IS DISTINCT FROM rule->'series'->>'amount')
+    OR EXISTS (SELECT FROM journal_entries j JOIN journal_lines l ON l.entry_id=j.id
+     WHERE j.recognition_id=r.id AND (l.field,l.amount) IS DISTINCT FROM (rule->'series'->>'amount',r.amount)))) THEN
+  RAISE EXCEPTION 'invalid derived reversal amount';
  END IF;
  IF NOT osl_decision_matches(ent,bk,src,ev) THEN
   RAISE EXCEPTION 'journal differs from the decision plan for %/%', src, ev;

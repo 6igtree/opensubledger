@@ -69,7 +69,7 @@ docker compose run --rm core series demo primary billing adjust-1 sales
 - ルールの purpose は初回と同じにします。訂正は `series: {op: adjust, target: sales, amount: reduction, direction: decrease}` とし、入力の references で初回イベントを corrects として1件指定します。新しい coverage を指定しません。増額は increase と理由 attributes.reason_code が必要です。
 - 全額取消は `series: {op: reverse, target: sales, amount: cancellation, direction: decrease}` と reverses 参照を使います。イベントの `amounts` 全体を省略すると、帳簿・認識目的ごとに直前の系列残額を使います。省略できるのは、各取消ルールの全明細がそのルールの `series.amount` だけを使う場合です。売上・税・税込総額など複数の金額を使う場合はすべてを明示してください。省略すると FAILED になります。税額は外部で計算します。残額がゼロなら保留します。金額を明示する場合は指定した項目が必要で、残額と異なる取消額は保留します。取消後も初回キーは保持されます。
 - 残額を超える減額、残額をゼロにする部分減額、残額と一致しない全額取消は SERIES_BALANCE_CONFLICT で保留します。直前の計上より早い会計日は SERIES_DATE_CONFLICT で保留します。
-- 参照先のイベントが未着なら WAITING_DEPENDENCY となり、到着後に自動で再処理します。受信済みでも対象の初回認識がない場合は SERIES_ORIGIN_MISSING で保留します。preview は方針と入力だけを検証し、DBにある原認識・残額の照合は submit 時に行います。
+- 原イベントが未着、または対象帳簿の処理が未解決で初回認識がない間は WAITING_DEPENDENCY となります。対象目的の初回認識ができると自動で再処理します。対象帳簿の処理対象外、却下済み、処理完了後も対象の初回認識がない場合は SERIES_ORIGIN_MISSING で保留します。preview は方針と入力だけを検証し、DBにある原認識・残額の照合は submit 時に行います。
 - 配賦は原認識の未消込項目に限定します。系列操作で新しい未消込項目を作るルールは未対応です。
 
 ## 全額取消後の再認識
@@ -106,7 +106,7 @@ docker compose run --rm core withdraw-reinstatement series_demo restore DIGEST r
 
 却下・失効・取り下げの後に改めて申請する場合は新しい操作IDを使います。
 
-再認識後にもう一度全額取消する場合は、金額指定の有無を問わず、初回イベントへの `reverses` に加えて最新の再認識イベントへの `relates_to` が必要です。[取消例](../examples/series/cancel-restored.json)では発行元に `osl.reinstatement`、ID に `restore` を指定します。対象が異なる場合や参照が不足する場合は SERIES_GENERATION_CONFLICT で保留します。同じ操作の再送では元のイベントIDを維持してください。
+再認識後にもう一度全額取消する場合は、金額指定の有無を問わず、初回イベントへの `reverses` に加えて最新の再認識イベントへの `relates_to` が必要です。[取消例](../examples/series/cancel-restored.json)では発行元に `osl.reinstatement`、ID に `restore` を指定します。複数の帳簿・認識目的にまたがる場合は、同じ原イベントの各系列の最新再認識IDをそれぞれ指定します。対象が異なる場合や参照が不足する場合は SERIES_GENERATION_CONFLICT で保留します。同じ操作の再送では元のイベントIDを維持してください。
 
 ## 遅延と未解決案件
 
@@ -139,9 +139,10 @@ docker compose run --rm core trace services primary order:42
 
 最初の取込では2件とも WAITING_DEPENDENCY になります。売上が届くと、Worker が決済、銀行入金の順に処理します。trace で各イベントの `earlier_attempts` と最新の判断を確認できます。処理中は時間を置いて再照会してください。
 
-- 消込先の目的とキーが帳簿にそろうまで ALLOCATION_TARGET_PENDING、訂正・取消の原イベントが届くまで SERIES_ORIGIN_PENDING として待機します。待機中に仕訳やキーの占有は発生せず、対象月以降の締めは止まります。入金の会計日が元の債権より早い場合や相手先が異なる場合は FAILED となります。
+- 消込先の目的とキーが帳簿にそろうまで ALLOCATION_TARGET_PENDING、訂正・取消の原認識が未確定なら SERIES_ORIGIN_PENDING として待機します。Worker は該当ルールが必要とする全系列と消込先を確認します。系列操作を伴わない監査用の参照は待ちません。待機中に仕訳やキーの占有は発生せず、対象月以降の締めは止まります。入金の会計日が元の債権より早い場合や相手先が異なる場合は FAILED となります。
 - Compose の worker は専用キュー `opensubledger-dependencies` で1つの Workflow を維持します。Activity は処理可能な試行を1回最大100件取得し、法人ロック内で状態を再確認して1件ずつ確定します。処理対象がなければ15秒後に確認します。停止中に届いた分も再起動後にDBから取得します。開発構成では1つの Temporal 名前空間に1つの会計DBを接続してください。
-- 待機試行の登録から24時間を過ぎると DEPENDENCY_TIMEOUT、会計日の適用版が変わると DEPENDENCY_POLICY_CHANGED で HELD になります。担当者が原因を確認して retry してください。版変更時には有効な方針版の明示が必要です。誤送信の場合は理由付きで却下できます。
+- 待機試行の登録から24時間を過ぎると DEPENDENCY_TIMEOUT、会計日の適用版が変わると DEPENDENCY_POLICY_CHANGED で HELD になります。担当者が原因を確認して retry してください。両条件が重なった場合も版変更を優先し、retry には有効な方針版の明示が必要です。誤送信の場合は理由付きで却下できます。
+- 締め後の遅延計上は手動で再試行します。承認後も依存先が未着の場合、retry は `late posting dependency pending` と待機理由を返し、CLOSED_PERIOD 保留と承認が残ります。Worker は自動計上しません。依存解決後に、引き続き有効な承認の操作IDと版を指定して retry してください。
 
 ## 月次締めと Temporal
 

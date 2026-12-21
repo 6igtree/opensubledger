@@ -110,15 +110,9 @@ func (p Policy) evaluateAt(e Event, date string, remaining balanceLookup) (Decis
 	cur, _ := money.Lookup(p.Currency)
 	out := Decision{DateBasis: p.basis(e), Outcome: OutcomeRecognize, PolicyVersion: p.Version, Evaluator: Evaluator, AccountingDate: date, Recognitions: []Recognition{}}
 	settled := false
-rules:
 	for _, r := range p.Rules {
-		if r.Event != e.Type {
+		if !r.matches(e) {
 			continue
-		}
-		for key, value := range r.Conditions {
-			if e.Attributes[key] != value {
-				continue rules
-			}
 		}
 		if r.Outcome == OutcomeNoPosting {
 			if e.Allocations != nil {
@@ -260,4 +254,16 @@ func allocate(cur money.Currency, parts []Allocation, line money.Amount) error {
 		return fmt.Errorf("allocations total %s, settlement line is %s", sum, line)
 	}
 	return nil
+}
+
+func (r Rule) matches(e Event) bool {
+	if r.Event != e.Type {
+		return false
+	}
+	for key, value := range r.Conditions {
+		if e.Attributes[key] != value {
+			return false
+		}
+	}
+	return true
 }

@@ -334,10 +334,11 @@ const (
 
 // Hold explains why a person must look at an event before a book decides.
 type Hold struct {
-	Expected      []Recognition `json:"expected,omitempty"`
-	Reason        string        `json:"reason"`
-	ClosedThrough string        `json:"closed_through,omitempty"`
-	Conflicts     []Conflict    `json:"conflicts,omitempty"`
+	SeriesPurposes []string      `json:"series_purposes,omitempty"`
+	Expected       []Recognition `json:"expected,omitempty"`
+	Reason         string        `json:"reason"`
+	ClosedThrough  string        `json:"closed_through,omitempty"`
+	Conflicts      []Conflict    `json:"conflicts,omitempty"`
 }
 type Conflict struct {
 	Purpose string `json:"purpose"`
@@ -624,6 +625,7 @@ func receive(ctx context.Context, tx pgx.Tx, books []book, e Event, raw json.Raw
 
 // attempt is one processing attempt of an event in a book.
 type attempt struct {
+	late      bool
 	book      string
 	date      string
 	version   int
@@ -680,9 +682,22 @@ func decide(ctx context.Context, tx pgx.Tx, bk string, p Policy, date string, e 
 	if closed != nil && date[:7] <= *closed {
 		return a.insert(ctx, tx, e, StatusHeld, &Hold{Reason: HoldClosedPeriod, ClosedThrough: *closed}, nil)
 	}
+	wait := func(reason string) error {
+		if a.late {
+			return fmt.Errorf("%w (%s)", ErrLateDependency, reason)
+		}
+		// Pin all matching series dependencies, including rules after the first missing target.
+		h := &Hold{Reason: reason}
+		for _, r := range p.Rules {
+			if r.Series != nil && r.matches(e) {
+				h.SeriesPurposes = append(h.SeriesPurposes, r.Purpose)
+			}
+		}
+		return a.insert(ctx, tx, e, StatusWaiting, h, nil)
+	}
 	d, err := p.evaluateAt(e, date, reversalBalance(ctx, tx, p, e, false))
 	if errors.Is(err, errMissingOrigin) {
-		return a.insert(ctx, tx, e, StatusWaiting, &Hold{Reason: "SERIES_ORIGIN_PENDING"}, nil)
+		return wait("SERIES_ORIGIN_PENDING")
 	}
 	if errors.Is(err, errEmptySeries) {
 		return a.insert(ctx, tx, e, StatusHeld, &Hold{Reason: "SERIES_BALANCE_CONFLICT"}, nil)
@@ -724,7 +739,7 @@ func decide(ctx context.Context, tx pgx.Tx, bk string, p Policy, date string, e 
 			return err
 		}
 		if missing {
-			return a.insert(ctx, tx, e, StatusWaiting, &Hold{Reason: "ALLOCATION_TARGET_PENDING"}, nil)
+			return wait("ALLOCATION_TARGET_PENDING")
 		}
 	}
 	sp, err := tx.Begin(ctx)
@@ -745,7 +760,7 @@ func decide(ctx context.Context, tx pgx.Tx, bk string, p Policy, date string, e 
 		return errors.Join(err, rb)
 	}
 	if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code == "OSL11" {
-		return a.insert(ctx, tx, e, StatusWaiting, &Hold{Reason: "SERIES_ORIGIN_PENDING"}, nil)
+		return wait("SERIES_ORIGIN_PENDING")
 	}
 	if pg, ok := errors.AsType[*pgconn.PgError](err); ok && pg.Code == "OSL07" {
 		return a.insert(ctx, tx, e, StatusHeld, &Hold{Reason: pg.Message}, nil)
@@ -827,9 +842,10 @@ func record(ctx context.Context, tx pgx.Tx, a attempt, p Policy, d Decision, e E
 }
 
 var (
-	ErrNotRetryable  = errors.New("this processing attempt cannot be retried")
-	ErrOperationUsed = errors.New("operation ID already used with a different input")
-	ErrVersionChange = errors.New("the policy version in force differs from the failed attempt: pass the version to confirm it")
+	ErrNotRetryable   = errors.New("this processing attempt cannot be retried")
+	ErrOperationUsed  = errors.New("operation ID already used with a different input")
+	ErrLateDependency = errors.New("late posting dependency pending: retry manually with the valid approval ID and version after resolution")
+	ErrVersionChange  = errors.New("pass the policy version in force to confirm it")
 )
 
 // RetryResult is the attempt one retry operation recorded. Replaying the
@@ -879,7 +895,10 @@ func Retry(ctx context.Context, db DB, entity, bk, source, id, op string, versio
 			var status, holdReason string
 			var tried int
 			var e Event
-			err = tx.QueryRow(ctx, `SELECT p.status,p.attempt,p.policy_version,e.payload,coalesce(p.hold->>'reason','') FROM osl_processing p JOIN accounting_events e USING (entity,source,event_id)
+			err = tx.QueryRow(ctx, `SELECT p.status,p.attempt,coalesce(w.policy_version,p.policy_version),e.payload,coalesce(p.hold->>'reason','')
+ FROM osl_processing p JOIN accounting_events e USING (entity,source,event_id)
+ LEFT JOIN event_processing w ON (w.entity,w.book,w.source,w.event_id,w.attempt)=(p.entity,p.book,p.source,p.event_id,p.attempt-1)
+ AND p.hold->>'reason' IN ('DEPENDENCY_POLICY_CHANGED','DEPENDENCY_TIMEOUT') AND w.status='WAITING_DEPENDENCY'
  WHERE p.entity=$1 AND p.book=$2 AND p.source=$3 AND p.event_id=$4`, entity, bk, source, id).Scan(&status, &number, &tried, &e, &holdReason)
 			if err != nil {
 				return err
@@ -924,7 +943,7 @@ func Retry(ctx context.Context, db DB, entity, bk, source, id, op string, versio
 				return fmt.Errorf("%w: tried v%d, in force v%d", ErrVersionChange, tried, p.Version)
 			}
 			number++
-			if err := decide(ctx, tx, bk, p, date, e, attempt{number: number, op: op, requested: version}); err != nil {
+			if err := decide(ctx, tx, bk, p, date, e, attempt{number: number, op: op, requested: version, late: approvedDate != ""}); err != nil {
 				return err
 			}
 		}
