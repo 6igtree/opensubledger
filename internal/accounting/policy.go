@@ -20,7 +20,7 @@ import (
 
 // Evaluator identifies the code that turns a policy and an event into a
 // decision. Change it whenever the same inputs could produce another result.
-const Evaluator = "opensubledger-evaluator/7"
+const Evaluator = "opensubledger-evaluator/8"
 
 // A policy is a complete, immutable chart, recognition policy and rule set
 // for one book.
@@ -92,7 +92,14 @@ type Rule struct {
 	Reason     string            `yaml:"reason" json:"reason,omitempty"`
 	Conditions map[string]string `yaml:"conditions" json:"conditions,omitempty"`
 	Postings   []Posting         `yaml:"postings" json:"postings,omitempty"`
+	// Allocations set to "ignore" states that this book does not settle
+	// the items an event allocates to. Without it, an event whose
+	// allocations no rule consumes fails rather than losing them silently.
+	Allocations string `yaml:"allocations" json:"allocations,omitempty"`
 }
+
+// AllocationsIgnore is the only value of Rule.Allocations.
+const AllocationsIgnore = "ignore"
 
 // Posting is a line template. Amount names an event amount and Party a party
 // role on the event.
@@ -242,6 +249,9 @@ func (p Policy) Validate() error {
 				return fmt.Errorf("ambiguous decision: %s and %s", prior.ID, r.ID)
 			}
 		}
+		if r.Allocations != "" && r.Allocations != AllocationsIgnore {
+			return fmt.Errorf("%s: allocations must be %q or omitted", r.ID, AllocationsIgnore)
+		}
 		switch r.Outcome {
 		case OutcomeNoPosting:
 			if r.Series != nil || len(r.Postings) != 0 || strings.TrimSpace(r.Reason) == "" {
@@ -284,6 +294,9 @@ func (p Policy) Validate() error {
 			if l.Item != "" {
 				if (l.Item != "open" && l.Item != "settle") || l.Party == "" || tracked[l.Account] {
 					return fmt.Errorf("%s: invalid item, party or duplicate tracked account", r.ID)
+				}
+				if l.Item == "settle" && r.Allocations == AllocationsIgnore {
+					return fmt.Errorf("%s: a rule that settles cannot ignore allocations", r.ID)
 				}
 				tracked[l.Account] = true
 			}
