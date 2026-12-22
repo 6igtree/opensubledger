@@ -121,17 +121,23 @@ func TestSettlementSourceGuard(t *testing.T) {
 	_, err = post(ctx, c, receiptExample(t, "delivery"))
 	requireSuccess(t, err)
 	e := receiptExample(t, "receipt-fee")
-	for _, what := range []string{"amount", "swapped fields", "allocations"} {
+	for _, what := range []string{"amount", "swapped fields", "account", "side", "item", "allocations"} {
 		d, err := p.Evaluate(e)
 		requireSuccess(t, err)
 		lines := d.Recognitions[0].Lines
-		want := "settlement amount differs"
+		want := "settlement line differs"
 		switch what {
 		case "amount":
 			lines[0].Amount, lines[1].Amount = "7900", "100"
 		case "swapped fields":
 			lines[0].Field, lines[1].Field = lines[1].Field, lines[0].Field
 			lines[0].Amount, lines[1].Amount = lines[1].Amount, lines[0].Amount
+		case "account":
+			lines[0].Account, lines[1].Account = lines[1].Account, lines[0].Account
+		case "side":
+			lines[0].Side = "credit"
+		case "item":
+			lines[0].Item = "open"
 		case "allocations":
 			want = "settlement allocations differ"
 			lines[2].Allocations[0].Item = "order:2"
@@ -148,4 +154,68 @@ func TestSettlementSourceGuard(t *testing.T) {
 		}
 	}
 	assertCounts(t, ctx, c, 1, 2)
+}
+
+func TestDuplicateReceiptAmounts(t *testing.T) {
+	ctx, c, _ := testDB(t)
+	p, err := Parse(itemFile(t, "policy.yaml"))
+	requireSuccess(t, err)
+	requireSuccess(t, Apply(ctx, c, p))
+	for _, name := range []string{"delivery", "receipt", "receipt-fee"} {
+		s, err := post(ctx, c, receiptExample(t, name))
+		requireSuccess(t, err)
+		if only(t, s).Status != StatusCompleted {
+			t.Fatal(s)
+		}
+	}
+	a := connectAs(t, ctx, c, RoleApprover)
+	for _, kind := range []string{"allocation", "value", "different", "target", "partial", "extra"} {
+		e := receiptExample(t, "receipt-fee")
+		e.ID = kind
+		if kind != "allocation" && kind != "value" {
+			e.OccurredAt = "2027-03-01T10:00:00+09:00"
+		}
+		switch kind {
+		case "allocation":
+			e.Allocations[0].Amount = "8000.00"
+		case "value":
+			e.Amounts["applied"] = AmountFact{Value: "8000.00"}
+		case "different":
+			e.Amounts["fee"] = AmountFact{Value: "301"}
+			e.Amounts["received"] = AmountFact{Value: "7699"}
+		case "target":
+			e.Allocations[0].Item = "order:2"
+		case "extra":
+			e.Amounts["other"] = AmountFact{Value: "1"}
+		case "partial":
+			e.Coverage.Items = append(e.Coverage.Items, "deposit:3")
+		}
+		s, err := post(ctx, c, e)
+		requireSuccess(t, err)
+		if b := only(t, s); b.Status != StatusHeld || b.Hold.Reason != HoldCoverageConflict {
+			t.Fatal(b)
+		}
+		_, err = Resolve(ctx, a, p.Entity, p.Book, e.Source, e.ID, 1, "check-"+kind, "", 0, "alice", "compared with bank record")
+		if kind == "allocation" || kind == "value" {
+			requireSuccess(t, err)
+			v, err := Lookup(ctx, c, p.Entity, e.Source, e.ID)
+			requireSuccess(t, err)
+			if !sameEvent(e, v.Event) {
+				t.Fatal("changed duplicate payload")
+			}
+		} else if err == nil {
+			t.Fatal("dismissed", kind)
+		}
+	}
+	for _, month := range []string{"2026-12", "2027-01", "2027-02"} {
+		requireSuccess(t, closeForTest(ctx, c, p.Entity, p.Book, month))
+	}
+	if err := closeForTest(ctx, c, p.Entity, p.Book, "2027-03"); !errors.Is(err, ErrUnresolved) {
+		t.Fatal(err)
+	}
+	sameID := receiptExample(t, "receipt-fee")
+	sameID.Allocations[0].Amount = "8000.00"
+	if _, err := post(ctx, c, sameID); !errors.Is(err, ErrConflictingEvent) {
+		t.Fatal("same-ID payload conflict lost", err)
+	}
 }

@@ -23,6 +23,8 @@ type Deferral struct {
 
 type DeferralStatus struct {
 	Deferral
+	PriorStatus    string     `json:"prior_status,omitempty"`
+	RecognitionID  *int64     `json:"recognition_id,omitempty"`
 	Currency       string     `json:"currency"`
 	Status         string     `json:"status"`
 	Source         string     `json:"source,omitempty"`
@@ -40,13 +42,13 @@ type DeferralStatus struct {
 const deferralQuery = `SELECT entity,book,schedule_id,to_char(due_date,'YYYY-MM-DD'),purpose,item,
  osl_amount(amount,currency),currency,status,coalesce(source,''),coalesce(event_id,''),
  coalesce(to_char(accounting_date,'YYYY-MM-DD'),''),coalesce(osl_amount(actual_amount,currency),''),
- coalesce(reviewer,''),coalesce(reason,''),coalesce(decided_by,''),created_by,created_at,decided_at
+ coalesce(reviewer,''),coalesce(reason,''),coalesce(decided_by,''),created_by,created_at,decided_at,coalesce(prior_status,''),recognition_id
  FROM osl_deferrals WHERE entity=$1 AND book=$2`
 
 func scanDeferral(row pgx.CollectableRow) (DeferralStatus, error) {
 	var d DeferralStatus
 	err := row.Scan(&d.Entity, &d.Book, &d.ID, &d.DueDate, &d.Purpose, &d.Item, &d.Amount, &d.Currency, &d.Status,
-		&d.Source, &d.EventID, &d.AccountingDate, &d.ActualAmount, &d.Reviewer, &d.Reason, &d.DecidedBy, &d.CreatedBy, &d.CreatedAt, &d.DecidedAt)
+		&d.Source, &d.EventID, &d.AccountingDate, &d.ActualAmount, &d.Reviewer, &d.Reason, &d.DecidedBy, &d.CreatedBy, &d.CreatedAt, &d.DecidedAt, &d.PriorStatus, &d.RecognitionID)
 	return d, err
 }
 

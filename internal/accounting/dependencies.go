@@ -25,8 +25,9 @@ func ResumeDependencies(ctx context.Context, db DB) (int, error) {
 		// Reserve capacity for both queues on every sweep.
 		rows, err := tx.Query(ctx, `(SELECT entity,book,source,event_id,attempt FROM osl_dependency_queue
  WHERE action IS NOT NULL ORDER BY processed_at,entity,book,source,event_id LIMIT 50)
- UNION ALL (SELECT entity,book,source,event_id,0 FROM osl_pending_backfill
- ORDER BY accounting_date,entity,book,source,event_id LIMIT 50)`)
+ UNION ALL (SELECT entity,book,source,event_id,0 FROM osl_pending_backfill t
+ JOIN accounting_events e USING(entity,source,event_id)
+ ORDER BY t.accounting_date,e.occurred_at,e.received_at,entity,book,source,event_id LIMIT 50)`)
 		if err != nil {
 			return err
 		}

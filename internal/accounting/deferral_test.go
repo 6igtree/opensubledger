@@ -119,6 +119,14 @@ func TestDeferralMismatch(t *testing.T) {
 				_, err = DismissDeferral(ctx, a, p.Entity, p.Book, d.ID, "alice", "verified erroneous schedule")
 				requireSuccess(t, err)
 			}
+			before := list[0]
+			list, err = Deferrals(ctx, c, p.Entity, p.Book)
+			requireSuccess(t, err)
+			after := list[0]
+			if after.Status != "DISMISSED" || after.PriorStatus != "MISMATCH" || after.RecognitionID == nil || before.RecognitionID == nil ||
+				*after.RecognitionID != *before.RecognitionID || after.Source != e.Source || after.EventID != e.ID || after.AccountingDate != "2026-12-15" || after.ActualAmount != "10000" {
+				t.Fatal(after)
+			}
 			if _, err = DismissDeferral(ctx, a, p.Entity, p.Book, d.ID, "alice", "changed"); !errors.Is(err, ErrDecided) {
 				t.Fatal(err)
 			}
@@ -195,5 +203,30 @@ func TestCloseCheckScope(t *testing.T) {
 	requireSuccess(t, err)
 	if check.InOrder || check.Blockers["DEFERRED_RECOGNITION"].Count != 1 {
 		t.Fatal(check)
+	}
+}
+
+func TestPendingDismissalDoesNotAcquireLaterRecognition(t *testing.T) {
+	ctx, c, _ := testDB(t)
+	p := paymentPolicy(t)
+	requireSuccess(t, Apply(ctx, c, p))
+	d := Deferral{p.Entity, p.Book, "old", "2026-12-15", "service", "service:42", "10000"}
+	_, err := d.Schedule(ctx, c)
+	requireSuccess(t, err)
+	_, err = DismissDeferral(ctx, connectAs(t, ctx, c, RoleApprover), p.Entity, p.Book, d.ID, "alice", "replace schedule")
+	requireSuccess(t, err)
+	d.ID = "replacement"
+	_, err = d.Schedule(ctx, c)
+	requireSuccess(t, err)
+	_, err = post(ctx, c, paymentExample(t, "service")[0])
+	requireSuccess(t, err)
+	list, err := Deferrals(ctx, c, p.Entity, p.Book)
+	requireSuccess(t, err)
+	if len(list) != 2 || list[1].Status != "RECOGNIZED" {
+		t.Fatal(list)
+	}
+	old := list[0]
+	if old.Status != "DISMISSED" || old.PriorStatus != "PENDING" || old.RecognitionID != nil || old.Source != "" || old.EventID != "" || old.AccountingDate != "" || old.ActualAmount != "" {
+		t.Fatal(old)
 	}
 }

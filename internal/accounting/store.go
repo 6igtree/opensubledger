@@ -703,6 +703,18 @@ func decide(ctx context.Context, tx pgx.Tx, bk string, p Policy, date string, e 
 		}
 		return a.insert(ctx, tx, e, StatusWaiting, h, nil)
 	}
+	if len(e.References) > 0 {
+		var order *string
+		if err := tx.QueryRow(ctx, "SELECT osl_backfill_order($1,$2,$3,$4)", e.Entity, bk, e.Source, e.ID).Scan(&order); err != nil {
+			return err
+		}
+		if order != nil {
+			if *order == "BACKFILL_PREDECESSOR_PENDING" {
+				return wait(*order)
+			}
+			return a.insert(ctx, tx, e, StatusHeld, &Hold{Reason: *order}, nil)
+		}
+	}
 	d, err := p.evaluateAt(e, date, reversalBalance(ctx, tx, p, e, false))
 	if diff, ok := errors.AsType[*SettlementDifference](err); ok {
 		if a.late {

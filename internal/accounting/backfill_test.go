@@ -210,3 +210,105 @@ func TestBackfillPendingOrigin(t *testing.T) {
 		t.Fatal(v, err)
 	}
 }
+
+func TestBackfillSeriesOrder(t *testing.T) {
+	for _, mode := range []string{"sweep", "restart", "race", "tie"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, c, c2 := testDB(t)
+			p, e := seriesExample(t)
+			p.Rules = append(p.Rules, Rule{ID: "raise", Event: "fee.raise", Purpose: "service_revenue", Series: &SeriesOperation{"adjust", "service_revenue", "fee", "increase"},
+				Postings: []Posting{{Account: "revenue", Side: "credit", Amount: "fee"}, {Account: "ar", Side: "debit", Amount: "fee"}}})
+			requireSuccess(t, Apply(ctx, c, p))
+			e.OccurredAt = "2026-12-16T09:00:00+09:00"
+			inc := changeFee(e, "zz-increase", "adjust", "5000")
+			inc.Type, inc.OccurredAt = "fee.raise", "2026-12-16T09:30:00+09:00"
+			inc.Attributes = map[string]string{"reason_code": "extra"}
+			dec := changeFee(e, "z-adjust", "adjust", "20000")
+			dec.OccurredAt = "2026-12-16T10:00:00+09:00"
+			cancel := changeFee(e, "a-cancel", "reverse", "0")
+			cancel.OccurredAt, cancel.Amounts = "2026-12-16T11:00:00+09:00", nil
+			if mode == "tie" {
+				cancel.OccurredAt = dec.OccurredAt
+			}
+			for _, x := range []Event{e, inc, dec, cancel} {
+				s, err := post(ctx, c, x)
+				requireSuccess(t, err)
+				if only(t, s).Status != StatusCompleted {
+					t.Fatal(s)
+				}
+			}
+			history := func(book string) []SeriesEntry {
+				h, err := Series(ctx, c, p.Entity, book, e.Source, e.ID, "service_revenue")
+				requireSuccess(t, err)
+				for i := range h {
+					h[i].ID, h[i].SeriesID = 0, 0
+				}
+				return h
+			}
+			original := history(p.Book)
+			p.Book = "copy"
+			requireSuccess(t, Apply(ctx, c, p))
+			request := func(x Event) {
+				b := Backfill{p.Entity, p.Book, "load-" + x.ID, "2026-12-16", "2026-12-16", x.Type, 1}
+				s, err := b.Request(ctx, c)
+				if err != nil || s.Pending != 1 {
+					t.Fatal(s, err)
+				}
+			}
+			request(e)
+			_, err := ResumeDependencies(ctx, c)
+			requireSuccess(t, err)
+			request(cancel)
+			request(dec)
+			request(inc)
+			if mode == "restart" {
+				// Refuse even a direct attempt to finalize the reversal first.
+				_, err = c.Exec(ctx, `INSERT INTO event_processing(entity,book,source,event_id,attempt,status,accounting_date,policy_version)
+ VALUES($1,$2,$3,$4,1,'COMPLETED','2026-12-16',1)`, p.Entity, p.Book, cancel.Source, cancel.ID)
+				if err == nil || !strings.Contains(err.Error(), "backfill series order") {
+					t.Fatal(err)
+				}
+				// Simulate a stale worker picking the last row before the other two.
+				_, err = resumeDependency(ctx, c, dependency{p.Entity, p.Book, cancel.Source, cancel.ID, 0})
+				requireSuccess(t, err)
+				pending, err := Lookup(ctx, c, p.Entity, cancel.Source, cancel.ID)
+				requireSuccess(t, err)
+				if b := pending.Book(p.Book); b == nil || b.Status != StatusWaiting || b.Hold.Reason != "BACKFILL_PREDECESSOR_PENDING" {
+					t.Fatal(b)
+				}
+				// Commit one predecessor, then continue the sweep on a new connection.
+				_, err = resumeDependency(ctx, c, dependency{p.Entity, p.Book, inc.Source, inc.ID, 0})
+				requireSuccess(t, err)
+				if got := history(p.Book); len(got) != 2 || got[1].EventID != inc.ID {
+					t.Fatalf("posted out of order: %+v", got)
+				}
+			}
+			if mode == "race" {
+				done := make(chan error, 2)
+				for _, db := range []DB{c, c2} {
+					go func() { _, err := ResumeDependencies(ctx, db); done <- err }()
+				}
+				requireSuccess(t, <-done)
+				requireSuccess(t, <-done)
+			}
+			for range 5 {
+				n, err := ResumeDependencies(ctx, c2)
+				requireSuccess(t, err)
+				if n == 0 {
+					break
+				}
+			}
+			if mode == "tie" {
+				s, err := Lookup(ctx, c, p.Entity, cancel.Source, cancel.ID)
+				requireSuccess(t, err)
+				if b := s.Book(p.Book); b == nil || b.Status != StatusHeld || b.Hold.Reason != "BACKFILL_ORDER_AMBIGUOUS" {
+					t.Fatal(b)
+				}
+				return
+			}
+			if got := history(p.Book); !reflect.DeepEqual(original, got) {
+				t.Fatalf("want %+v, got %+v", original, got)
+			}
+		})
+	}
+}

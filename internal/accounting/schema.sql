@@ -433,6 +433,9 @@ CREATE TABLE deferrals (
 CREATE INDEX deferrals_due ON deferrals(entity,book,due_date);
 CREATE INDEX deferrals_item ON deferrals(entity,book,purpose,item);
 CREATE TABLE deferral_dismissals (
+ prior_status text NOT NULL CHECK(prior_status IN ('PENDING','MISMATCH')),
+ recognition_id bigint REFERENCES accounting_recognitions,
+ CHECK((prior_status='MISMATCH')=(recognition_id IS NOT NULL)),
  entity text NOT NULL, book text NOT NULL, schedule_id text NOT NULL,
  reviewer text NOT NULL CHECK(btrim(reviewer)<>''), reason text NOT NULL CHECK(btrim(reason)<>''),
  decided_by text NOT NULL DEFAULT session_user, decided_at timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -440,7 +443,7 @@ CREATE TABLE deferral_dismissals (
 );
 
 CREATE VIEW osl_deferrals AS
- SELECT s.*,b.currency,x.reviewer,x.reason,x.decided_by,x.decided_at,
+ SELECT s.*,b.currency,x.reviewer,x.reason,x.decided_by,x.decided_at,x.prior_status,r.id AS recognition_id,
  r.source,r.event_id,r.amount AS actual_amount,j.accounting_date,
  CASE WHEN x.schedule_id IS NOT NULL THEN 'DISMISSED'
       WHEN j.id IS NULL THEN 'PENDING'
@@ -451,7 +454,7 @@ CREATE VIEW osl_deferrals AS
  LEFT JOIN deferral_dismissals x USING(entity,book,schedule_id)
  LEFT JOIN recognition_coverage c ON x.schedule_id IS NULL AND
   (c.entity,c.book,c.purpose,c.key)=(s.entity,s.book,s.purpose,s.item)
- LEFT JOIN accounting_recognitions r ON r.id=c.recognition_id AND r.kind='initial'
+ LEFT JOIN accounting_recognitions r ON r.id=coalesce(x.recognition_id,c.recognition_id) AND r.kind='initial'
  LEFT JOIN journal_entries j ON j.recognition_id=r.id;
 
 CREATE FUNCTION osl_check_deferral() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -483,7 +486,8 @@ BEGIN
  ELSIF prior.status='RECOGNIZED' THEN
   RAISE EXCEPTION 'deferral already recognized' USING ERRCODE='OSL04';
  ELSE
-  INSERT INTO deferral_dismissals(entity,book,schedule_id,reviewer,reason) VALUES(ent,bk,sid,who,why);
+  INSERT INTO deferral_dismissals(entity,book,schedule_id,reviewer,reason,prior_status,recognition_id)
+  VALUES(ent,bk,sid,who,why,prior.status,prior.recognition_id);
  END IF;
  RETURN 'DISMISSED';
 END $$;
@@ -715,6 +719,45 @@ CREATE VIEW osl_allocation_keys AS
  AND EXISTS (SELECT FROM journal_entries j JOIN journal_lines l ON l.entry_id=j.id
              WHERE j.recognition_id=r.id AND l.item='open');
 
+-- The ordering domain is a captured target's original event and purpose in
+-- this book. Match the series rules of the effective policy, not event IDs.
+CREATE VIEW osl_backfill_series AS
+ SELECT t.entity,t.book,t.source,t.event_id,t.accounting_date,e.occurred_at,e.received_at,
+  ref.ref_source,ref.ref_id,rule->>'purpose' AS purpose,
+  ref.relation='reverses' AND NOT e.payload ? 'amounts' AS derived
+ FROM backfill_targets t JOIN accounting_events e USING(entity,source,event_id)
+ JOIN event_references ref USING(entity,source,event_id)
+ JOIN accounting_policies p ON (p.entity,p.book,p.version)=
+  (t.entity,t.book,osl_policy_in_force(t.entity,t.book,t.accounting_date))
+ CROSS JOIN jsonb_array_elements(p.definition->'rules') rule
+ WHERE ref.ref_type='event' AND ref.relation IN ('corrects','reverses')
+ AND rule->'series'->>'op' IN ('adjust','reverse') AND rule->>'event'=e.event_type
+ AND coalesce(e.payload->'attributes','{}') @> coalesce(rule->'conditions','{}');
+
+-- Re-evaluate after locking, including retries. A failed or waiting predecessor
+-- still matters until it posts or is explicitly dismissed. A derived reversal
+-- cannot use reception order to decide which simultaneous changes it cancels.
+CREATE FUNCTION osl_backfill_order(ent text,bk text,src text,eid text) RETURNS text LANGUAGE plpgsql STABLE AS $$
+BEGIN
+ IF NOT EXISTS (SELECT FROM backfill_targets WHERE (entity,book,source,event_id)=(ent,bk,src,eid)) THEN
+  RETURN NULL;
+ END IF;
+ RETURN (SELECT CASE
+  WHEN bool_or(a.derived AND (b.accounting_date,b.occurred_at)=(a.accounting_date,a.occurred_at))
+   THEN 'BACKFILL_ORDER_AMBIGUOUS'
+  WHEN bool_or((b.accounting_date,b.occurred_at,b.derived,b.received_at,b.source COLLATE "C",b.event_id COLLATE "C")
+             < (a.accounting_date,a.occurred_at,a.derived,a.received_at,a.source COLLATE "C",a.event_id COLLATE "C")
+    AND NOT EXISTS (SELECT FROM accounting_decisions d WHERE (d.entity,d.book,d.source,d.event_id)=
+                    (b.entity,b.book,b.source,b.event_id)))
+   THEN 'BACKFILL_PREDECESSOR_PENDING'
+ END
+ FROM osl_backfill_series a JOIN osl_backfill_series b USING(entity,book,ref_source,ref_id,purpose)
+ WHERE (a.entity,a.book,a.source,a.event_id)=(ent,bk,src,eid)
+ AND (a.source,a.event_id)<>(b.source,b.event_id)
+ AND NOT EXISTS (SELECT FROM event_resolutions x WHERE (x.entity,x.book,x.source,x.event_id)=
+  (b.entity,b.book,b.source,b.event_id) AND x.posting_date IS NULL));
+END $$;
+
 -- A waiting attempt is its own durable work item. Check every target
 -- in this book before consuming it. Superseded attempts stay in history.
 CREATE INDEX dependency_queue ON event_processing(processed_at) WHERE status='WAITING_DEPENDENCY';
@@ -730,11 +773,21 @@ CREATE VIEW osl_dependency_queue AS
     WHERE (r.entity,r.source,r.event_id)=(p.entity,p.source,p.event_id)
     AND r.relation IN ('corrects','reverses') AND r.ref_type='event'
     AND osl_origin_pending(p.entity,p.book,r.ref_source,r.ref_id,t.purpose))
+   AND osl_backfill_order(p.entity,p.book,p.source,p.event_id) IS DISTINCT FROM 'BACKFILL_PREDECESSOR_PENDING'
    THEN 'READY' END AS action
  FROM event_processing p JOIN accounting_events e USING(entity,source,event_id)
  WHERE p.status='WAITING_DEPENDENCY'
  AND NOT EXISTS (SELECT FROM event_processing n WHERE (n.entity,n.book,n.source,n.event_id)=(p.entity,p.book,p.source,p.event_id) AND n.attempt>p.attempt)
  AND NOT EXISTS (SELECT FROM event_resolutions x WHERE (x.entity,x.book,x.source,x.event_id,x.attempt)=(p.entity,p.book,p.source,p.event_id,p.attempt) AND x.posting_date IS NULL);
+
+-- Only duplicate adjudication compares decimal values. Intake still uses
+-- the untouched payload, including its original decimal spelling.
+CREATE FUNCTION osl_duplicate_amounts(fact jsonb) RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$
+ SELECT jsonb_build_array(
+  (SELECT jsonb_object_agg(key,(value->>'value')::numeric) FROM jsonb_each(fact->'amounts')),
+  (SELECT jsonb_agg(jsonb_set(part,'{amount}',to_jsonb((part->>'amount')::numeric)) ORDER BY n)
+   FROM jsonb_array_elements(fact->'allocations') WITH ORDINALITY a(part,n)))
+$$;
 
 CREATE FUNCTION osl_resolve(ent text,bk text,src text,eid text,n integer,op text,target date,v bigint,who text,why text)
 RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$
@@ -776,12 +829,10 @@ BEGIN
      (ent,bk,existing->>'source',existing->>'id')) THEN
    RAISE EXCEPTION 'expected recognitions differ from posted recognitions';
   END IF;
-  IF (original->'dimensions',original->'source_period',original->'taxes',original->'allocations')
-    IS DISTINCT FROM (existing->'dimensions',existing->'source_period',existing->'taxes',existing->'allocations')
-   OR (original->'coverage',original->'currency',original->'parties',original->'type',original->'attributes',
-      (SELECT jsonb_object_agg(key,value->'value') FROM jsonb_each(original->'amounts')))
-   IS DISTINCT FROM (existing->'coverage',existing->'currency',existing->'parties',existing->'type',existing->'attributes',
-      (SELECT jsonb_object_agg(key,value->'value') FROM jsonb_each(existing->'amounts'))) THEN
+  IF (original->'dimensions',original->'source_period',original->'taxes',osl_duplicate_amounts(original))
+    IS DISTINCT FROM (existing->'dimensions',existing->'source_period',existing->'taxes',osl_duplicate_amounts(existing))
+   OR (original->'coverage',original->'currency',original->'parties',original->'type',original->'attributes')
+   IS DISTINCT FROM (existing->'coverage',existing->'currency',existing->'parties',existing->'type',existing->'attributes') THEN
    RAISE EXCEPTION 'partial or differing coverage cannot be dismissed';
   END IF;
  END IF;
@@ -842,6 +893,9 @@ BEGIN
  IF NEW.policy_version IS DISTINCT FROM osl_policy_in_force(NEW.entity,NEW.book,NEW.accounting_date) THEN
   RAISE EXCEPTION 'policy version % is not in force on %', NEW.policy_version, NEW.accounting_date;
  END IF;
+ IF NEW.status='COMPLETED' AND osl_backfill_order(NEW.entity,NEW.book,NEW.source,NEW.event_id) IS NOT NULL THEN
+  RAISE EXCEPTION 'backfill series order not established';
+ END IF;
  IF NEW.status='COMPLETED' AND NEW.accounting_date <= osl_closed_through(NEW.entity,NEW.book)
     + interval '1 month' - interval '1 day' THEN
   RAISE EXCEPTION 'closed period %', NEW.accounting_date;
@@ -890,12 +944,15 @@ BEGIN
    CROSS JOIN jsonb_array_elements(p.definition->'rules') rule
    CROSS JOIN jsonb_array_elements(NEW.plan) r
    CROSS JOIN jsonb_array_elements(r->'lines') WITH ORDINALITY l(line,n)
+   CROSS JOIN LATERAL (SELECT rule->'postings'->(n::int-1) AS posting) template
    WHERE (p.entity,p.book,p.version)=(NEW.entity,NEW.book,NEW.policy_version)
-   AND rule->>'id'=r->>'rule' AND r->>'kind'='initial' AND r->'lines' @> '[{"item":"settle"}]'
+   AND rule->>'id'=r->>'rule' AND r->'lines' @> '[{"item":"settle"}]'
    AND (jsonb_array_length(rule->'postings') IS DISTINCT FROM jsonb_array_length(r->'lines')
-    OR line->>'field' IS DISTINCT FROM rule->'postings'->(n::int-1)->>'amount'
-    OR (line->>'amount')::numeric IS DISTINCT FROM (fact->'amounts'->(line->>'field')->>'value')::numeric))
-  THEN RAISE EXCEPTION 'settlement amount differs from event'; END IF;
+    OR (line->>'field',line->>'account',line->>'side',line->>'item') IS DISTINCT FROM
+       (posting->>'amount',posting->>'account',posting->>'side',posting->>'item')
+    OR (r->>'kind'='initial' AND (line->>'amount')::numeric IS DISTINCT FROM
+        (fact->'amounts'->(line->>'field')->>'value')::numeric)))
+  THEN RAISE EXCEPTION 'settlement line differs from policy or event'; END IF;
  END IF;
  RETURN NEW;
 END $$;
@@ -1287,7 +1344,7 @@ BEGIN
  SELECT jsonb_agg(jsonb_build_array(operation_id,digest,status,withdrawal_reviewer,withdrawal_reason,withdrawn_by,withdrawn_at AT TIME ZONE 'UTC')
    ORDER BY operation_id COLLATE "C") INTO requests
  FROM osl_reinstatements WHERE entity=ent AND book=bk AND accounting_date<next;
- SELECT jsonb_agg(jsonb_build_array(schedule_id,due_date,purpose,item,amount,status,source,event_id,
+ SELECT jsonb_agg(jsonb_build_array(schedule_id,due_date,purpose,item,amount,status,prior_status,recognition_id,source,event_id,
   reviewer,reason,decided_by,decided_at AT TIME ZONE 'UTC') ORDER BY schedule_id COLLATE "C") INTO schedules
  FROM osl_deferrals WHERE entity=ent AND book=bk AND due_date<next;
  blockers:=osl_close_blockers(ent,bk,period);
