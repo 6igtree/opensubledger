@@ -61,6 +61,6 @@ These are goals. See the [roadmap](roadmap.md) for what is planned.
 
 | User | Intended experience |
 |---|---|
-| Developer | Embed it in your own application and database with few parts, using a public event contract and YAML. Add a self-run API server or custom validation when needed. |
+| Developer | Send events from your services over gRPC or through a queue, using a public event contract and YAML. The accounting database stays separate from business services. Add custom validation when needed. |
 | Accountant | Review monthly differences and decisions from your own admin tool, without SQL or the Temporal UI. |
 | Auditor | Follow evidence, policy versions, approvals, corrections and reconciliation, down to single records after aggregation. |

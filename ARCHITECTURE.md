@@ -24,7 +24,7 @@ Goのモジュラーモノリス内の論理境界を示す。配置単位やリ
 
 | 領域 | 所有する責務 |
 |---|---|
-| Public Interface | [Accounting Event Schema v1](DOMAIN.md)、取込、将来のAPI・SDK。業務データからの変換は任意のアダプターに置く |
+| Public Interface | [Accounting Event Schema v1](DOMAIN.md)、取込、gRPC API（未実装）。業務データからの変換は任意のアダプターに置く |
 | Accounting Core | [方針](docs/accounting-policies.md)、判断、認識、Registry、Money、仕訳、期間、監査証跡。未消込・配賦を使う場合の上限と、照合に必要な事実・整合性検査もここで管理する |
 | Financial Operations | 締めの進行、[網羅性の照合と例外解決](docs/audit.md)、[仕訳集約と出力](docs/integrations.md)。コアの確定処理を通す |
 | Optional Extensions | Rule Pack、[独自検証](docs/extensions.md)、税コード変換、[請求・帳票](docs/documents.md)、[経理画面](docs/accountant.md)、ERP Connector。未導入でも業務事実から記帳できる |
@@ -38,7 +38,7 @@ Goのモジュラーモノリス内の論理境界を示す。配置単位やリ
 
 ### 実行経路
 
-現行はCLIと締めWorker。どちらも [internal/accounting](internal/accounting/store.go) のアプリケーション関数（Submit、Lookup、Trace、Held、Replay、MonthEnd、締めの Prepare・Decide・Confirm 等）を呼ぶ。関数は `*pgx.Conn` と接続プールの両方を受け付け、1呼び出しを1トランザクションで完結する。例外は SubmitTx で、組み込む側のトランザクションの中で[仕訳まで書く](docs/adr/0009-caller-transaction.md)。今後は[公開 Go パッケージ、自社環境に置く API サーバーの順](ROADMAP.md)に入口を増やす。どちらも同じ関数を公開するだけの層とし、会計判断を持たない。経理画面は各社の管理画面に組み込む想定で、サンプルだけを提供する。単純な記帳は同期トランザクションで完結できる。依存イベント待ち、承認、外部検証、大量取込の進行、繰延、締め、ERP連携と障害復旧は必要に応じてTemporalで制御する。イベントごとのWorkflowは必須にしない。履歴にはID、期間、結果を渡し、明細はDBからActivityが読み取る。同期・非同期とも同じコアで確定する。
+現行はCLIと締めWorker。どちらも [internal/accounting](internal/accounting/store.go) のアプリケーション関数（Submit、Lookup、Trace、Held、Replay、MonthEnd、締めの Prepare・Decide・Confirm 等）を呼ぶ。関数は `*pgx.Conn` と接続プールの両方を受け付け、1呼び出しを1トランザクションで完結する。業務サービスからは [gRPC で受け付ける](docs/adr/0010-service-boundary.md)。サーバーは同じ関数を公開するだけの層とし、会計判断を持たない（未実装）。経理画面は各社の管理画面に組み込む想定で、サンプルだけを提供する。単純な記帳は同期トランザクションで完結できる。依存イベント待ち、承認、外部検証、大量取込の進行、繰延、締め、ERP連携と障害復旧は必要に応じてTemporalで制御する。イベントごとのWorkflowは必須にしない。履歴にはID、期間、結果を渡し、明細はDBからActivityが読み取る。同期・非同期とも同じコアで確定する。
 
 [締めWorkflow](internal/closing/closing.go)は実行期限が7日で、承認をシグナルか15分ごとのタイマーで確かめる。承認・確定の正本はDBの記録で、締めの準備・承認・確定は [ADR 0007](docs/adr/0007-database-privileges.md) のDB関数だけが書く。期限切れで残ったRunは同じ月の再申請時に、承認済みなら確定（変化があれば STALE）、判断がなければ EXPIRED として記録し、旧Runへの承認を新しいRunに流用しない。
 
