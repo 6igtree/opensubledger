@@ -32,6 +32,16 @@ docker stop osl-test
 
 To test recovery with Temporal, run `docker compose build app` and then `scripts/test-temporal.sh`.
 
+The gRPC and event contract is in `proto/`. After changing it, run [Buf](https://buf.build/docs/installation) in the repository root:
+
+```sh
+buf format -w
+buf lint
+buf breaking --against '.git#branch=main'
+```
+
+Breaking changes are allowed while the package is `v1alpha1`. Explain them in the pull request.
+
 ## Pull requests
 
 - Keep one change per pull request and add a test that fails without it.

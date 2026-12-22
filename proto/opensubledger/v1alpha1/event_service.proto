@@ -1,0 +1,122 @@
+syntax = "proto3";
+
+package opensubledger.v1alpha1;
+
+import "buf/validate/validate.proto";
+import "opensubledger/v1alpha1/event.proto";
+import "opensubledger/v1alpha1/result.proto";
+
+option go_package = "github.com/6igtree/opensubledger/gen/opensubledger/v1alpha1;opensubledgerv1alpha1";
+
+// EventService registers accounting events. Callers need the sender
+// permission for the entity and source of every event.
+service EventService {
+  // SubmitEvents registers events, each on its own. A response means that
+  // every accepted event, with its decisions and journals, is stored.
+  //
+  // Sending an event again returns its stored result. If the call fails, or
+  // the outcome is unknown, send all events again.
+  rpc SubmitEvents(SubmitEventsRequest) returns (SubmitEventsResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  // ValidateEvents checks events against the contract and their types, and
+  // stores nothing. Use it in the tests of a sending service.
+  rpc ValidateEvents(ValidateEventsRequest) returns (ValidateEventsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+}
+
+// SubmitEventsRequest carries events in the order to try them. Order is an
+// optimization only: an event that arrives early waits for the other.
+message SubmitEventsRequest {
+  // The events. They may belong to different entities.
+  repeated AccountingEvent events = 1 [
+    (buf.validate.field).repeated = {
+      min_items: 1
+      max_items: 100
+    },
+    // Checked per event, so that one bad event does not reject the others.
+    (buf.validate.field).repeated.items.ignore = IGNORE_ALWAYS
+  ];
+}
+
+// SubmitEventsResponse has one outcome per event, in the same order.
+message SubmitEventsResponse {
+  // The outcomes.
+  repeated SubmitOutcome outcomes = 1;
+}
+
+// SubmitOutcome tells whether one event was registered.
+message SubmitOutcome {
+  // Accepted or rejected.
+  oneof outcome {
+    // Stored. Books may still hold it or fail: that never needs a resend.
+    EventRecord accepted = 1;
+    // Not registered. Resending the same event cannot succeed.
+    Rejection rejected = 2;
+  }
+}
+
+// Rejection says why an event was not registered. Consumers of a queue move
+// the message to a dead-letter queue.
+message Rejection {
+  // Why.
+  RejectionReason reason = 1;
+  // Text for people. It may change.
+  string message = 2;
+  // Fields that break the contract or the event type.
+  repeated FieldViolation violations = 3;
+}
+
+// RejectionReason classifies rejections.
+enum RejectionReason {
+  // Never returned.
+  REJECTION_REASON_UNSPECIFIED = 0;
+  // The event breaks the contract, or has fields unknown to this server.
+  REJECTION_REASON_INVALID = 1;
+  // The event type is not registered.
+  REJECTION_REASON_UNKNOWN_TYPE = 2;
+  // No book of the entity handles the type on that date.
+  REJECTION_REASON_UNHANDLED = 3;
+  // The same identity is stored with different content. The difference was
+  // recorded and blocks closing until a person resolves it.
+  REJECTION_REASON_CONFLICT = 4;
+  // The caller may not send for this entity or source.
+  REJECTION_REASON_NOT_PERMITTED = 5;
+}
+
+// FieldViolation points to one problem.
+message FieldViolation {
+  // Path of the field, for example "amounts[\"fare\"].value".
+  string field = 1;
+  // Identifier of the broken rule.
+  string rule = 2;
+  // Text for people. It may change.
+  string message = 3;
+}
+
+// ValidateEventsRequest carries the events to check.
+message ValidateEventsRequest {
+  // The events.
+  repeated AccountingEvent events = 1 [
+    (buf.validate.field).repeated = {
+      min_items: 1
+      max_items: 100
+    },
+    (buf.validate.field).repeated.items.ignore = IGNORE_ALWAYS
+  ];
+}
+
+// ValidateEventsResponse has one result per event, in the same order.
+message ValidateEventsResponse {
+  // The results.
+  repeated ValidationResult results = 1;
+}
+
+// ValidationResult is the check of one event.
+message ValidationResult {
+  // Empty if the event is valid.
+  Rejection problem = 1;
+  // SHA-256 of the normalized event, if it is valid.
+  bytes sha256 = 2;
+}

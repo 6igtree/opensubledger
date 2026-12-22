@@ -1,0 +1,98 @@
+syntax = "proto3";
+
+package opensubledger.v1alpha1;
+
+import "buf/validate/validate.proto";
+import "opensubledger/v1alpha1/event.proto";
+
+option go_package = "github.com/6igtree/opensubledger/gen/opensubledger/v1alpha1;opensubledgerv1alpha1";
+
+// EventType declares what events of one type contain. An event with a name
+// that its type does not declare, or without one it requires, is rejected on
+// receipt. Policies are checked against it when they are registered.
+//
+// Once registered, a type may only gain optional names and allowed values.
+// Anything else needs a new type, so events in queues stay valid.
+message EventType {
+  // Name of the type, for example "delivery.completed".
+  string type = 1 [(buf.validate.field).string.pattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$"];
+  // What happened, for people who write policies.
+  string description = 2 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 2000
+  }];
+  // Amounts an event may have.
+  repeated Name amounts = 3;
+  // Attributes an event may have.
+  repeated Attribute attributes = 4;
+  // Party roles an event may have.
+  repeated Name party_roles = 5;
+  // Dimensions an event may have.
+  repeated Name dimensions = 6;
+  // The coverage every event of the type must have.
+  CoverageKind coverage = 7 [(buf.validate.field).enum = {
+    defined_only: true
+    not_in: [0]
+  }];
+  // Whether events settle open items.
+  Presence settlements = 8 [(buf.validate.field).enum = {
+    defined_only: true
+    not_in: [0]
+  }];
+  // The relation to an earlier event that every event of the type must have
+  // exactly once: RELATION_CORRECTS, RELATION_REVERSES or unspecified for
+  // none. Other relations are always allowed.
+  Relation origin = 9 [(buf.validate.field).enum = {
+    in: [
+      0,
+      2,
+      3
+    ]
+  }];
+}
+
+// Name declares an amount, party role or dimension.
+message Name {
+  // The name used in events and policies.
+  string name = 1 [(buf.validate.field).string.pattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$"];
+  // Whether every event must have it.
+  bool required = 2;
+  // What it means.
+  string description = 3 [(buf.validate.field).string.max_len = 2000];
+}
+
+// Attribute declares an attribute.
+message Attribute {
+  // The name used in events and policies.
+  string name = 1 [(buf.validate.field).string.pattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$"];
+  // Whether every event must have it.
+  bool required = 2;
+  // What it means.
+  string description = 3 [(buf.validate.field).string.max_len = 2000];
+  // The only values allowed. Empty allows any.
+  repeated string allowed_values = 4 [(buf.validate.field).repeated.unique = true];
+}
+
+// CoverageKind is the kind of coverage events of a type have.
+enum CoverageKind {
+  // Not allowed in a type.
+  COVERAGE_KIND_UNSPECIFIED = 0;
+  // No coverage. The events recognize nothing new.
+  COVERAGE_KIND_NONE = 1;
+  // Single objects.
+  COVERAGE_KIND_ITEMS = 2;
+  // A total over a scope and period.
+  COVERAGE_KIND_AGGREGATE = 3;
+}
+
+// Presence says whether something may or must appear.
+enum Presence {
+  // Not allowed in a type.
+  PRESENCE_UNSPECIFIED = 0;
+  // Must not appear.
+  PRESENCE_FORBIDDEN = 1;
+  // May appear.
+  PRESENCE_OPTIONAL = 2;
+  // Must appear.
+  PRESENCE_REQUIRED = 3;
+}

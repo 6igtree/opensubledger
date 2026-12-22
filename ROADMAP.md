@@ -21,7 +21,7 @@ OpenSubledger は、利用する会社のプライベートクラウドに置く
 
 ## v0.2 — 業務サービスから gRPC で使える
 
-- [ ] **gRPC サーバー（[#6](https://github.com/6igtree/opensubledger/issues/6)）。** イベントの登録、処理状態と判断、仕訳、保留、債権債務と残高の照会、締めの申請と承認を提供する。CLI と同じ関数を呼び、会計判断を持たない。呼び出し元のサービスを認証し、扱える法人、発行元、操作を制限する。
+- [ ] **gRPC サーバー（[#6](https://github.com/6igtree/opensubledger/issues/6)）。** [契約](docs/adr/0011-event-contract.md)に従い、イベントの登録、処理状態と判断、仕訳、保留、債権債務と残高の照会、締めの申請と承認を提供する。イベントの種類を登録し、受付時に検査する。CLI と同じ関数を呼び、会計判断を持たない。呼び出し元のサービスを認証し、扱える法人、発行元、操作を制限する。
 - [ ] **公開前に決める API の形。** 一覧の上限とページング（[#35](https://github.com/6igtree/opensubledger/issues/35)）、エラーの対応（[#36](https://github.com/6igtree/opensubledger/issues/36)）。
 - [ ] **登録と締めの性能。** 登録時の DB との往復を減らし（[#39](https://github.com/6igtree/opensubledger/issues/39)）、件数の多い月も締められるようにする（[#34](https://github.com/6igtree/opensubledger/issues/34)）。
 - [ ] **確実な送信の見本（[#23](https://github.com/6igtree/opensubledger/issues/23)）。** 送信待ちの表、送信係、キュー、受信係、退避用のキューまでを `examples/` に置く。停止、重複、順序の入れ替わりを起こして検証する。
