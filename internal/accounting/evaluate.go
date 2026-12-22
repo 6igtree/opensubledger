@@ -151,6 +151,7 @@ func (p Policy) evaluateAt(e Event, date string, remaining balanceLookup) (Decis
 		}
 		rec := Recognition{Purpose: r.Purpose, Rule: r.ID, Currency: p.Currency, Coverage: covered}
 		sums := map[string]money.Amount{"debit": {Currency: cur.Code}, "credit": {Currency: cur.Code}}
+		var settlement, allocated money.Amount
 		for _, l := range r.Postings {
 			fact, ok := input.Amounts[l.Amount]
 			if !ok {
@@ -173,12 +174,20 @@ func (p Policy) evaluateAt(e Event, date string, remaining balanceLookup) (Decis
 				if settled {
 					return Decision{}, fmt.Errorf("multiple settlement lines for one event")
 				}
-				if err := allocate(cur, e.Allocations, n); err != nil {
+				settlement = n
+				line.Allocations, allocated, err = allocate(cur, e.Allocations)
+				if err != nil {
 					return Decision{}, err
 				}
-				line.Allocations, settled = e.Allocations, true
+				settled = true
 			}
 			rec.Lines = append(rec.Lines, line)
+		}
+		if settlement.Minor > 0 && (allocated != settlement || sums["debit"] != sums["credit"]) {
+			return Decision{}, &SettlementDifference{
+				Rule: r.ID, Currency: cur.Code, Settlement: settlement.String(), Allocated: allocated.String(),
+				Debit: sums["debit"].String(), Credit: sums["credit"].String(),
+			}
 		}
 		if sums["debit"] != sums["credit"] {
 			return Decision{}, fmt.Errorf("%s: unbalanced journal", r.ID)
@@ -239,21 +248,39 @@ func (p Policy) cover(rp Recognizing, e Event) (Covered, error) {
 	return c, nil
 }
 
-func allocate(cur money.Currency, parts []Allocation, line money.Amount) error {
+// SettlementDifference records the amounts compared before any posting.
+// A partial payment is valid when its own journal and allocations agree.
+type SettlementDifference struct {
+	Rule       string `json:"rule"`
+	Currency   string `json:"currency"`
+	Settlement string `json:"settlement"`
+	Allocated  string `json:"allocated"`
+	Debit      string `json:"debit"`
+	Credit     string `json:"credit"`
+}
+
+func (d *SettlementDifference) Error() string {
+	return fmt.Sprintf("%s: settlement difference (%s): settlement %s, allocated %s, debit %s, credit %s", d.Rule, d.Currency, d.Settlement, d.Allocated, d.Debit, d.Credit)
+}
+
+func allocate(cur money.Currency, parts []Allocation) ([]Allocation, money.Amount, error) {
 	sum := money.Amount{Currency: cur.Code}
-	for _, a := range parts {
+	if len(parts) == 0 {
+		return nil, sum, fmt.Errorf("settlement requires allocations")
+	}
+	// Keep the original event intact while matching the journal's decimal format.
+	normalized := slices.Clone(parts)
+	for i, a := range parts {
 		n, err := money.Parse(cur, a.Amount)
 		if err == nil {
 			sum, err = money.Add(sum, n)
 		}
 		if err != nil {
-			return fmt.Errorf("invalid allocation for %s/%s", a.Item, a.Purpose)
+			return nil, sum, fmt.Errorf("invalid allocation for %s/%s: %w", a.Item, a.Purpose, err)
 		}
+		normalized[i].Amount = n.String()
 	}
-	if sum != line {
-		return fmt.Errorf("allocations total %s, settlement line is %s", sum, line)
-	}
-	return nil
+	return normalized, sum, nil
 }
 
 func (r Rule) matches(e Event) bool {

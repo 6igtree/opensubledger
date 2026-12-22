@@ -20,7 +20,7 @@ import (
 
 // Evaluator identifies the code that turns a policy and an event into a
 // decision. Change it whenever the same inputs could produce another result.
-const Evaluator = "opensubledger-evaluator/6"
+const Evaluator = "opensubledger-evaluator/7"
 
 // A policy is a complete, immutable chart, recognition policy and rule set
 // for one book.

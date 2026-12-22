@@ -36,7 +36,23 @@ Only one settlement line per event is supported. One payment can cover multiple 
 ]
 ```
 
-Preview checks the policy and arithmetic. Submission checks the database and rejects the whole event if any target is missing or overdrawn. Missing allocations are never inferred. Ordinary lines without an item action affect account totals only. Use consistent tracking on control accounts.
+Preview checks the policy and arithmetic. Submission waits for missing targets and fails the book attempt if any allocation exceeds the remaining balance. No partial allocation is committed. Missing allocations are never inferred. Ordinary lines without an item action affect account totals only. Use consistent tracking on control accounts.
+
+## Reconciling the final receipt
+
+After closing January, choose **one** of these February receipts. They share the same bank coverage key and each settles the remaining JPY 8,000.
+
+| Example | Bank debit | Other posting | Receivable credit |
+|---|---:|---|---:|
+| [Fee deducted](receipt-fee.json) | 7,700 | Debit bank fees 300 | 8,000 |
+| [Excess received](receipt-excess.json) | 8,500 | Credit customer deposits 500 | 8,000 |
+
+```sh
+docker compose run --rm core submit examples/open-items/receipt-fee.json
+docker compose run --rm core balances example operations 2027-02
+```
+
+For the second case, substitute `receipt-excess.json`. The deposit remains open for buyer:1 under `deposit:2` and purpose `collection`. Both rules require the upstream amounts. A difference between the settlement and its allocations or between total debits and credits puts the receipt on hold with `SETTLEMENT_DIFFERENCE`. No fee or deposit is inferred.
 
 ## Reports
 

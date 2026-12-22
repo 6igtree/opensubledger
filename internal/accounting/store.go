@@ -334,17 +334,19 @@ const (
 	StatusFailed    = "FAILED"
 	StatusWaiting   = "WAITING_DEPENDENCY"
 
-	HoldClosedPeriod     = "CLOSED_PERIOD"
-	HoldCoverageConflict = "COVERAGE_CONFLICT"
+	HoldSettlementDifference = "SETTLEMENT_DIFFERENCE"
+	HoldClosedPeriod         = "CLOSED_PERIOD"
+	HoldCoverageConflict     = "COVERAGE_CONFLICT"
 )
 
 // Hold explains why a person must look at an event before a book decides.
 type Hold struct {
-	SeriesPurposes []string      `json:"series_purposes,omitempty"`
-	Expected       []Recognition `json:"expected,omitempty"`
-	Reason         string        `json:"reason"`
-	ClosedThrough  string        `json:"closed_through,omitempty"`
-	Conflicts      []Conflict    `json:"conflicts,omitempty"`
+	Difference     *SettlementDifference `json:"difference,omitempty"`
+	SeriesPurposes []string              `json:"series_purposes,omitempty"`
+	Expected       []Recognition         `json:"expected,omitempty"`
+	Reason         string                `json:"reason"`
+	ClosedThrough  string                `json:"closed_through,omitempty"`
+	Conflicts      []Conflict            `json:"conflicts,omitempty"`
 }
 type Conflict struct {
 	Purpose string `json:"purpose"`
@@ -702,6 +704,12 @@ func decide(ctx context.Context, tx pgx.Tx, bk string, p Policy, date string, e 
 		return a.insert(ctx, tx, e, StatusWaiting, h, nil)
 	}
 	d, err := p.evaluateAt(e, date, reversalBalance(ctx, tx, p, e, false))
+	if diff, ok := errors.AsType[*SettlementDifference](err); ok {
+		if a.late {
+			return diff
+		}
+		return a.insert(ctx, tx, e, StatusHeld, &Hold{Reason: HoldSettlementDifference, Difference: diff}, nil)
+	}
 	if errors.Is(err, errMissingOrigin) {
 		return wait("SERIES_ORIGIN_PENDING")
 	}

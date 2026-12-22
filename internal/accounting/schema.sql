@@ -795,6 +795,7 @@ CREATE CONSTRAINT TRIGGER decided AFTER INSERT ON event_processing DEFERRABLE IN
 -- A decision is written once, with the policy version in force on its date,
 -- in the same transaction as everything recognized under it.
 CREATE FUNCTION osl_check_decision() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE fact jsonb; settlements jsonb;
 BEGIN
  NEW.created_xact := pg_current_xact_id();
  IF NOT EXISTS (SELECT FROM event_processing p WHERE (p.entity,p.book,p.source,p.event_id,p.attempt)=(NEW.entity,NEW.book,NEW.source,NEW.event_id,NEW.attempt)
@@ -803,6 +804,30 @@ BEGIN
  END IF;
  IF NEW.policy_version IS DISTINCT FROM osl_policy_in_force(NEW.entity,NEW.book,NEW.accounting_date) THEN
   RAISE EXCEPTION 'policy version % is not in force on %', NEW.policy_version, NEW.accounting_date;
+ END IF;
+ -- A balanced plan must not silently change the allocation or invent a
+ -- balancing fee. The deferred journal check binds actual rows to this plan.
+ SELECT payload INTO STRICT fact FROM accounting_events
+ WHERE (entity,source,event_id)=(NEW.entity,NEW.source,NEW.event_id);
+ settlements:=jsonb_path_query_array(NEW.plan,'$[*].lines[*] ? (@.item == "settle")');
+ IF fact ? 'allocations' OR jsonb_array_length(settlements)>0 THEN
+  IF jsonb_array_length(settlements)<>1 OR NOT fact ? 'allocations' OR EXISTS (
+   SELECT FROM jsonb_array_elements(fact->'allocations') WITH ORDINALITY f(part,n)
+   FULL JOIN jsonb_array_elements(settlements#>'{0,allocations}') WITH ORDINALITY s(part,n) USING(n)
+   WHERE (f.part->>'item',f.part->>'purpose',(f.part->>'amount')::numeric)
+    IS DISTINCT FROM (s.part->>'item',s.part->>'purpose',(s.part->>'amount')::numeric)
+  ) THEN RAISE EXCEPTION 'settlement allocations differ from event'; END IF;
+  IF EXISTS (
+   SELECT FROM accounting_policies p
+   CROSS JOIN jsonb_array_elements(p.definition->'rules') rule
+   CROSS JOIN jsonb_array_elements(NEW.plan) r
+   CROSS JOIN jsonb_array_elements(r->'lines') WITH ORDINALITY l(line,n)
+   WHERE (p.entity,p.book,p.version)=(NEW.entity,NEW.book,NEW.policy_version)
+   AND rule->>'id'=r->>'rule' AND r->>'kind'='initial' AND r->'lines' @> '[{"item":"settle"}]'
+   AND (jsonb_array_length(rule->'postings') IS DISTINCT FROM jsonb_array_length(r->'lines')
+    OR line->>'field' IS DISTINCT FROM rule->'postings'->(n::int-1)->>'amount'
+    OR (line->>'amount')::numeric IS DISTINCT FROM (fact->'amounts'->(line->>'field')->>'value')::numeric))
+  THEN RAISE EXCEPTION 'settlement amount differs from event'; END IF;
  END IF;
  RETURN NEW;
 END $$;

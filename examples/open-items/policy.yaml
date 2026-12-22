@@ -10,6 +10,8 @@ accounts:
   - {code: revenue, name: 役務売上, type: revenue}
   - {code: expense, name: 外注費, type: expense}
   - {code: bank, name: 普通預金, type: asset}
+  - {code: bank_fee, name: 支払手数料, type: expense}
+  - {code: deposit, name: 預り金, type: liability, openItemManagement: true}
 recognition:
   - {purpose: service, coverage: item, namespace: orders}
   - {purpose: outsourcing, coverage: item, namespace: orders}
@@ -40,3 +42,18 @@ rules:
     postings:
       - {account: ap, side: debit, amount: amount, item: settle, party: supplier}
       - {account: bank, side: credit, amount: amount}
+
+  - id: receipt-with-fee
+    event: bank.received_with_fee
+    purpose: collection
+    postings:
+      - {account: bank, side: debit, amount: received}
+      - {account: bank_fee, side: debit, amount: fee}
+      - {account: ar, side: credit, amount: applied, item: settle, party: customer}
+  - id: excess-receipt
+    event: bank.received_with_excess
+    purpose: collection
+    postings:
+      - {account: bank, side: debit, amount: received}
+      - {account: ar, side: credit, amount: applied, item: settle, party: customer}
+      - {account: deposit, side: credit, amount: excess, item: open, party: customer}
