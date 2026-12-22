@@ -719,6 +719,18 @@ CREATE VIEW osl_allocation_keys AS
  AND EXISTS (SELECT FROM journal_entries j JOIN journal_lines l ON l.entry_id=j.id
              WHERE j.recognition_id=r.id AND l.item='open');
 
+-- True when every rule of this policy version that matches the event says
+-- the book does not settle what the event allocates to. Derived from the
+-- stored fact and policy, so a direct writer cannot claim it.
+CREATE FUNCTION osl_ignores_allocations(ent text,bk text,ver bigint,src text,eid text) RETURNS boolean LANGUAGE sql STABLE AS $$
+ SELECT coalesce(bool_and(rule->>'allocations' IS NOT DISTINCT FROM 'ignore'),false)
+ FROM accounting_events e JOIN accounting_policies p USING(entity)
+ CROSS JOIN jsonb_array_elements(p.definition->'rules') rule
+ WHERE (e.entity,e.source,e.event_id)=(ent,src,eid) AND (p.book,p.version)=(bk,ver)
+ AND rule->>'event'=e.event_type
+ AND coalesce(e.payload->'attributes','{}') @> coalesce(rule->'conditions','{}')
+$$;
+
 -- Match either a live or a captured event against a specific book version.
 -- Read the original references from the immutable fact, as osl_check_recognition
 -- does, so even a direct writer cannot bypass ordering by omitting index rows.
@@ -774,9 +786,10 @@ CREATE VIEW osl_dependency_queue AS
  SELECT p.entity,p.book,p.source,p.event_id,p.attempt,p.processed_at,p.accounting_date,p.policy_version,
   CASE WHEN p.policy_version IS DISTINCT FROM osl_policy_in_force(p.entity,p.book,p.accounting_date) THEN 'DEPENDENCY_POLICY_CHANGED'
    WHEN p.processed_at <= statement_timestamp()-interval '24 hours' THEN 'DEPENDENCY_TIMEOUT'
-   WHEN NOT EXISTS (
+   WHEN (NOT EXISTS (
     SELECT FROM jsonb_array_elements(e.payload->'allocations') a WHERE NOT EXISTS (
      SELECT FROM osl_allocation_keys c WHERE (c.entity,c.book,c.purpose,c.key)=(p.entity,p.book,a->>'purpose',a->>'item')))
+    OR osl_ignores_allocations(p.entity,p.book,p.policy_version,p.source,p.event_id))
    AND NOT EXISTS (
     SELECT FROM event_references r CROSS JOIN jsonb_array_elements_text(p.hold->'series_purposes') AS t(purpose)
     WHERE (r.entity,r.source,r.event_id)=(p.entity,p.source,p.event_id)
@@ -941,7 +954,8 @@ BEGIN
  SELECT payload INTO STRICT fact FROM accounting_events
  WHERE (entity,source,event_id)=(NEW.entity,NEW.source,NEW.event_id);
  settlements:=jsonb_path_query_array(NEW.plan,'$[*].lines[*] ? (@.item == "settle")');
- IF fact ? 'allocations' OR jsonb_array_length(settlements)>0 THEN
+ IF jsonb_array_length(settlements)>0 OR (fact ? 'allocations'
+  AND NOT osl_ignores_allocations(NEW.entity,NEW.book,NEW.policy_version,NEW.source,NEW.event_id)) THEN
   IF jsonb_array_length(settlements)<>1 OR NOT fact ? 'allocations' OR EXISTS (
    SELECT FROM jsonb_array_elements(fact->'allocations') WITH ORDINALITY f(part,n)
    FULL JOIN jsonb_array_elements(settlements#>'{0,allocations}') WITH ORDINALITY s(part,n) USING(n)

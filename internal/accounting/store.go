@@ -757,7 +757,7 @@ func decide(ctx context.Context, tx pgx.Tx, bk string, p Policy, date string, e 
 	if len(conflicts) > 0 {
 		return a.insert(ctx, tx, e, StatusHeld, &Hold{Reason: HoldCoverageConflict, Conflicts: conflicts, Expected: d.Recognitions}, nil)
 	}
-	if len(e.Allocations) > 0 {
+	if d.settles() {
 		var missing bool
 		err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM jsonb_to_recordset($3::jsonb) a(item text,purpose text)
  WHERE NOT EXISTS(SELECT FROM osl_allocation_keys c WHERE (c.entity,c.book,c.purpose,c.key)=($1,$2,a.purpose,a.item)))`, e.Entity, bk, e.Allocations).Scan(&missing)

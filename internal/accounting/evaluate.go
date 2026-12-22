@@ -109,18 +109,19 @@ func (p Policy) evaluateAt(e Event, date string, remaining balanceLookup) (Decis
 	}
 	cur, _ := money.Lookup(p.Currency)
 	out := Decision{DateBasis: p.basis(e), Outcome: OutcomeRecognize, PolicyVersion: p.Version, Evaluator: Evaluator, AccountingDate: date, Recognitions: []Recognition{}}
-	settled := false
+	settled, ignored := false, true
 	for _, r := range p.Rules {
 		if !r.matches(e) {
 			continue
 		}
 		if r.Outcome == OutcomeNoPosting {
-			if e.Allocations != nil {
-				return Decision{}, fmt.Errorf("%s cannot consume allocations", OutcomeNoPosting)
+			if e.Allocations != nil && r.Allocations != AllocationsIgnore {
+				return Decision{}, fmt.Errorf("%s cannot consume allocations: rule %s must state allocations: ignore", OutcomeNoPosting, r.ID)
 			}
 			out.Outcome, out.Rule, out.Reason = OutcomeNoPosting, r.ID, r.Reason
 			return out, nil
 		}
+		ignored = ignored && r.Allocations == AllocationsIgnore
 		rp, _ := p.recognizing(r.Purpose)
 		covered := Covered{Mode: rp.Coverage, Namespace: rp.Namespace}
 		if r.Series == nil {
@@ -200,10 +201,22 @@ func (p Policy) evaluateAt(e Event, date string, remaining balanceLookup) (Decis
 	if len(out.Recognitions) == 0 {
 		return Decision{}, fmt.Errorf("no matching rule for %s", e.Type)
 	}
-	if !settled && e.Allocations != nil {
-		return Decision{}, fmt.Errorf("allocations without settlement")
+	if !settled && !ignored && e.Allocations != nil {
+		return Decision{}, fmt.Errorf("allocations without settlement: settle them or state allocations: ignore in every matching rule")
 	}
 	return out, nil
+}
+
+// settles reports whether the decision consumes the event's allocations.
+func (d Decision) settles() bool {
+	for _, r := range d.Recognitions {
+		for _, l := range r.Lines {
+			if l.Item == "settle" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // cover derives registry keys from the event's declared coverage. Scope keys

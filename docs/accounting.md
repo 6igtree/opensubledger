@@ -233,6 +233,16 @@ CLIとWorkerは同じ版を使います。正式リリース前はDBの移行を
 - accounts は一意な code、表示名 name、種別 type（asset / liability / equity / revenue / expense）を持ちます。数字だけのコードは引用符で囲みます。
 - recognition は認識目的ごとの重複防止方式です。purpose は会計上の不変の識別子、name は変更できる表示名です。一度使った purpose は後の版から削除できず、`status: retired` で廃止します。廃止した目的は復活できず、ルールの対象にもできません。ある目的がこの版で新たに扱うイベント種別を、同じ namespace の他の目的（過去の版や廃止済みを含む）が扱っていると、同じ対象を二重に認識しうるため登録を止めます。新しい目的だけでなく、既存の目的にルールを足す場合も対象です。内容を確認したうえで `rules apply POLICY.yaml --acknowledge 目的` と指定すると登録でき、確認した重複は版と一緒に記録されます。この警告は設定変更時の安全策で、namespace や識別子が異なる二重計上までは検出しません。`coverage: item` はイベントの `coverage.items`（発行元をまたいで共有する明細キー）を、`coverage: scope` は `dimensions` の全値と `source_period` の月を登録します。登録後に方式・名前空間・次元は変更できません。
 - rules は id、event、purpose、任意の conditions、outcome、postings を持ちます。条件は attributes の文字列の完全一致です。同じ event と purpose に対する条件の重複は登録できません。`outcome: NO_POSTING_REQUIRED` は reason が必須で postings を持てません。
+- イベントに消込先（`allocations`）があるのに、この帳簿では消し込まない場合は、該当するルールに `allocations: ignore` と書きます。たとえば、毎月の役務提供で前受金を取り崩す帳簿と、請求時に全額を売上にした帳簿を並行するときに、後者で使います。`NO_POSTING_REQUIRED` のルールにも、消込明細のない仕訳を作るルールにも指定できます。消込先の到着も待ちません。指定がなければ、消込先を黙って捨てないように FAILED とします。複数のルールが当てはまり、どれも消し込まない場合は、すべてに指定が必要です。`item: settle` の明細があるルールには指定できません。
+
+  ```yaml
+  - id: month
+    event: subscription.month_earned
+    purpose: service
+    outcome: NO_POSTING_REQUIRED
+    reason: 請求時に売上を認識済み
+    allocations: ignore
+  ```
 - postings の amount はイベントの amounts の名前、party はイベントの parties の役割です。計算式や任意コードは実行しません。金額は帳簿通貨の精度で正の値に限ります。
 - 会計日は `occurred_at` を帳簿の timezone に変換した日付です。日時の小数秒は6桁（マイクロ秒）までです。DB が保存できる精度を超えると丸めで日付が変わりうるため、7桁以上は受け付けません。その日に有効な最も新しい版を選びます。法人内で、その版がイベント種別を扱う帳簿だけが判断します。扱う帳簿がなければ受付を拒否します。該当ルールなし・参照金額不足・貸借不一致・必要な対象範囲の欠落は登録しません。
 - 受信キーは法人・source・id です。再送には保存済みの結果を返し、登録済みのキーで内容が変わった場合は隔離し、バッチを拒否します。内容は正規化した JSON で比べるため、空の配列・オブジェクトの有無、キーの順序、空白の違いは同じ内容として扱います。
