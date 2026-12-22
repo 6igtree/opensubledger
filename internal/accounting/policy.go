@@ -20,11 +20,12 @@ import (
 
 // Evaluator identifies the code that turns a policy and an event into a
 // decision. Change it whenever the same inputs could produce another result.
-const Evaluator = "opensubledger-evaluator/5"
+const Evaluator = "opensubledger-evaluator/6"
 
 // A policy is a complete, immutable chart, recognition policy and rule set
 // for one book.
 type Policy struct {
+	FirstPeriod   string        `yaml:"firstPeriod,omitempty" json:"firstPeriod,omitempty"`
 	DateBasis     string        `yaml:"dateBasis,omitempty" json:"dateBasis,omitempty"`
 	Entity        string        `yaml:"entity" json:"entity"`
 	Book          string        `yaml:"book" json:"book"`
@@ -181,6 +182,9 @@ func (r Recognizing) validate() error {
 }
 
 func (p Policy) Validate() error {
+	if p.FirstPeriod != "" && !validDate(p.FirstPeriod+"-01") {
+		return fmt.Errorf("expected firstPeriod in YYYY-MM format")
+	}
 	if p.DateBasis != "" && p.DateBasis != "occurrence" && p.DateBasis != "source_period_end" {
 		return fmt.Errorf("unsupported dateBasis %q", p.DateBasis)
 	}

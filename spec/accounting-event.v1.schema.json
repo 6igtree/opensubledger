@@ -59,14 +59,21 @@
       ]
     },
     "allocations": {
-      "description": "Explicit settlement targets: the open item recognized for an item key and purpose.",
+      "description": "Settlement by purpose and initial item key or adjustment/<source>/<id>.",
       "type": "array",
       "minItems": 1,
       "items": {
         "type": "object",
         "additionalProperties": false,
         "required": ["item", "purpose", "amount"],
-        "properties": { "item": { "$ref": "#/$defs/token" }, "purpose": { "$ref": "#/$defs/token" }, "amount": { "$ref": "#/$defs/decimal" } }
+        "properties": {
+          "item": { "oneOf": [
+            { "$ref": "#/$defs/token" },
+            { "type": "string", "pattern": "^adjustment/[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}/[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$" }
+          ] },
+          "purpose": { "$ref": "#/$defs/token" },
+          "amount": { "$ref": "#/$defs/decimal" }
+        }
       }
     },
     "references": { "type": "array", "items": { "$ref": "#/$defs/reference" } },

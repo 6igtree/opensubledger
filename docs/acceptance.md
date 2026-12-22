@@ -49,6 +49,11 @@
 
 [DB試験](../internal/accounting/dependencies_test.go)で、逆順の入金・決済・売上、訂正と取消、同一試行の同時実行、コミット後の再実行、期限切れ・適用版変更、待機中の締め停止を検証する。[Workflow試験](../internal/dependencies/workflow_test.go)では Activity 障害時の再試行と待機タイマーを検証する。
 
+## 訂正と締めの回帰試験
+
+- [訂正と消込](../internal/accounting/adjustment_test.go)では追加債権への入金の先着、同時配賦の上限、元の債権と確定月の不変性、全額回収後の減額による返金債務と翌月の返金を検証する。
+- [締め月と期限](../internal/accounting/period_test.go)では初回月の固定、開始前の保留、空の初月の締め、期限後の承認拒否、複数 Worker による期限切れ申請の復旧を検証する。
+
 ## 実行方法
 
 リポジトリのルートで実行する。Goテストは一時スキーマを作成できる検証用PostgreSQLを使う。接続先未指定時はDBテストがスキップされる。

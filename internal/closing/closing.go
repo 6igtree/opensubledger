@@ -15,6 +15,7 @@ import (
 	"go.temporal.io/sdk/workflow"
 )
 
+const lifetime = 7 * 24 * time.Hour
 const Queue = "opensubledger-closing"
 const ActivityName = "PrepareClose"
 const ConfirmName = "ConfirmClose"
@@ -29,6 +30,11 @@ const Poll = 15 * time.Minute
 
 type Activities struct{ URL string }
 
+type Preparation struct {
+	accounting.Request
+	Deadline time.Time
+}
+
 type Period struct{ Entity, Book, Month string }
 
 func (p Period) ID() string { return "close/" + p.Entity + "/" + p.Book + "/" + p.Month }
@@ -42,7 +48,7 @@ func Start(ctx context.Context, c client.Client, p Period) (client.WorkflowRun, 
 		WorkflowIDConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
 		// A later submission checks the live database again, even after a restore.
 		WorkflowIDReusePolicy:    enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
-		WorkflowExecutionTimeout: 7 * 24 * time.Hour,
+		WorkflowExecutionTimeout: lifetime,
 	}, MonthlyClose, p)
 }
 
@@ -56,7 +62,7 @@ func MonthlyClose(ctx workflow.Context, p Period) error {
 	})
 	r := accounting.Request{Entity: p.Entity, Book: p.Book, Month: p.Month, RunID: workflow.GetInfo(ctx).WorkflowExecution.RunID}
 	var closed bool
-	if err := workflow.ExecuteActivity(ctx, ActivityName, r).Get(ctx, &closed); err != nil || closed {
+	if err := workflow.ExecuteActivity(ctx, ActivityName, Preparation{r, workflow.GetInfo(ctx).WorkflowStartTime.Add(lifetime)}).Get(ctx, &closed); err != nil || closed {
 		return err
 	}
 	ch := workflow.GetSignalChannel(ctx, Signal)
@@ -103,9 +109,9 @@ func (a Activities) withDB(ctx context.Context, fn func(*pgx.Conn) error) error 
 	}
 	return nil
 }
-func (a Activities) Prepare(ctx context.Context, r accounting.Request) (bool, error) {
+func (a Activities) Prepare(ctx context.Context, r Preparation) (bool, error) {
 	var closed bool
-	err := a.withDB(ctx, func(c *pgx.Conn) error { var err error; closed, err = r.Prepare(ctx, c); return err })
+	err := a.withDB(ctx, func(c *pgx.Conn) error { var err error; closed, err = r.PrepareUntil(ctx, c, r.Deadline); return err })
 	return closed, err
 }
 

@@ -70,11 +70,23 @@ docker compose run --rm core series demo primary billing adjust-1 sales
 - 全額取消は `series: {op: reverse, target: sales, amount: cancellation, direction: decrease}` と reverses 参照を使います。イベントの `amounts` 全体を省略すると、帳簿・認識目的ごとに直前の系列残額を使います。省略できるのは、各取消ルールの全明細がそのルールの `series.amount` だけを使う場合です。売上・税・税込総額など複数の金額を使う場合はすべてを明示してください。省略すると FAILED になります。税額は外部で計算します。残額がゼロなら保留します。金額を明示する場合は指定した項目が必要で、残額と異なる取消額は保留します。取消後も初回キーは保持されます。
 - 残額を超える減額、残額をゼロにする部分減額、残額と一致しない全額取消は SERIES_BALANCE_CONFLICT で保留します。直前の計上より早い会計日は SERIES_DATE_CONFLICT で保留します。
 - 原イベントが未着、または対象帳簿の処理が未解決で初回認識がない間は WAITING_DEPENDENCY となります。対象目的の初回認識ができると自動で再処理します。対象帳簿の処理対象外、却下済み、処理完了後も対象の初回認識がない場合は SERIES_ORIGIN_MISSING で保留します。preview は方針と入力だけを検証し、DBにある原認識・残額の照合は submit 時に行います。
-- 配賦は原認識の未消込項目に限定します。系列操作で新しい未消込項目を作るルールは未対応です。
+- 訂正・取消による配賦は、同じ系列の初回認識または訂正で開いた明細に限定します。全額取消と再認識では新しい未消込項目を作れません。
+
+### 訂正で生じた未消込項目
+
+訂正ルール（`op: adjust`）の明細に `item: open` と `party` を指定します。増額時は追加の売掛金、回収済みの売上の減額時は返金債務などを作れます。どの科目に計上するかは方針で定めます。入金状況に応じた自動振替は行いません。
+
+`balances` の `open_items[].keys` にある `adjustment/発行元/イベントID` を配賦先に使います。たとえば発行元 product、ID extra の訂正で売掛金が2,000円増え、そのうち500円を回収した場合は次のように指定します。
+
+```json
+{"allocations":[{"item":"adjustment/product/extra","purpose":"service","amount":"500"}]}
+```
+
+訂正分の未消込残高は1,500円になり、元の売掛金の残高は変わりません。このキーは消込専用で、Registry の認識対象は増えません。配賦先の訂正が未着なら依存待ちになります。
 
 ## 全額取消後の再認識
 
-[サンプル](../examples/series)では、100,000円の売上を全額取り消し、証憑を確認して80,000円で再認識します。新しいスキーマで初期化した検証用DBを使います。初回仕訳で未消込項目を扱う系列は対象外です。
+[サンプル](../examples/series)では、100,000円の売上を全額取り消し、証憑を確認して80,000円で再認識します。新しいスキーマで初期化した検証用DBを使います。初回仕訳または訂正で未消込項目を扱う系列は対象外です。
 
 ```sh
 docker compose run --rm core rules apply examples/series/policy.yaml
@@ -125,6 +137,25 @@ resolve の引数は法人、帳簿、発行元、イベントID、現在の試�
 
 誤送信等で計上しない場合は日付と版に `dismiss 0` を指定します。元の試行は保持されます。認識範囲の重複では保留した判断の `hold.expected` と単一の既存イベントの全認識を照合します。目的・対象キー・金額・明細を比較し、ルールIDだけの変更は許容します。新しい認識目的が増えた場合や、部分重複や金額の差異は却下できません。未解決のまま再締めが必要な案件も締めを止めます。unresolved は対象月以前のイベントを返します。隔離案件と再認識申請は別途確認してください。
 
+## 新しい帳簿への過去イベント取込
+
+帳簿を追加しても、既存の原本は自動で計上されません。登録済みの原本から対象を選び、追加先の帳簿だけで初回の処理を実行できます。元の帳簿の判断や受信記録は変わりません。
+
+上の検証例で demo 法人のコンサルティングを受信した後、方針例の `book: primary` を `book: secondary` に変更したコピーを作り、`rules apply` で登録します。次の例は secondary の2026年12月分を方針版1で取り込みます。
+
+```sh
+docker compose run --rm core backfill demo secondary dec-consulting 2026-12-01 2026-12-31 consulting.accepted 1
+docker compose run --rm core backfill-status demo dec-consulting
+docker compose run --rm core show demo projects e3
+docker compose run --rm core unresolved demo secondary 2026-12
+```
+
+- 引数は法人、帳簿、操作ID、開始日、終了日、イベント種別、方針版の順です。開始日と終了日を含む帳簿の会計日で絞ります。開始日は最初の方針の有効日以降にします。
+- 依頼時に対象の原本を固定します。既に対象帳簿の試行がある原本と承認付き再認識の内部イベントは除外します。別の取込が同じ原本を同じ帳簿で処理待ちにしている場合は依頼全体を拒否します。訂正・取消は原認識の取込を先に依頼してください。
+- Worker が各原本を個別に確定します。同じ操作IDと引数で再送すると現在の集計を返します。停止後は Worker の再起動で未処理分から再開します。`pending` は初回試行前の件数です。ゼロになっても `failed`、`held`、`waiting` があれば `show` で最新試行と解決履歴を確認します。
+- 会計日に有効な版と指定版が異なる原本は `FAILED / POLICY_VERSION_MISMATCH` になります。方針を確認し、対象イベントごとに有効版を明示して `retry` してください。締め済みの期間への計上は通常どおり `CLOSED_PERIOD` で保留します。
+- 未処理の対象がある月以降は締められません。締め承認後に対象が増えれば、確定時に再照合します。
+
 ## 依存待ちと自動再処理
 
 次の例では、売上より先に銀行入金と決済結果を登録します。初期化済みの検証用DBで、services 法人のサンプルを初めて登録する場合に試せます。
@@ -140,7 +171,7 @@ docker compose run --rm core trace services primary order:42
 最初の取込では2件とも WAITING_DEPENDENCY になります。売上が届くと、Worker が決済、銀行入金の順に処理します。trace で各イベントの `earlier_attempts` と最新の判断を確認できます。処理中は時間を置いて再照会してください。
 
 - 消込先の目的とキーが帳簿にそろうまで ALLOCATION_TARGET_PENDING、訂正・取消の原認識が未確定なら SERIES_ORIGIN_PENDING として待機します。Worker は該当ルールが必要とする全系列と消込先を確認します。系列操作を伴わない監査用の参照は待ちません。待機中に仕訳やキーの占有は発生せず、対象月以降の締めは止まります。入金の会計日が元の債権より早い場合や相手先が異なる場合は FAILED となります。
-- Compose の worker は専用キュー `opensubledger-dependencies` で1つの Workflow を維持します。Activity は処理可能な試行を1回最大100件取得し、法人ロック内で状態を再確認して1件ずつ確定します。処理対象がなければ15秒後に確認します。停止中に届いた分も再起動後にDBから取得します。開発構成では1つの Temporal 名前空間に1つの会計DBを接続してください。
+- Compose の worker は専用キュー `opensubledger-dependencies` で1つの Workflow を維持します。Activity は1回につき依存待ちと過去イベント取込からそれぞれ最大50件を取得し、法人ロック内で状態を再確認して1件ずつ確定します。処理対象がなければ15秒後に確認します。停止中に届いた分も再起動後にDBから取得します。開発構成では1つの Temporal 名前空間に1つの会計DBを接続してください。
 - 待機試行の登録から24時間を過ぎると DEPENDENCY_TIMEOUT、会計日の適用版が変わると DEPENDENCY_POLICY_CHANGED で HELD になります。担当者が原因を確認して retry してください。両条件が重なった場合も版変更を優先し、retry には有効な方針版の明示が必要です。誤送信の場合は理由付きで却下できます。
 - 締め後の遅延計上は手動で再試行します。承認後も依存先が未着の場合、retry は `late posting dependency pending` と待機理由を返し、CLOSED_PERIOD 保留と承認が残ります。Worker は自動計上しません。依存解決後に、引き続き有効な承認の操作IDと版を指定して retry してください。
 
@@ -154,7 +185,7 @@ CLIとWorkerは同じ版を使います。正式リリース前はDBの移行を
 4. `docker compose run --rm core approve RUN_ID reviewer1` で承認、または `docker compose run --rm core reject RUN_ID reviewer1` で差し戻します。承認は osl_approver の接続で `osl_decide_close` を呼び、レビューのダイジェストとともに記録します。osl_app からは承認を作れません。承認者IDは自己申告で、接続したロール（`decided_by`）も記録します。同じ判断の再実行は記録を増やさず、異なる判断は拒否します。
 5. 承認を記録した後で Workflow にシグナルを送ります。Worker は `osl_confirm_close` で、帳簿をロックしてダイジェストを再計算し、承認したダイジェストと一致するときだけ期間ロック・スナップショット・仕訳CSV・結果を同時に保存します（CLOSED）。違えば STALE、差し戻しなら REJECTED を記録します。結果は Run ごとに一度だけ記録し、再呼び出しは同じ結果を返します。STALE と REJECTED は未確定で終了するので、内容を確認して再申請します。シグナルが届かなくても、Workflow は15分ごとに承認記録を確かめて確定に進みます。
 
-review の decision は、確定前は PENDING（判断なし）・APPROVED・REJECTED、確定後は記録した結果です。Workflowの期限は7日です。期限切れの後に同じ月を再申請すると、新しいレビューを作る前に、承認済みで未確定のRunを確定（変化があれば STALE）し、判断のないRunを EXPIRED にします。期限切れのRunへの承認は新しいRunに流用しません。実行状態は [Temporal UI](http://127.0.0.1:8233/) でも確認できます。
+レビューの `expires_at` は Workflow 開始から7日後です。Worker の起動待ちも含みます。期限を過ぎると新規の承認・差し戻しはできません。判断のない申請は EXPIRED と表示されます。Worker は再申請がなくても期限切れの申請を検出し、期限内に承認されたものは再照合して CLOSED または STALE、差し戻されたものは REJECTED、判断のないものは EXPIRED と記録します。同じ月を再申請したときも先に前回の結果を確定し、承認は引き継ぎません。実行状態は [Temporal UI](http://127.0.0.1:8233/) でも確認できます。
 
 - UI のポートは OSL_TEMPORAL_UI_PORT で変更できます。Temporal の gRPC は Compose 内部だけで公開します。開発サーバーは認証なしのため本番利用不可です。
 - `docker compose build app` の後に `scripts/test-temporal.sh` で、別の一時環境を使い、Worker 停止時の受付、Temporal 再起動、復旧後の件数を検証できます。
@@ -190,7 +221,7 @@ review の decision は、確定前は PENDING（判断なし）・APPROVED・RE
 - 未解決の FAILED・WAITING_DEPENDENCY と、依存待ちから期限切れ・方針変更で保留された試行は再処理できます。承認済みの遅延計上は下記の操作IDと版を使います。確定済みの判断は変わりません。
 - 会計日に有効な版が失敗時と異なる場合は、POLICY_VERSION にその版を指定しない限り拒否します。
 
-初回は指定月より前に判断があると締められません。初回確定後は取引のない月も含め、翌月から順に締めます。
+帳簿の最初の方針に `firstPeriod: "2027-01"` を指定すると、取引がなくても2027年1月から締めます。最初の方針の有効月以降を指定し、後続版でも同じ値を使います。開始前の月には計上できず、方針の適用対象となる遅着は CLOSED_PERIOD で保留します。開始前の月に締め記録やスナップショットは作りません。省略時は、初回の指定月より前に判断があると締められません。初回確定後は取引のない月も含め、翌月から順に締めます。
 
 ## 取引先マスタ
 

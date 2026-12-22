@@ -26,11 +26,24 @@ func TestOffline(t *testing.T) {
 		t.Fatal(buf.String(), err)
 	}
 	for _, args := range [][]string{{"rules", "apply", dir + "policy.yaml"}, {"rules", "x", dir + "policy.yaml"}, {"submit"}, {"post", dir + "delivery.json"},
+		{"backfill", "demo", "new", "op", "2026-01-01", "2026-12-31", "consulting.accepted"}, {"backfill-status", "demo"},
 		{"retry", "demo", "primary", "dispatch", "e1"}, {"retry", "demo", "primary", "dispatch", "e1", "op", "2", "x"},
 		{"rules", "apply", dir + "policy.yaml", "--acknowledge"}, {"rules", "validate", dir + "policy.yaml", "--acknowledge", "x"}} {
 		err := run(context.Background(), args, &buf)
 		if err == nil || !strings.HasPrefix(err.Error(), "usage") && len(args) != 3 {
 			t.Fatal("accepted", args, err)
+		}
+	}
+}
+
+func TestBackfillInvalidInput(t *testing.T) {
+	for _, args := range [][]string{
+		{"backfill", "demo", "new", "op", "2026-12-31", "2026-12-01", "consulting.accepted", "1"},
+		{"backfill", "demo", "new", "op", "2026-12-01", "2026-12-31", "consulting.accepted", "0"},
+		{"backfill", "demo", "new", "op", "2026-12-01", "2026-12-31", "consulting.accepted", "latest"},
+	} {
+		if _, err := execute(context.Background(), nil, args, nil); err == nil {
+			t.Fatal(args)
 		}
 	}
 }

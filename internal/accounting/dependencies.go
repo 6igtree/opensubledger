@@ -21,8 +21,12 @@ func ResumeDependencies(ctx context.Context, db DB) (int, error) {
 		if err := tx.QueryRow(ctx, "SELECT to_regclass('osl_dependency_queue') IS NOT NULL").Scan(&initialized); err != nil || !initialized {
 			return err
 		}
-		rows, err := tx.Query(ctx, `SELECT entity,book,source,event_id,attempt FROM osl_dependency_queue
- WHERE action IS NOT NULL ORDER BY processed_at,entity,book,source,event_id LIMIT 100`)
+		// Attempt zero denotes a first attempt queued by an explicit backfill.
+		// Reserve capacity for both queues on every sweep.
+		rows, err := tx.Query(ctx, `(SELECT entity,book,source,event_id,attempt FROM osl_dependency_queue
+ WHERE action IS NOT NULL ORDER BY processed_at,entity,book,source,event_id LIMIT 50)
+ UNION ALL (SELECT entity,book,source,event_id,0 FROM osl_pending_backfill
+ ORDER BY accounting_date,entity,book,source,event_id LIMIT 50)`)
 		if err != nil {
 			return err
 		}
@@ -54,6 +58,11 @@ func resumeDependency(ctx context.Context, db DB, w dependency) (bool, error) {
 	changed := false
 	err := writeTx(ctx, db, func(tx pgx.Tx) error {
 		if err := lock(ctx, tx, w.Entity, w.Book); err != nil {
+			return err
+		}
+		if w.Attempt == 0 {
+			var err error
+			changed, err = processBackfill(ctx, tx, w)
 			return err
 		}
 		var action string

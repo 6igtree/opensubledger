@@ -19,7 +19,7 @@ type Balance struct {
 }
 
 // OpenItem is a tracked line with a remainder, addressed for allocation by
-// any of its coverage keys and its purpose.
+// its purpose and either a coverage key or an adjustment event key.
 type OpenItem struct {
 	Source    string   `json:"source"`
 	EventID   string   `json:"event_id"`

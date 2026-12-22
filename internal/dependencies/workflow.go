@@ -56,9 +56,10 @@ func (a Activities) Resume(ctx context.Context) (int, error) {
 		return 0, errors.New("dependency database connection failed")
 	}
 	defer db.Close(context.Background())
+	recovered, closeErr := accounting.RecoverExpiredCloses(ctx, db)
 	n, err := accounting.ResumeDependencies(ctx, db)
-	if err != nil {
+	if err != nil || closeErr != nil {
 		return 0, errors.New("dependency database operation failed")
 	}
-	return n, nil
+	return n + recovered, nil
 }

@@ -50,8 +50,8 @@ func (s *SeriesOperation) validate(r Rule, rp Recognizing) error {
 		if s.Op == "re_recognize" && l.Item != "" {
 			return fmt.Errorf("%s: reinstatement cannot manage open items", r.ID)
 		}
-		if l.Item == "open" {
-			return fmt.Errorf("%s: series operations cannot create a new open item", r.ID)
+		if s.Op == "reverse" && l.Item == "open" {
+			return fmt.Errorf("%s: reversals cannot create a new open item", r.ID)
 		}
 	}
 	return nil

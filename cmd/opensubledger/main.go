@@ -37,6 +37,8 @@ opensubledger post-reinstatement ENTITY OPERATION_ID
 opensubledger series ENTITY BOOK SOURCE EVENT_ID PURPOSE
 opensubledger show ENTITY SOURCE EVENT_ID
 opensubledger replay ENTITY BOOK SOURCE EVENT_ID
+opensubledger backfill ENTITY BOOK OPERATION_ID FROM_DATE THROUGH_DATE EVENT_TYPE POLICY_VERSION
+opensubledger backfill-status ENTITY OPERATION_ID
 opensubledger retry ENTITY BOOK SOURCE EVENT_ID OPERATION_ID [POLICY_VERSION]
 opensubledger trace ENTITY BOOK TRANSACTION_ID
 opensubledger held ENTITY BOOK YYYY-MM
@@ -49,7 +51,7 @@ opensubledger approve|reject RUN_ID REVIEWER`
 // arity lists the argument count of each command, including its name.
 var arity = map[string]int{
 	"request-reinstatement": 3, "reinstatement": 3, "approve-reinstatement": 5, "reject-reinstatement": 5, "withdraw-reinstatement": 6, "post-reinstatement": 3,
-	"resolve": 11, "series": 6, "quarantine": 4, "dismiss-conflict": 7, "init": 1, "parties": 3, "party-code": 5, "rules": 3, "preview": 3, "submit": 2, "show": 4, "replay": 5, "retry": 6,
+	"resolve": 11, "series": 6, "quarantine": 4, "dismiss-conflict": 7, "init": 1, "parties": 3, "party-code": 5, "rules": 3, "preview": 3, "submit": 2, "show": 4, "replay": 5, "retry": 6, "backfill": 8, "backfill-status": 3,
 	"trace": 4, "held": 4, "unresolved": 4, "balances": 4, "journal": 4, "party-balances": 4, "close": 4, "review": 2, "approve": 3, "reject": 3,
 }
 
@@ -211,6 +213,14 @@ func execute(ctx context.Context, db accounting.DB, args []string, w io.Writer) 
 		return accounting.Replay(ctx, db, args[1], args[2], args[3], args[4])
 	case "trace":
 		return accounting.Trace(ctx, db, args[1], args[2], args[3])
+	case "backfill":
+		version, err := strconv.Atoi(args[7])
+		if err != nil {
+			return nil, err
+		}
+		return (accounting.Backfill{Entity: args[1], Book: args[2], OperationID: args[3], From: args[4], Through: args[5], EventType: args[6], Version: version}).Request(ctx, db)
+	case "backfill-status":
+		return accounting.GetBackfill(ctx, db, args[1], args[2])
 	case "retry":
 		version := 0
 		if len(args) == 7 {

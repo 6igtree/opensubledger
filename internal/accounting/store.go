@@ -208,15 +208,18 @@ func Apply(ctx context.Context, db DB, p Policy, acknowledge ...string) error {
 		if _, err := tx.Exec(ctx, "INSERT INTO accounting_entities VALUES($1) ON CONFLICT DO NOTHING", p.Entity); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, "INSERT INTO accounting_books VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING", p.Entity, p.Book, p.Timezone, p.Currency); err != nil {
+		if _, err := tx.Exec(ctx, "INSERT INTO accounting_books(entity,book,timezone,currency,first_period) VALUES($1,$2,$3,$4,(nullif($5::text,'')||'-01')::date) ON CONFLICT DO NOTHING", p.Entity, p.Book, p.Timezone, p.Currency, p.FirstPeriod); err != nil {
 			return err
 		}
 		if err := lock(ctx, tx, p.Entity, p.Book); err != nil {
 			return err
 		}
-		var tz, cur string
-		if err := tx.QueryRow(ctx, "SELECT timezone,currency FROM accounting_books WHERE entity=$1 AND book=$2", p.Entity, p.Book).Scan(&tz, &cur); err != nil {
+		var tz, cur, first string
+		if err := tx.QueryRow(ctx, "SELECT timezone,currency,coalesce(to_char(first_period,'YYYY-MM'),'') FROM accounting_books WHERE entity=$1 AND book=$2", p.Entity, p.Book).Scan(&tz, &cur, &first); err != nil {
 			return err
+		}
+		if first != p.FirstPeriod {
+			return errors.New("book firstPeriod is fixed")
 		}
 		if tz != p.Timezone || cur != p.Currency {
 			return fmt.Errorf("book timezone and currency are fixed: %s, %s", tz, cur)
@@ -239,6 +242,9 @@ func Apply(ctx context.Context, db DB, p Policy, acknowledge ...string) error {
 		prior, err := pgx.CollectRows(rows, pgx.RowTo[Policy])
 		if err != nil {
 			return err
+		}
+		if len(prior) == 0 && first != "" && first < p.EffectiveFrom[:7] {
+			return errors.New("firstPeriod precedes the first policy")
 		}
 		overlaps, err := checkPurposes(prior, p)
 		if err != nil {
@@ -314,7 +320,7 @@ type Attempt struct {
 }
 
 // Failure records why one book could not decide. Other books are unaffected.
-// Stage is evaluate (the policy cannot decide the event) or record (the
+// Stage is backfill (policy mismatch), evaluate (the policy cannot decide the event) or record (the
 // database refused the decision).
 type Failure struct {
 	Stage   string `json:"stage"`
@@ -495,7 +501,7 @@ func Submit(ctx context.Context, db DB, raws ...json.RawMessage) ([]Submission, 
 					var waiting bool
 					err := tx.QueryRow(ctx, `SELECT NOT EXISTS(SELECT FROM accounting_events WHERE entity=$1 AND source=$2 AND event_id=$3)
  AND EXISTS (SELECT FROM jsonb_to_recordset($4::jsonb) a(item text,purpose text) WHERE NOT EXISTS (
-  SELECT FROM recognition_coverage c WHERE c.entity=$1 AND c.purpose=a.purpose AND c.key=a.item))`, entity, e.Source, e.ID, e.Allocations).Scan(&waiting)
+  SELECT FROM osl_allocation_keys c WHERE c.entity=$1 AND c.purpose=a.purpose AND c.key=a.item))`, entity, e.Source, e.ID, e.Allocations).Scan(&waiting)
 					if err != nil {
 						return err
 					}
@@ -734,7 +740,7 @@ func decide(ctx context.Context, tx pgx.Tx, bk string, p Policy, date string, e 
 	if len(e.Allocations) > 0 {
 		var missing bool
 		err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM jsonb_to_recordset($3::jsonb) a(item text,purpose text)
- WHERE NOT EXISTS(SELECT FROM recognition_coverage c WHERE (c.entity,c.book,c.purpose,c.key)=($1,$2,a.purpose,a.item)))`, e.Entity, bk, e.Allocations).Scan(&missing)
+ WHERE NOT EXISTS(SELECT FROM osl_allocation_keys c WHERE (c.entity,c.book,c.purpose,c.key)=($1,$2,a.purpose,a.item)))`, e.Entity, bk, e.Allocations).Scan(&missing)
 		if err != nil {
 			return err
 		}
@@ -825,7 +831,7 @@ func record(ctx context.Context, tx pgx.Tx, a attempt, p Policy, d Decision, e E
 			}
 			for k, a := range l.Allocations {
 				tag, err := tx.Exec(ctx, `INSERT INTO allocations(entry_id,line_no,ordinal,item,purpose,target_entry_id,target_line_no,amount)
- SELECT $1,$2,$3,$4,$5,o.entry_id,o.line_no,$6 FROM recognition_coverage c
+ SELECT $1,$2,$3,$4,$5,o.entry_id,o.line_no,$6 FROM osl_allocation_keys c
  JOIN journal_entries j ON j.recognition_id=c.recognition_id JOIN journal_lines o ON o.entry_id=j.id
  WHERE (c.entity,c.book,c.purpose,c.key)=($7,$8,$5,$4) AND o.item='open' AND o.account=$9`,
 					entry, n, k, a.Item, a.Purpose, minor(a.Amount), e.Entity, bk, l.Account)
@@ -892,14 +898,14 @@ func Retry(ctx context.Context, db DB, entity, bk, source, id, op string, versio
 		} else if !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		} else {
-			var status, holdReason string
+			var status, holdReason, failureCode string
 			var tried int
 			var e Event
-			err = tx.QueryRow(ctx, `SELECT p.status,p.attempt,coalesce(w.policy_version,p.policy_version),e.payload,coalesce(p.hold->>'reason','')
+			err = tx.QueryRow(ctx, `SELECT p.status,p.attempt,coalesce(w.policy_version,p.policy_version),e.payload,coalesce(p.hold->>'reason',''),coalesce(p.failure->>'code','')
  FROM osl_processing p JOIN accounting_events e USING (entity,source,event_id)
  LEFT JOIN event_processing w ON (w.entity,w.book,w.source,w.event_id,w.attempt)=(p.entity,p.book,p.source,p.event_id,p.attempt-1)
  AND p.hold->>'reason' IN ('DEPENDENCY_POLICY_CHANGED','DEPENDENCY_TIMEOUT') AND w.status='WAITING_DEPENDENCY'
- WHERE p.entity=$1 AND p.book=$2 AND p.source=$3 AND p.event_id=$4`, entity, bk, source, id).Scan(&status, &number, &tried, &e, &holdReason)
+ WHERE p.entity=$1 AND p.book=$2 AND p.source=$3 AND p.event_id=$4`, entity, bk, source, id).Scan(&status, &number, &tried, &e, &holdReason, &failureCode)
 			if err != nil {
 				return err
 			}
@@ -938,6 +944,9 @@ func Retry(ctx context.Context, db DB, entity, bk, source, id, op string, versio
 			}
 			if !ok {
 				return fmt.Errorf("policy version %d does not handle %s on %s", p.Version, e.Type, date)
+			}
+			if failureCode == "POLICY_VERSION_MISMATCH" && version != p.Version {
+				return fmt.Errorf("%w: backfill version mismatch, in force v%d", ErrVersionChange, p.Version)
 			}
 			if version == 0 && (p.Version != tried || holdReason == "DEPENDENCY_POLICY_CHANGED") || version != 0 && version != p.Version {
 				return fmt.Errorf("%w: tried v%d, in force v%d", ErrVersionChange, tried, p.Version)

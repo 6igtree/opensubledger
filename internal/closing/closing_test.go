@@ -3,7 +3,6 @@ package closing
 import (
 	"context"
 	"errors"
-	"github.com/6igtree/opensubledger/internal/accounting"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,9 +27,10 @@ func TestMonthlyClose(t *testing.T) {
 			var suite testsuite.WorkflowTestSuite
 			env := suite.NewTestWorkflowEnvironment()
 			p := Period{"demo", "main", tc.month}
+			deadline := env.Now().Add(lifetime)
 			var attempts atomic.Int32
-			env.RegisterActivityWithOptions(func(_ context.Context, got accounting.Request) (bool, error) {
-				if got.Month != p.Month || got.Book != p.Book || got.Entity != p.Entity || got.RunID == "" {
+			env.RegisterActivityWithOptions(func(_ context.Context, got Preparation) (bool, error) {
+				if got.Month != p.Month || got.Book != p.Book || got.Entity != p.Entity || got.RunID == "" || !got.Deadline.Equal(deadline) {
 					return false, temporal.NewNonRetryableApplicationError("wrong input", "InvalidPeriod", nil)
 				}
 				n := attempts.Add(1)
@@ -63,7 +63,7 @@ func TestMonthlyClose(t *testing.T) {
 func TestApprovalWithoutSignal(t *testing.T) {
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()
-	env.RegisterActivityWithOptions(func(context.Context, accounting.Request) (bool, error) { return false, nil },
+	env.RegisterActivityWithOptions(func(context.Context, Preparation) (bool, error) { return false, nil },
 		activity.RegisterOptions{Name: ActivityName})
 	var checks atomic.Int32
 	approved := false
@@ -91,7 +91,7 @@ func TestApprovalWithoutSignal(t *testing.T) {
 func TestCloseNotApproved(t *testing.T) {
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()
-	env.RegisterActivityWithOptions(func(context.Context, accounting.Request) (bool, error) { return false, nil },
+	env.RegisterActivityWithOptions(func(context.Context, Preparation) (bool, error) { return false, nil },
 		activity.RegisterOptions{Name: ActivityName})
 	env.RegisterActivityWithOptions(func(context.Context, string) (string, error) { return "STALE", nil },
 		activity.RegisterOptions{Name: ConfirmName})
