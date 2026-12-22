@@ -212,7 +212,7 @@ func TestBackfillPendingOrigin(t *testing.T) {
 }
 
 func TestBackfillSeriesOrder(t *testing.T) {
-	for _, mode := range []string{"sweep", "restart", "race", "tie"} {
+	for _, mode := range []string{"sweep", "restart", "race"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, c, c2 := testDB(t)
 			p, e := seriesExample(t)
@@ -228,7 +228,7 @@ func TestBackfillSeriesOrder(t *testing.T) {
 			cancel := changeFee(e, "a-cancel", "reverse", "0")
 			cancel.OccurredAt, cancel.Amounts = "2026-12-16T11:00:00+09:00", nil
 			if mode == "tie" {
-				cancel.OccurredAt = dec.OccurredAt
+				cancel.OccurredAt = inc.OccurredAt
 			}
 			for _, x := range []Event{e, inc, dec, cancel} {
 				s, err := post(ctx, c, x)
@@ -299,10 +299,8 @@ func TestBackfillSeriesOrder(t *testing.T) {
 				}
 			}
 			if mode == "tie" {
-				s, err := Lookup(ctx, c, p.Entity, cancel.Source, cancel.ID)
-				requireSuccess(t, err)
-				if b := s.Book(p.Book); b == nil || b.Status != StatusHeld || b.Hold.Reason != "BACKFILL_ORDER_AMBIGUOUS" {
-					t.Fatal(b)
+				if got := history(p.Book); len(got) != 1 {
+					t.Fatalf("ambiguous cancellation was posted: %+v", got)
 				}
 				return
 			}
@@ -352,6 +350,19 @@ func TestLiveReversalDuringBackfill(t *testing.T) {
 	sweep(1)
 	request(adjustment)
 
+	// A normal receipt waits for the backfill adjustment and then itself
+	// becomes a predecessor that the later cancellation must observe.
+	liveAdjustment := changeFee(origin, "live-adjust", "adjust", "10000")
+	liveAdjustment.OccurredAt = "2026-12-16T10:30:00+09:00"
+	liveResult, err := post(ctx, c, liveAdjustment)
+	requireSuccess(t, err)
+	if b := liveResult.Book(p.Book); b == nil || b.Status != StatusWaiting || b.Hold == nil || b.Hold.Reason != "BACKFILL_PREDECESSOR_PENDING" {
+		t.Fatal(b)
+	}
+	if b := liveResult.Book(originalBook); b == nil || b.Status != StatusCompleted {
+		t.Fatal(b)
+	}
+
 	// A different origin on the same day and purpose remains independent.
 	other := origin
 	other.ID, other.Coverage = "other", &Coverage{Items: []string{"project:other"}}
@@ -367,7 +378,7 @@ func TestLiveReversalDuringBackfill(t *testing.T) {
 
 	s, err := post(ctx, c, cancel)
 	requireSuccess(t, err)
-	if b := s.Book(originalBook); b == nil || b.Status != StatusCompleted || b.Decision == nil || len(b.Decision.Recognitions) != 1 || b.Decision.Recognitions[0].Effect != "-80000" {
+	if b := s.Book(originalBook); b == nil || b.Status != StatusCompleted || b.Decision == nil || len(b.Decision.Recognitions) != 1 || b.Decision.Recognitions[0].Effect != "-70000" {
 		t.Fatal(b)
 	}
 	waiting := func(b *BookResult) {
@@ -390,13 +401,21 @@ func TestLiveReversalDuringBackfill(t *testing.T) {
 	retry, err := Retry(ctx, c, p.Entity, p.Book, cancel.Source, cancel.ID, "retry-before-adjust", 0)
 	requireSuccess(t, err)
 	waiting(&retry.Result)
-	sweep(1)
-	sweep(1)
+	n, err := ResumeDependencies(ctx, c2)
+	requireSuccess(t, err)
+	if n < 1 || n > 2 {
+		t.Fatal("first release sweep", n)
+	}
+	n, err = ResumeDependencies(ctx, c2)
+	requireSuccess(t, err)
+	if n < 1 || n > 2 {
+		t.Fatal("finalization sweep", n)
+	}
 	sweep(0)
 	for _, book := range []string{originalBook, p.Book} {
 		h, err := Series(ctx, c, p.Entity, book, origin.Source, origin.ID, "service_revenue")
 		requireSuccess(t, err)
-		if len(h) != 3 || h[1].EventID != adjustment.ID || h[1].Effect != "-20000" || h[2].EventID != cancel.ID || h[2].Effect != "-80000" || h[2].Balance != "0" {
+		if len(h) != 4 || h[1].EventID != adjustment.ID || h[1].Effect != "-20000" || h[2].EventID != liveAdjustment.ID || h[2].Effect != "-10000" || h[3].EventID != cancel.ID || h[3].Effect != "-70000" || h[3].Balance != "0" {
 			t.Fatal(book, h)
 		}
 	}

@@ -751,13 +751,20 @@ BEGIN
    THEN 'BACKFILL_PREDECESSOR_PENDING'
  END
  FROM osl_series_operations a JOIN osl_series_operations b USING(entity,book,ref_source,ref_id,purpose)
- JOIN backfill_targets t ON (t.entity,t.book,t.source,t.event_id)=(b.entity,b.book,b.source,b.event_id)
+ LEFT JOIN backfill_targets t ON (t.entity,t.book,t.source,t.event_id)=(b.entity,b.book,b.source,b.event_id)
+ LEFT JOIN LATERAL (
+  SELECT q.status,q.hold,q.accounting_date FROM osl_processing q
+  WHERE (q.entity,q.book,q.source,q.event_id)=(b.entity,b.book,b.source,b.event_id)
+ ) prior ON true
  WHERE (a.entity,a.book,a.source,a.event_id)=(ent,bk,src,eid)
+ AND (t.event_id IS NOT NULL OR (prior.status<>'COMPLETED' AND prior.hold->>'reason'='BACKFILL_PREDECESSOR_PENDING'))
  AND a.version=osl_policy_in_force(ent,bk,posting_date)
- AND b.version=osl_policy_in_force(ent,bk,t.accounting_date)
+ AND b.version=osl_policy_in_force(ent,bk,coalesce(t.accounting_date,prior.accounting_date))
  AND (a.source,a.event_id)<>(b.source,b.event_id)
  AND NOT EXISTS (SELECT FROM event_resolutions x WHERE (x.entity,x.book,x.source,x.event_id)=
-  (b.entity,b.book,b.source,b.event_id) AND x.posting_date IS NULL));
+  (b.entity,b.book,b.source,b.event_id) AND x.posting_date IS NULL)
+ AND (t.event_id IS NULL OR NOT EXISTS (
+  SELECT FROM accounting_decisions d WHERE (d.entity,d.book,d.source,d.event_id)=(b.entity,b.book,b.source,b.event_id))));
 END $$;
 
 -- A waiting attempt is its own durable work item. Check every target
