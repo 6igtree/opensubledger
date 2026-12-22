@@ -55,7 +55,7 @@
 - [ ] 任意の基準別Rule Pack、[Validatorと外部Hook](docs/extensions.md)、[Billing & Documents](docs/documents.md)。
 - [ ] 多通貨・為替換算、複数帳簿の本格対応、SDK・高度な外部API、OpenPaymentとの接続。決済実行・料金計算・税額計算は引き続き外部の責務とする。
 
-正式なOSS公開や外部コントリビューションの募集前にライセンスを決定し、LICENSEを追加する。現時点では未決定。
+ライセンスは [Apache License 2.0](LICENSE)。製品名は商標の確認後に確定する。
 
 ## 実装済みの共通コア
 

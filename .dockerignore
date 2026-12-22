@@ -5,3 +5,6 @@
 !internal/
 !examples/
 !spec/
+!LICENSE
+!scripts/licenses.sh
+!scripts/licenses/
