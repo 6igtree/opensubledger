@@ -1,6 +1,6 @@
 # 0011 Protobuf を唯一の契約とし、イベントの種類を登録制にする
 
-2026-12-22 採用、未実装。[0010](0010-service-boundary.md) の入口を具体化する。契約は [proto/opensubledger/v1alpha1](../../proto/opensubledger/v1alpha1) にある。
+2026-12-22 採用。契約の検査と正規化は [internal/contract](../../internal/contract) に実装した。会計コアへの適用、イベントの種類の登録、サーバーは未実装。[0010](0010-service-boundary.md) の入口を具体化する。契約は [proto/opensubledger/v1alpha1](../../proto/opensubledger/v1alpha1) にある。
 
 ## 決定
 
@@ -25,7 +25,11 @@ Protobuf の型では、`fare` のような金額の名前や必須項目を業�
 
 受信したバイト列の代わりに、正規化した内容とその SHA-256 を保存する。Protobuf のバイト列は同じ内容でも一つに定まらず、途中の変換でも変わるため、同一性の根拠にならない。
 
-- 正規化では、10進数の末尾のゼロを除き、日時を UTC にそろえ、空の項目を省く。順序に意味のない一覧（当事者、対象のキー、消込、参照、税）を並べ替える。結果を [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) の JSON にして、ハッシュを計算する。
+- 正規化は次の順に行う。どの言語でも同じ値を計算できるように、[例と期待値](../../internal/contract/testdata/normalization_v1.json)を公開する。
+  1. 10進数の小数部の末尾のゼロを除く（`20000.00` は `20000`）。
+  2. [Protobuf の JSON 表現](https://protobuf.dev/programming-guides/json/)に変換する。空の項目は省かれ、日時は UTC になる。
+  3. [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) に従い、空白を入れず、項目を名前順に書く。
+  4. 一覧の要素を、3の形で書いた UTF-8 のバイト順に並べる。イベントの一覧には、順序に意味のあるものがない。
 - 正規化の規則には版を付け、ハッシュとともに保存する。送信側も同じ値を計算でき、照合に使える。
 - 受信したバイト列は残らない。送信元の根拠として、認証済みの呼び出し元と受信時刻を保存する。改ざんへの証明が必要な利用者には、送信側の署名を別に検討する。
 
