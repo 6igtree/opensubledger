@@ -23,7 +23,8 @@ var schema string
 
 // DB is satisfied by *pgx.Conn and *pgxpool.Pool. Every operation in this
 // package runs in its own transaction, so the CLI, the close worker and a
-// future API share the same application service.
+// future API share the same application service. SubmitTx is the exception:
+// it registers events in a transaction of the caller.
 type DB interface {
 	Begin(ctx context.Context) (pgx.Tx, error)
 	BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error)
@@ -32,6 +33,7 @@ type DB interface {
 var (
 	ErrConflictingEvent = errors.New("event id already received with different contents")
 	ErrReplayMismatch   = errors.New("replay differs from the recorded decision")
+	ErrIsolation        = errors.New("accounting writes need a READ COMMITTED transaction")
 )
 
 // Roles of the accounting database besides osl_owner. Init creates all
@@ -454,90 +456,174 @@ func SplitEvents(data []byte) ([]json.RawMessage, error) {
 // ErrConflictingEvent rejects the entire batch. Conflicts with previously
 // committed facts are durably quarantined before returning the error.
 func Submit(ctx context.Context, db DB, raws ...json.RawMessage) ([]Submission, error) {
+	b, err := decodeBatch(raws)
+	if err != nil {
+		return nil, err
+	}
+	var results []Submission
+	var quarantined bool
+	err = writeTx(ctx, db, func(tx pgx.Tx) error {
+		results, quarantined, err = b.submit(ctx, tx)
+		return err
+	})
+	return b.outcome(results, quarantined, err)
+}
+
+// SubmitTx is Submit inside the caller's transaction: the events, decisions
+// and journals become permanent when the caller commits, together with its
+// own changes, and disappear when it rolls back.
+//
+// The entity stays locked until the caller's transaction ends, so other
+// accounting work of the entity waits. Submit last, commit promptly, and
+// submit several entities in a fixed order. The transaction must be READ
+// COMMITTED; any other level returns ErrIsolation.
+//
+// After an error the caller's transaction is still usable and holds none of
+// the batch. A batch rejected with ErrConflictingEvent has recorded its
+// conflicts in the transaction. A caller that rolls back loses that record
+// and must store it with RecordConflicts afterwards.
+func SubmitTx(ctx context.Context, tx pgx.Tx, raws ...json.RawMessage) ([]Submission, error) {
+	b, err := decodeBatch(raws)
+	if err != nil {
+		return nil, err
+	}
+	var level string
+	if err := tx.QueryRow(ctx, "SELECT current_setting('transaction_isolation')").Scan(&level); err != nil {
+		return nil, err
+	}
+	if level != string(pgx.ReadCommitted) {
+		return nil, fmt.Errorf("%w, not %s", ErrIsolation, level)
+	}
+	var results []Submission
+	var quarantined bool
+	// Begin on a transaction sets a savepoint.
+	err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error {
+		results, quarantined, err = b.submit(ctx, sp)
+		return err
+	})
+	return b.outcome(results, quarantined, err)
+}
+
+// RecordConflicts quarantines the events of a batch that differ from
+// committed ones, in its own transaction, and reports whether there were
+// any. It never registers an event. Call it after rolling back a
+// transaction in which SubmitTx returned ErrConflictingEvent: until then
+// that transaction holds the entity lock this function waits for.
+func RecordConflicts(ctx context.Context, db DB, raws ...json.RawMessage) (bool, error) {
+	b, err := decodeBatch(raws)
+	if err != nil {
+		return false, err
+	}
+	var found bool
+	err = writeTx(ctx, db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SELECT osl_lock_entity($1)", b.entity); err != nil {
+			return err
+		}
+		found, err = quarantineConflicts(ctx, tx, b.events, b.raws)
+		return err
+	})
+	return found && err == nil, err
+}
+
+// batch is a decoded submission: events of one entity with their wire form.
+type batch struct {
+	entity string
+	events []Event
+	raws   []json.RawMessage
+}
+
+func decodeBatch(raws []json.RawMessage) (batch, error) {
 	if len(raws) == 0 {
-		return nil, errors.New("no events")
+		return batch{}, errors.New("no events")
 	}
 	events := make([]Event, len(raws))
-	pending := make([]int, len(raws))
 	for i, raw := range raws {
 		e, err := DecodeEvent(raw)
 		if err != nil {
-			return nil, fmt.Errorf("event %d: %w", i+1, err)
+			return batch{}, fmt.Errorf("event %d: %w", i+1, err)
 		}
 		if e.Source == reinstatementSource {
-			return nil, errors.New("use request-reinstatement for manual re-recognition")
+			return batch{}, errors.New("use request-reinstatement for manual re-recognition")
 		}
 		if e.Entity != events[0].Entity && i > 0 {
-			return nil, fmt.Errorf("mixed entities")
+			return batch{}, fmt.Errorf("mixed entities")
 		}
-		events[i], pending[i] = e, i
+		events[i] = e
 	}
-	entity := events[0].Entity
-	results := make([]Submission, len(events))
-	var quarantined bool
-	err := writeTx(ctx, db, func(tx pgx.Tx) error {
-		var known bool
-		if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM accounting_entities WHERE entity=$1)", entity).Scan(&known); err != nil {
-			return err
-		}
-		if !known {
-			return fmt.Errorf("unknown entity %q: apply a policy first", entity)
-		}
-		if _, err := tx.Exec(ctx, "SELECT osl_lock_entity($1)", entity); err != nil {
-			return err
-		}
-		var err error
-		quarantined, err = quarantineConflicts(ctx, tx, events, raws)
-		if err != nil || quarantined {
-			return err
-		}
-		books, err := loadBooks(ctx, tx, entity)
-		if err != nil {
-			return err
-		}
-		for len(pending) > 0 {
-			var next []int
-			for _, i := range pending {
-				e := events[i]
-				if len(events) > 1 && len(e.Allocations) > 0 {
-					var waiting bool
-					err := tx.QueryRow(ctx, `SELECT NOT EXISTS(SELECT FROM accounting_events WHERE entity=$1 AND source=$2 AND event_id=$3)
+	return batch{events[0].Entity, events, raws}, nil
+}
+
+// submit writes the batch in tx, or only its conflicts if it has any.
+func (b batch) submit(ctx context.Context, tx pgx.Tx) (results []Submission, quarantined bool, err error) {
+	entity := b.entity
+	results = make([]Submission, len(b.events))
+	pending := make([]int, len(b.events))
+	for i := range pending {
+		pending[i] = i
+	}
+	var known bool
+	if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM accounting_entities WHERE entity=$1)", entity).Scan(&known); err != nil {
+		return nil, false, err
+	}
+	if !known {
+		return nil, false, fmt.Errorf("unknown entity %q: apply a policy first", entity)
+	}
+	if _, err := tx.Exec(ctx, "SELECT osl_lock_entity($1)", entity); err != nil {
+		return nil, false, err
+	}
+	quarantined, err = quarantineConflicts(ctx, tx, b.events, b.raws)
+	if err != nil || quarantined {
+		return nil, quarantined, err
+	}
+	books, err := loadBooks(ctx, tx, entity)
+	if err != nil {
+		return nil, false, err
+	}
+	for len(pending) > 0 {
+		var next []int
+		for _, i := range pending {
+			e := b.events[i]
+			if len(b.events) > 1 && len(e.Allocations) > 0 {
+				var waiting bool
+				err := tx.QueryRow(ctx, `SELECT NOT EXISTS(SELECT FROM accounting_events WHERE entity=$1 AND source=$2 AND event_id=$3)
  AND EXISTS (SELECT FROM jsonb_to_recordset($4::jsonb) a(item text,purpose text) WHERE NOT EXISTS (
   SELECT FROM osl_allocation_keys c WHERE c.entity=$1 AND c.purpose=a.purpose AND c.key=a.item))`, entity, e.Source, e.ID, e.Allocations).Scan(&waiting)
-					if err != nil {
-						return err
-					}
-					if waiting {
-						next = append(next, i)
-						continue
-					}
-				}
-				s, err := receive(ctx, tx, books, e, raws[i])
 				if err != nil {
-					return fmt.Errorf("%s/%s: %w", e.Source, e.ID, err)
+					return nil, false, err
+				}
+				if waiting {
+					next = append(next, i)
+					continue
+				}
+			}
+			s, err := receive(ctx, tx, books, e, b.raws[i])
+			if err != nil {
+				return nil, false, fmt.Errorf("%s/%s: %w", e.Source, e.ID, err)
+			}
+			results[i] = s
+		}
+		if len(next) == len(pending) {
+			// No more targets in this batch. Persist unresolved work per book.
+			for _, i := range next {
+				s, err := receive(ctx, tx, books, b.events[i], b.raws[i])
+				if err != nil {
+					return nil, false, err
 				}
 				results[i] = s
 			}
-			if len(next) == len(pending) {
-				// No more targets in this batch. Persist unresolved work per book.
-				for _, i := range next {
-					s, err := receive(ctx, tx, books, events[i], raws[i])
-					if err != nil {
-						return err
-					}
-					results[i] = s
-				}
-				break
-			}
-			pending = next
+			break
 		}
-		return nil
-	})
+		pending = next
+	}
+	return results, false, nil
+}
+
+func (b batch) outcome(results []Submission, quarantined bool, err error) ([]Submission, error) {
 	if err != nil {
 		return nil, err
 	}
 	if quarantined {
-		return nil, fmt.Errorf("%w: batch rejected, inspect quarantine for entity %s", ErrConflictingEvent, entity)
+		return nil, fmt.Errorf("%w: batch rejected, inspect quarantine for entity %s", ErrConflictingEvent, b.entity)
 	}
 	return results, nil
 }
