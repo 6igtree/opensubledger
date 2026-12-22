@@ -1,0 +1,22 @@
+name: Accounting scenario / 会計シナリオ
+description: Describe how a business should book an event. No code needed.
+labels: [accounting]
+body:
+  - type: textarea
+    id: business
+    attributes:
+      label: What happens in the business / 業務で起きること
+      description: List the events in order, with dates and round numbers. Synthetic data only. 実データは含めないでください。
+    validations: {required: true}
+  - type: textarea
+    id: entries
+    attributes:
+      label: Expected entries / 期待する仕訳
+      placeholder: |
+        2026-12-15  Dr Receivable 10,000 / Cr Revenue 10,000
+    validations: {required: true}
+  - type: textarea
+    id: basis
+    attributes:
+      label: Reasoning and assumptions / 根拠と前提
+      description: Contract terms, tax treatment and the policy you assume.

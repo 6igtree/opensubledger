@@ -16,6 +16,8 @@ services:
   app:
     build: .
     image: opensubledger-app:local
+    entrypoint: ["/logistics"]
+    command: ["init"]
     environment:
       OPENSUBLEDGER_DATABASE_URL: postgres://subledger:localdev@db:5432/subledger?sslmode=disable
     depends_on:
@@ -25,6 +27,7 @@ services:
   review:
     pull_policy: never
     image: opensubledger-app:local
+    entrypoint: ["/logistics"]
     command: ["serve"]
     environment:
       OPENSUBLEDGER_DATABASE_URL: postgres://subledger:localdev@db:5432/subledger?sslmode=disable
