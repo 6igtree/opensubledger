@@ -84,7 +84,7 @@ The [guide](docs/en/guide.md) continues with the monthly close, partial payments
 
 Go evaluates policies and writes journals in PostgreSQL transactions. PostgreSQL holds every accounting record. Temporal only coordinates waiting, approvals and retries.
 
-What comes next: upstream reconciliation, an API, and ERP posting. See the [roadmap (日本語)](ROADMAP.md) and [architecture (日本語)](ARCHITECTURE.md).
+What comes next: a public Go package you can embed, events registered in your own database transaction, and optional Temporal. See the [roadmap](docs/en/roadmap.md) and [architecture (日本語)](ARCHITECTURE.md).
 
 ## Contributing
 
