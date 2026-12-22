@@ -4,15 +4,15 @@
 
 ## 共通コアの実装確認
 
-2026-12-16、Phase 1 完了時点のコードを対象に確認。独立した配送デモの機能は含めない。
+2026-12-22、旧 Phase 2 完了時点のコードを対象に確認。独立した配送デモの機能は含めない。
 
 | 原則 | 現在の根拠 | 制約・残課題 |
 |---|---|---|
-| ① 業種非依存 | [評価器](internal/accounting/evaluate.go)は属性・金額・役割を参照するだけで、[8つのユースケース](internal/accounting/scenario_test.go)を同じ経路で処理する | 配送専用処理は別の試作。正式画面への統合は未完了 |
+| ① 業種非依存 | [評価器](internal/accounting/evaluate.go)は属性・金額・役割を参照するだけで、[8つのユースケース](internal/accounting/scenario_test.go)を同じ経路で処理する | 配送専用処理は別の試作で、共通コアへの統合は未完了 |
 | ② 会計イベント駆動 | [公開スキーマ](spec/accounting-event.v1.schema.json)の1入力から帳簿ごとに判断し、0件以上の認識を作る。集計は scope、個別は item で Registry に登録する | 全額取消後は承認を経て同じ系列に追記する。消込先や訂正・取消の原イベントが未着なら帳簿ごとに待機し、Temporal で再処理する |
-| ③ 責務分離 | 金額・税額は上流の計算結果を受け取り、[税内訳](DOMAIN.md)は参照と形式のみ検証する | ERP転記結果との照合は Phase 4 |
+| ③ 責務分離 | 金額・税額は上流の計算結果を受け取り、[税内訳](DOMAIN.md)は参照と形式のみ検証する | ERP転記結果との照合は未実装 |
 | ④ 発生主義 | [決済失敗・前払いのテスト](internal/accounting/batch_test.go)で債権の維持と前受金の振替を検証 | 認識時点の方針選択は導入側が担う |
-| ⑤ 整合性 | [DB制約とトリガー](internal/accounting/schema.sql)で貸借一致、Registry の一意性、期待仕訳との一致、追記のみ、期間ロック、消込上限、法人・帳簿の参照整合をコミット時まで検査 | DBロールの分離は Phase 2。現行は所有者権限で接続するため、所有者はトリガーを無効化できる（締め時に再照合して検出） |
+| ⑤ 整合性 | [DB制約とトリガー](internal/accounting/schema.sql)で貸借一致、Registry の一意性、期待仕訳との一致、追記のみ、期間ロック、消込上限、法人・帳簿の参照整合をコミット時まで検査 | CLI と Worker は所有者と分けた `osl_app`、承認は `osl_approver` で接続する。表の所有者とスーパーユーザーは検査を迂回できるため、締め時にも再照合する |
 | ⑥ 監査可能性 | [再評価](internal/accounting/store.go)で方針版・評価器版が同じなら同じ判断を再現する。原本バイト列とハッシュ、参照関係、保留理由を保存 | 旧評価器の実行は不可（版の不一致として報告）。汎用訂正履歴、ERPまでの追跡は未完了 |
 | ⑦ 継続実行 | [月次締め](internal/closing/closing.go)はTemporalで承認を待ち、[判断と締め結果](internal/accounting/close.go)をPostgreSQLに保存 | 取込・仕訳は同期のDBトランザクション |
 
@@ -38,7 +38,7 @@ Goのモジュラーモノリス内の論理境界を示す。配置単位やリ
 
 ### 実行経路
 
-現行はCLIと締めWorker。どちらも [internal/accounting](internal/accounting/store.go) のアプリケーション関数（Submit、Lookup、Trace、Held、Replay、MonthEnd、締めの Prepare・Decide・Confirm 等）を呼ぶ。関数は `*pgx.Conn` と接続プールの両方を受け付け、1呼び出しを1トランザクションで完結する。Phase 3 の Connect RPC API は同じ関数を公開するだけの層とし、会計判断を持たない。Reactの画面は Phase 4。単純な記帳は同期トランザクションで完結できる。依存イベント待ち、承認、外部検証、大量取込の進行、繰延、締め、ERP連携と障害復旧は必要に応じてTemporalで制御する。イベントごとのWorkflowは必須にしない。履歴にはID、期間、結果を渡し、明細はDBからActivityが読み取る。同期・非同期とも同じコアで確定する。
+現行はCLIと締めWorker。どちらも [internal/accounting](internal/accounting/store.go) のアプリケーション関数（Submit、Lookup、Trace、Held、Replay、MonthEnd、締めの Prepare・Decide・Confirm 等）を呼ぶ。関数は `*pgx.Conn` と接続プールの両方を受け付け、1呼び出しを1トランザクションで完結する。今後は[公開 Go パッケージ、自社環境に置く API サーバーの順](ROADMAP.md)に入口を増やす。どちらも同じ関数を公開するだけの層とし、会計判断を持たない。経理画面は各社の管理画面に組み込む想定で、サンプルだけを提供する。単純な記帳は同期トランザクションで完結できる。依存イベント待ち、承認、外部検証、大量取込の進行、繰延、締め、ERP連携と障害復旧は必要に応じてTemporalで制御する。イベントごとのWorkflowは必須にしない。履歴にはID、期間、結果を渡し、明細はDBからActivityが読み取る。同期・非同期とも同じコアで確定する。
 
 [締めWorkflow](internal/closing/closing.go)は実行期限が7日で、承認をシグナルか15分ごとのタイマーで確かめる。承認・確定の正本はDBの記録で、締めの準備・承認・確定は [ADR 0007](docs/adr/0007-database-privileges.md) のDB関数だけが書く。期限切れで残ったRunは同じ月の再申請時に、承認済みなら確定（変化があれば STALE）、判断がなければ EXPIRED として記録し、旧Runへの承認を新しいRunに流用しない。
 
@@ -62,7 +62,7 @@ Goのモジュラーモノリス内の論理境界を示す。配置単位やリ
 | 法人・帳簿の分離 | 複合外部キー（認識・Registry・仕訳・明細が同じ法人・帳簿を参照） |
 | 締めとスナップショット | 締めと同じトランザクションでのスナップショット作成を必須にする |
 
-トリガーは表の所有者やスーパーユーザーなら無効化できる。また締めのスナップショットは Go で計算して書き込み、DB は存在だけを検査している。Phase 2 で所有者とアプリケーション用のロールを分け、締めとスナップショットは照合を行う DB 関数からだけ確定する（[0007](docs/adr/0007-database-privileges.md)）。
+トリガーは表の所有者やスーパーユーザーなら無効化できる。そのため所有者とアプリケーション用のロールを分け、締めとスナップショットは照合を行う DB 関数からだけ確定する（[0007](docs/adr/0007-database-privileges.md)）。
 
 ```mermaid
 erDiagram

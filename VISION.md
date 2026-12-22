@@ -67,6 +67,6 @@
 
 | 利用者 | 目指す体験 |
 |---|---|
-| Developer | 公開イベント契約、YAML、セルフホスト構成で小さく始め、必要に応じてAPI・SDK・[独自検証](docs/extensions.md)を追加できる |
-| Accountant | 経理・税理士がSQLやTemporal UIを使わず、[月次の差異と会計判断](docs/accountant.md)を確認できる |
+| Developer | 公開イベント契約と YAML を使い、自社のアプリとDBに少ない部品で組み込める。必要に応じて自社環境のAPIサーバーや[独自検証](docs/extensions.md)を追加できる |
+| Accountant | 経理・税理士が自社の管理画面から、SQLやTemporal UIを使わずに[月次の差異と会計判断](docs/accountant.md)を確認できる |
 | Auditor | [原証憑、適用版、承認、訂正、照合結果](docs/audit.md)をたどり、集約後も個別の記録を検証できる |
