@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"github.com/6igtree/opensubledger/internal/closing"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
@@ -21,7 +22,12 @@ func TestCrashAfterCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	a := closing.Activities{URL: os.Getenv("OPENSUBLEDGER_DATABASE_URL")}
+	db, err := pgxpool.New(context.Background(), os.Getenv("OPENSUBLEDGER_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	a := closing.Activities{DB: db}
 	w := worker.New(c, closing.Queue, worker.Options{})
 	w.RegisterWorkflow(closing.MonthlyClose)
 	w.RegisterActivityWithOptions(a.Prepare, activity.RegisterOptions{Name: closing.ActivityName})

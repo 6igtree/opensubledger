@@ -30,7 +30,7 @@ OPENSUBLEDGER_TEST_URL='postgres://postgres:test@localhost:5432/postgres?sslmode
 docker stop osl-test
 ```
 
-To test recovery with Temporal, run `docker compose build app` and then `scripts/test-temporal.sh`.
+Tests of the public close API also need a Temporal server. With the [Temporal CLI](https://docs.temporal.io/cli), run `temporal server start-dev` and set `TEMPORAL_TEST_ADDRESS=localhost:7233`. To test recovery, run `docker compose build app` and then `scripts/test-temporal.sh`.
 
 ## Pull requests
 

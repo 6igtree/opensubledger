@@ -74,11 +74,11 @@ err := ledger.Transact(ctx, func(tx *opensubledger.Tx) error {
 })
 ```
 
-[見本のアプリ](examples/embed/main.go)では、配送の完了、入金、月次締めまでを PostgreSQL だけで実行できます。検証用の DB で試してください。
+[見本のアプリ](examples/embed/main.go)では、配送の完了、入金、月次締めまでを実行できます。PostgreSQL と [Temporal](https://temporal.io) が必要です。Temporal は承認待ちと再試行を受け持ちます。イベントの登録と仕訳は PostgreSQL だけで確定するので、Temporal が止まっていても受け付けられます。検証用の DB で試してください。
 
 ```sh
 cd examples/embed
-DATABASE_URL='postgres://postgres:test@localhost:5432/postgres?sslmode=disable' go run .
+DATABASE_URL='postgres://postgres:test@localhost:5432/postgres?sslmode=disable' TEMPORAL_ADDRESS=localhost:7233 go run .
 ```
 
 ## 全体を動かす

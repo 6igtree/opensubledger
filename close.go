@@ -3,9 +3,13 @@ package opensubledger
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/6igtree/opensubledger/internal/accounting"
+	"github.com/6igtree/opensubledger/internal/closing"
+	"go.temporal.io/sdk/client"
 )
 
 // CloseState is the state of a monthly close.
@@ -13,7 +17,7 @@ type CloseState string
 
 const (
 	ClosePending  CloseState = "PENDING"  // waits for an approver
-	CloseApproved CloseState = "APPROVED" // waits for ConfirmClose
+	CloseApproved CloseState = "APPROVED" // waits for the worker
 	CloseRejected CloseState = "REJECTED"
 	CloseStale    CloseState = "STALE"   // the book changed after approval
 	CloseExpired  CloseState = "EXPIRED" // no decision in seven days
@@ -63,26 +67,45 @@ func (l *Ledger) CheckClose(ctx context.Context, entity, book, month string) (Cl
 	return out, nil
 }
 
-// PrepareClose checks a month and stores a review for approval. The caller
-// chooses the ID, unique in the database; the same ID returns the same close.
-// A new ID for the same month replaces a close nobody decided on.
+// RequestClose starts closing a month and returns the ID of the close. While
+// a close of the month is running, it returns that one.
 //
-// If the month is already closed, the state is Closed and Digest is empty
-// unless this ID closed it. It fails with ErrCloseBlocked, ErrCloseOrder or
-// ErrMismatch.
-//
-// Steps are PrepareClose, [Approver.Decide], then ConfirmClose. They need no
-// Temporal. Do not mix them with the close command for the same month.
-func (l *Ledger) PrepareClose(ctx context.Context, id, entity, book, month string) (Close, error) {
-	closed, err := (accounting.Request{Entity: entity, Book: book, Month: month, RunID: id}).Prepare(ctx, l.db)
-	if err != nil {
-		return Close{}, closeError(err)
+// The month is checked first: it fails with ErrCloseBlocked, ErrCloseOrder,
+// also for a month that is already closed, or ErrMismatch. The worker then
+// checks again and stores the review, usually within seconds. Until then
+// [Ledger.Close] returns ErrNotFound. After [Approver.Decide] the worker
+// checks the book once more and closes the month if nothing changed.
+func (l *Ledger) RequestClose(ctx context.Context, entity, book, month string) (id string, err error) {
+	c, err := accounting.CheckClose(ctx, l.db, entity, book, month)
+	switch {
+	case err != nil:
+		return "", notFound(err)
+	case !c.InOrder:
+		return "", ErrCloseOrder
+	case len(c.Blockers) > 0:
+		return "", ErrCloseBlocked
+	case !c.Reconciled:
+		return "", ErrMismatch
 	}
-	c, err := loadClose(ctx, l.db, id)
-	if closed && err == ErrNotFound {
-		return Close{ID: id, Entity: entity, Book: book, Month: month, State: Closed}, nil
+	for {
+		run, err := closing.Start(ctx, l.temporal, closing.Period{Entity: entity, Book: book, Month: month})
+		if err != nil {
+			return "", fmt.Errorf("start the close: %w", err)
+		}
+		current, err := loadClose(ctx, l.db, run.GetRunID())
+		if errors.Is(err, ErrNotFound) || err == nil && (current.State == ClosePending || current.State == CloseApproved) {
+			return run.GetRunID(), nil
+		}
+		if err != nil {
+			return "", err
+		}
+		// The database already has the result of this run, but its workflow
+		// is still ending. Wait for that, then start the new close.
+		_ = run.Get(ctx, nil)
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 	}
-	return c, err
 }
 
 // Close returns a close by ID, or [ErrNotFound].
@@ -90,23 +113,15 @@ func (l *Ledger) Close(ctx context.Context, id string) (Close, error) {
 	return loadClose(ctx, l.db, id)
 }
 
-// ConfirmClose finishes a decided close. It checks the book again and closes
-// the month only if nothing changed since the review; otherwise the state is
-// CloseStale and a new close is needed. Without a decision it stays
-// ClosePending. Calling it again returns the same result.
-func (l *Ledger) ConfirmClose(ctx context.Context, id string) (Close, error) {
-	if _, err := accounting.Confirm(ctx, l.db, id); err != nil {
-		return Close{}, closeError(err)
-	}
-	return loadClose(ctx, l.db, id)
-}
-
 // Approver decides on closes. Its connections need the role osl_approver,
 // which connections of a Ledger must not have.
-type Approver struct{ db DB }
+type Approver struct {
+	db       DB
+	temporal client.Client
+}
 
 // NewApprover returns an Approver on connections with the role osl_approver.
-func NewApprover(db DB) *Approver { return &Approver{db} }
+func NewApprover(db DB, c client.Client) *Approver { return &Approver{db, c} }
 
 // Close returns a close to review, or [ErrNotFound].
 func (a *Approver) Close(ctx context.Context, id string) (Close, error) {
@@ -116,9 +131,22 @@ func (a *Approver) Close(ctx context.Context, id string) (Close, error) {
 // Decide approves or rejects the close with the digest the reviewer saw. The
 // application authenticates the reviewer and passes their ID. Repeating a
 // decision is allowed; changing it returns [ErrDecided].
+//
+// The decision is stored in the database. The worker is told to act on it at
+// once; if Temporal cannot be reached, it finds the decision by itself within
+// 15 minutes. The result then shows in the State of the close.
 func (a *Approver) Decide(ctx context.Context, id, digest, reviewer string, approve bool) error {
-	_, err := accounting.Decide(ctx, a.db, id, digest, reviewer, approve)
-	return closeError(err)
+	v, err := accounting.LoadReview(ctx, a.db, id)
+	if err != nil {
+		return notFound(err)
+	}
+	if _, err := accounting.Decide(ctx, a.db, id, digest, reviewer, approve); err != nil {
+		return notFound(err)
+	}
+	p := closing.Period{Entity: v.Request.Entity, Book: v.Request.Book, Month: v.Request.Month}
+	// Not an error for the caller: the stored decision does not depend on it.
+	_ = a.temporal.SignalWorkflow(ctx, p.ID(), id, closing.Signal, nil)
+	return nil
 }
 
 func loadClose(ctx context.Context, db DB, id string) (Close, error) {

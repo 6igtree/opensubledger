@@ -2,7 +2,6 @@ package opensubledger
 
 import (
 	"errors"
-	"fmt"
 
 	"github.com/6igtree/opensubledger/internal/accounting"
 	"github.com/jackc/pgx/v5"
@@ -53,13 +52,4 @@ func notFound(err error) error {
 		return ErrNotFound
 	}
 	return err
-}
-
-func closeError(err error) error {
-	for _, blocked := range []error{accounting.ErrUnresolved, accounting.ErrDueDeferral, accounting.ErrPendingReinstatement, accounting.ErrQuarantine} {
-		if errors.Is(err, blocked) {
-			return fmt.Errorf("%w: %w", ErrCloseBlocked, err)
-		}
-	}
-	return notFound(err)
 }

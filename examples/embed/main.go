@@ -1,11 +1,12 @@
 // Command embed is a small delivery application with its accounting in the
 // same database. It completes a delivery, receives a payment and closes the
-// month, using PostgreSQL only.
+// month. It runs the ledger's Temporal worker in the same process.
 package main
 
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -15,6 +16,7 @@ import (
 	"github.com/6igtree/opensubledger"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.temporal.io/sdk/client"
 )
 
 //go:embed policy.yaml
@@ -70,18 +72,39 @@ func (a app) receivePayment(ctx context.Context, paymentID, delivery, customer, 
 // closeMonth runs the whole close. A real application shows the review to a
 // person it has signed in, and calls Decide when they approve.
 func (a app) closeMonth(ctx context.Context, month string) (opensubledger.CloseState, error) {
-	c, err := a.ledger.PrepareClose(ctx, "close-"+month, "acme", "primary", month)
-	if err != nil || c.State != opensubledger.ClosePending {
-		return c.State, err
+	id, err := a.ledger.RequestClose(ctx, "acme", "primary", month)
+	if err != nil {
+		return "", err
 	}
-	if err := a.approver.Decide(ctx, c.ID, c.Digest, "accountant-1", true); err != nil {
-		return c.State, err
+	c, err := a.waitWhile(ctx, id, "")
+	if err != nil {
+		return "", err
 	}
-	c, err = a.ledger.ConfirmClose(ctx, c.ID)
+	if err := a.approver.Decide(ctx, id, c.Digest, "accountant-1", true); err != nil {
+		return "", err
+	}
+	c, err = a.waitWhile(ctx, id, opensubledger.CloseApproved)
 	return c.State, err
 }
 
-func run(ctx context.Context, url string, w io.Writer) error {
+// waitWhile polls until the close exists and has left a state.
+func (a app) waitWhile(ctx context.Context, id string, state opensubledger.CloseState) (opensubledger.Close, error) {
+	for {
+		c, err := a.ledger.Close(ctx, id)
+		if err == nil && c.State != state || err != nil && !errors.Is(err, opensubledger.ErrNotFound) {
+			return c, err
+		}
+		select {
+		case <-ctx.Done():
+			return c, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func run(ctx context.Context, url, temporalAddress string, w io.Writer) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
 	// The example uses one administrator login and switches roles. In
 	// production give each pool its own login, without administrator rights.
 	admin, err := pgx.Connect(ctx, url)
@@ -123,7 +146,21 @@ GRANT SELECT, UPDATE ON deliveries TO osl_app`); err != nil {
 		return err
 	}
 	defer approverPool.Close()
-	a := app{opensubledger.New(appPool), opensubledger.NewApprover(approverPool)}
+	tc, err := client.Dial(client.Options{HostPort: temporalAddress})
+	if err != nil {
+		return err
+	}
+	defer tc.Close()
+	workerCtx, stopWorker := context.WithCancel(ctx)
+	stopped := make(chan error, 1)
+	go func() { stopped <- opensubledger.RunWorker(workerCtx, tc, appPool) }()
+	defer func() {
+		stopWorker()
+		if err := <-stopped; err != nil {
+			log.Print("worker: ", err)
+		}
+	}()
+	a := app{opensubledger.New(appPool, tc), opensubledger.NewApprover(approverPool, tc)}
 
 	if err := a.ledger.RegisterPolicy(ctx, policy); err != nil {
 		return err
@@ -159,7 +196,7 @@ func main() {
 	if url == "" {
 		log.Fatal("set DATABASE_URL to an administrator login of a disposable PostgreSQL database")
 	}
-	if err := run(context.Background(), url, os.Stdout); err != nil {
+	if err := run(context.Background(), url, os.Getenv("TEMPORAL_ADDRESS"), os.Stdout); err != nil {
 		log.Fatal(err)
 	}
 }

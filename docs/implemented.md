@@ -55,4 +55,4 @@
 ## 組み込みの基盤
 
 - [組み込む側のトランザクションでの登録](adr/0009-caller-transaction.md)。業務データの更新、原本、判断、仕訳を同時に確定する。
-- [公開 Go パッケージ](adr/0010-public-package.md)。方針とイベントの登録、照会、Temporal を使わない月次締め。[見本のアプリ](../examples/embed/main.go)を別モジュールとして動かして検証する。
+- [公開 Go パッケージ](adr/0010-public-package.md)。方針とイベントの登録、照会、月次締めの申請と承認、アプリ内での Worker の実行。[見本のアプリ](../examples/embed/main.go)を別モジュールとして動かして検証する。

@@ -2,7 +2,7 @@
 
 This is a translation of [ROADMAP.md](../../ROADMAP.md). The Japanese version is authoritative.
 
-OpenSubledger is open source software that you embed in your own system. It is not offered as a hosted service. The features that protect accounting integrity are [implemented (日本語)](../implemented.md), so the next goal is to make embedding simple, with few moving parts. The order below is not a promise of dates.
+OpenSubledger is open source software that you embed in your own system. It is not offered as a hosted service. The features that protect accounting integrity are [implemented (日本語)](../implemented.md), so the next goal is to make embedding simple. It needs PostgreSQL and Temporal. The order below is not a promise of dates.
 
 | Version | What you can do |
 |---|---|
@@ -22,10 +22,10 @@ OpenSubledger is open source software that you embed in your own system. It is n
 ## v0.2: embed it in your Go application
 
 - [ ] **Share an existing PostgreSQL database.** ([#23](https://github.com/6igtree/opensubledger/issues/23)) Test and document a dedicated schema, the privileges needed, role name collisions and connection pool settings.
-- [ ] **Make Temporal optional.** ([#24](https://github.com/6igtree/opensubledger/issues/24)) The Go package already closes months without it. Dependency retries, backfills and expired closes must also run without it, through a scheduled command or function. Both paths must finalize through the same database functions and give the same results for approvals, deadlines and retries.
+- [ ] **Share an existing Temporal cluster.** ([#24](https://github.com/6igtree/opensubledger/issues/24)) Temporal is a required component. Test and document using the cluster you already run: telling several ledger databases apart in one namespace, permissions, worker upgrades and what an outage affects.
 - [ ] **Embedding examples.** Connect a delivery management application and compare the results in parallel ([#25](https://github.com/6igtree/opensubledger/issues/25)). Then run a marketplace through receipts, payouts, returns after payout and offsetting ([#26](https://github.com/6igtree/opensubledger/issues/26)). Put examples anyone can run in `examples/`, with no industry-specific branches in the core. Tidy up the separate logistics prototype ([#9](https://github.com/6igtree/opensubledger/issues/9)).
 
-Done when a small Go application with PostgreSQL as its only other component can go from a business update to a monthly close.
+Done when a Go application can go from a business update to a monthly close on its existing PostgreSQL and Temporal.
 
 ## v0.3: use it from other languages and keep up with updates
 
@@ -69,5 +69,6 @@ Running payments, pricing and tax calculation stay outside the project.
 
 - Versioned policies, rules and evaluators, reproducible decisions, immutable records, correction history and audit trails are required in every version.
 - No way of embedding weakens the invariants. The library, API and CLI go through the same core and database checks.
+- PostgreSQL holds the records. Temporal handles waiting, approvals and retries. Events are registered and posted even while Temporal is down.
 - The core has no industry-specific branches. Accounting decisions stay in Go and invariants stay in the database.
 - Versions up to v0.3 do not keep backward compatibility. Until v1.0, breaking changes are listed in the changelog.

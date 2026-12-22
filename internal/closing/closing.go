@@ -28,7 +28,8 @@ const Signal = "close-decision"
 // lost. 15 minutes keep a 7-day run well below Temporal's history limits.
 const Poll = 15 * time.Minute
 
-type Activities struct{ URL string }
+// Activities runs on connections with the role osl_app.
+type Activities struct{ DB accounting.DB }
 
 type Preparation struct {
 	accounting.Request
@@ -88,13 +89,7 @@ func MonthlyClose(ctx workflow.Context, p Period) error {
 }
 
 // Keep connection details and ledger data out of workflow history.
-func (a Activities) withDB(ctx context.Context, fn func(*pgx.Conn) error) error {
-	c, err := pgx.Connect(ctx, a.URL)
-	if err != nil {
-		return errors.New("accounting database unavailable")
-	}
-	defer c.Close(ctx)
-	err = fn(c)
+func activityError(err error) error {
 	switch {
 	case errors.Is(err, accounting.ErrDueDeferral):
 		return temporal.NewNonRetryableApplicationError(err.Error(), "DueDeferral", nil)
@@ -112,18 +107,12 @@ func (a Activities) withDB(ctx context.Context, fn func(*pgx.Conn) error) error 
 	return nil
 }
 func (a Activities) Prepare(ctx context.Context, r Preparation) (bool, error) {
-	var closed bool
-	err := a.withDB(ctx, func(c *pgx.Conn) error { var err error; closed, err = r.PrepareUntil(ctx, c, r.Deadline); return err })
-	return closed, err
+	closed, err := r.PrepareUntil(ctx, a.DB, r.Deadline)
+	return closed, activityError(err)
 }
 
 // Confirm closes the month if the run was approved; PENDING otherwise.
 func (a Activities) Confirm(ctx context.Context, runID string) (string, error) {
-	var result string
-	err := a.withDB(ctx, func(c *pgx.Conn) error {
-		var err error
-		result, err = accounting.Confirm(ctx, c, runID)
-		return err
-	})
-	return result, err
+	result, err := accounting.Confirm(ctx, a.DB, runID)
+	return result, activityError(err)
 }

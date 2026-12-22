@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"reflect"
@@ -16,6 +17,10 @@ import (
 	"github.com/6igtree/opensubledger"
 	"github.com/6igtree/opensubledger/spec"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"go.temporal.io/sdk/client"
+	sdklog "go.temporal.io/sdk/log"
+	"go.temporal.io/sdk/testsuite"
 )
 
 func must(t *testing.T, err error) {
@@ -82,7 +87,7 @@ func count(t *testing.T, ctx context.Context, c *pgx.Conn, table string) (n int)
 
 func TestTransact(t *testing.T) {
 	ctx, app, _, _ := open(t)
-	l := opensubledger.New(app)
+	l := opensubledger.New(app, nil)
 	must(t, l.RegisterPolicy(ctx, policy(t)))
 	complete := func(e opensubledger.Event, after error) error {
 		return l.Transact(ctx, func(tx *opensubledger.Tx) error {
@@ -138,64 +143,111 @@ func TestTransact(t *testing.T) {
 	if check.Ready || len(check.Blockers) == 0 {
 		t.Fatalf("%+v", check)
 	}
-	if _, err = l.PrepareClose(ctx, "c1", "demo", "primary", "2026-12"); !errors.Is(err, opensubledger.ErrCloseBlocked) {
+	if _, err = l.RequestClose(ctx, "demo", "primary", "2026-12"); !errors.Is(err, opensubledger.ErrCloseBlocked) {
 		t.Fatal(err)
 	}
 }
 
-func TestCloseWithoutTemporal(t *testing.T) {
-	ctx, app, approverConn, _ := open(t)
-	l, a := opensubledger.New(app), opensubledger.NewApprover(approverConn)
-	must(t, l.RegisterPolicy(ctx, policy(t)))
-	_, err := l.Submit(ctx, delivery("d1"))
-	must(t, err)
-	prepare := func(id string) opensubledger.Close {
-		t.Helper()
-		c, err := l.PrepareClose(ctx, id, "demo", "primary", "2026-12")
-		must(t, err)
-		return c
+// temporalAddress returns a Temporal server for tests: the one in
+// TEMPORAL_TEST_ADDRESS, or on CI a development server it downloads.
+func temporalAddress(t *testing.T) string {
+	t.Helper()
+	if a := os.Getenv("TEMPORAL_TEST_ADDRESS"); a != "" {
+		return a
 	}
-	state := func(c opensubledger.Close, err error, want opensubledger.CloseState) {
+	if os.Getenv("CI") == "" {
+		t.Skip("set TEMPORAL_TEST_ADDRESS")
+	}
+	s, err := testsuite.StartDevServer(context.Background(), testsuite.DevServerOptions{LogLevel: "error"})
+	must(t, err)
+	t.Cleanup(func() { s.Stop() })
+	return s.FrontendHostPort()
+}
+
+func TestClose(t *testing.T) {
+	ctx, app, approverConn, _ := open(t)
+	c, err := client.Dial(client.Options{HostPort: temporalAddress(t), Logger: sdklog.NewStructuredLogger(slog.New(slog.DiscardHandler))})
+	must(t, err)
+	defer c.Close()
+	l, a := opensubledger.New(app, c), opensubledger.NewApprover(approverConn, c)
+	must(t, l.RegisterPolicy(ctx, policy(t)))
+	_, err = l.Submit(ctx, delivery("d1"))
+	must(t, err)
+
+	// The worker has its own pool, as a separate process would.
+	var schema string
+	must(t, app.QueryRow(ctx, "SELECT current_schema()").Scan(&schema))
+	config, err := pgxpool.ParseConfig(os.Getenv("OPENSUBLEDGER_TEST_URL"))
+	must(t, err)
+	config.ConnConfig.RuntimeParams["search_path"], config.ConnConfig.RuntimeParams["role"] = schema, "osl_app"
+	pool, err := pgxpool.NewWithConfig(ctx, config)
+	must(t, err)
+	defer pool.Close()
+	workerCtx, stop := context.WithCancel(ctx)
+	stopped := make(chan error, 1)
+	go func() { stopped <- opensubledger.RunWorker(workerCtx, c, pool) }()
+	defer func() {
+		stop()
+		must(t, <-stopped)
+	}()
+
+	request := func() string {
 		t.Helper()
+		id, err := l.RequestClose(ctx, "demo", "primary", "2026-12")
 		must(t, err)
-		if c.State != want {
-			t.Fatalf("got %s, want %s", c.State, want)
+		return id
+	}
+	await := func(id string, want opensubledger.CloseState) opensubledger.Close {
+		t.Helper()
+		for {
+			c, err := l.Close(ctx, id)
+			if err == nil && c.State == want {
+				return c
+			}
+			if err != nil && !errors.Is(err, opensubledger.ErrNotFound) {
+				t.Fatalf("waiting for %s: %+v %v", want, c, err)
+			}
+			time.Sleep(50 * time.Millisecond)
 		}
 	}
-	first := prepare("c1")
-	state(first, nil, opensubledger.ClosePending)
+	id := request()
+	first := await(id, opensubledger.ClosePending)
 	if first.Debit != "35000" || first.Digest == "" || first.ExpiresAt.IsZero() {
 		t.Fatalf("%+v", first)
 	}
-	c, err := l.ConfirmClose(ctx, "c1")
-	state(c, err, opensubledger.ClosePending)
-	if err := a.Decide(ctx, "c1", "other", "r1", true); !errors.Is(err, opensubledger.ErrReviewChanged) {
+	if again := request(); again != id {
+		t.Fatal("a second request started another close")
+	}
+	if err := a.Decide(ctx, id, "other", "r1", true); !errors.Is(err, opensubledger.ErrReviewChanged) {
 		t.Fatal(err)
 	}
-	if err := opensubledger.NewApprover(app).Decide(ctx, "c1", first.Digest, "r1", true); err == nil {
+	if err := a.Decide(ctx, "none", first.Digest, "r1", true); !errors.Is(err, opensubledger.ErrNotFound) {
+		t.Fatal(err)
+	}
+	if err := opensubledger.NewApprover(app, c).Decide(ctx, id, first.Digest, "r1", true); err == nil {
 		t.Fatal("the application role approved a close")
 	}
-	must(t, a.Decide(ctx, "c1", first.Digest, "r1", true))
-	if err := a.Decide(ctx, "c1", first.Digest, "r1", false); !errors.Is(err, opensubledger.ErrDecided) {
-		t.Fatal(err)
-	}
-	c, err = a.Close(ctx, "c1")
-	state(c, err, opensubledger.CloseApproved)
 
-	// Something changed after the approval.
+	// Something is registered between the review and the approval.
 	_, err = l.Submit(ctx, delivery("d2"))
 	must(t, err)
-	c, err = l.ConfirmClose(ctx, "c1")
-	state(c, err, opensubledger.CloseStale)
-	must(t, a.Decide(ctx, "c2", prepare("c2").Digest, "r1", false))
-	c, err = l.ConfirmClose(ctx, "c2")
-	state(c, err, opensubledger.CloseRejected)
-	must(t, a.Decide(ctx, "c3", prepare("c3").Digest, "r1", true))
-	for range 2 {
-		c, err = l.ConfirmClose(ctx, "c3")
-		state(c, err, opensubledger.Closed)
+	must(t, a.Decide(ctx, id, first.Digest, "r1", true))
+	await(id, opensubledger.CloseStale)
+	if err := a.Decide(ctx, id, first.Digest, "r1", false); !errors.Is(err, opensubledger.ErrDecided) {
+		t.Fatal(err)
 	}
-	state(prepare("c4"), nil, opensubledger.Closed)
+
+	id = request()
+	must(t, a.Decide(ctx, id, await(id, opensubledger.ClosePending).Digest, "r1", false))
+	await(id, opensubledger.CloseRejected)
+	id = request()
+	must(t, a.Decide(ctx, id, await(id, opensubledger.ClosePending).Digest, "r1", true))
+	if done := await(id, opensubledger.Closed); done.Reviewer != "r1" || done.DecidedAt == nil {
+		t.Fatalf("%+v", done)
+	}
+	if _, err := l.RequestClose(ctx, "demo", "primary", "2026-12"); !errors.Is(err, opensubledger.ErrCloseOrder) {
+		t.Fatal(err)
+	}
 	b, err := l.Balances(ctx, "demo", "primary", "2026-12")
 	must(t, err)
 	if !b.Closed {
@@ -213,10 +265,10 @@ func TestCloseWithoutTemporal(t *testing.T) {
 	if late[0].Completed() || late[0].Books[0].Status != opensubledger.Held || late[0].Books[0].Reason != "CLOSED_PERIOD" {
 		t.Fatalf("%+v", late)
 	}
-	open, err := l.Unresolved(ctx, "demo", "primary", "2027-01")
+	unresolved, err := l.Unresolved(ctx, "demo", "primary", "2027-01")
 	must(t, err)
-	if len(open) != 1 || open[0].ID != "d3" {
-		t.Fatalf("%+v", open)
+	if len(unresolved) != 1 || unresolved[0].ID != "d3" {
+		t.Fatalf("%+v", unresolved)
 	}
 	trace, err := l.Transaction(ctx, "demo", "primary", "order:d2")
 	must(t, err)
@@ -227,7 +279,7 @@ func TestCloseWithoutTemporal(t *testing.T) {
 
 func TestErrors(t *testing.T) {
 	ctx, app, _, _ := open(t)
-	l := opensubledger.New(app)
+	l := opensubledger.New(app, nil)
 	must(t, l.RegisterPolicy(ctx, policy(t)))
 	bad, stranger, unhandled := delivery("d1"), delivery("d1"), delivery("d1")
 	bad.Amounts["fare"] = opensubledger.Amount{Value: "1e4"}
@@ -249,9 +301,8 @@ func TestErrors(t *testing.T) {
 		"event":          {func() error { _, err := l.Event(ctx, "demo", "dispatch", "none"); return err }(), opensubledger.ErrNotFound},
 		"book":           {func() error { _, err := l.Balances(ctx, "demo", "none", "2026-12"); return err }(), opensubledger.ErrNotFound},
 		"check book":     {func() error { _, err := l.CheckClose(ctx, "demo", "none", "2026-12"); return err }(), opensubledger.ErrNotFound},
-		"close book":     {func() error { _, err := l.PrepareClose(ctx, "c", "demo", "none", "2026-12"); return err }(), opensubledger.ErrNotFound},
+		"close book":     {func() error { _, err := l.RequestClose(ctx, "demo", "none", "2026-12"); return err }(), opensubledger.ErrNotFound},
 		"close":          {func() error { _, err := l.Close(ctx, "none"); return err }(), opensubledger.ErrNotFound},
-		"confirm":        {func() error { _, err := l.ConfirmClose(ctx, "none"); return err }(), opensubledger.ErrNotFound},
 	} {
 		if !errors.Is(tc.err, tc.want) {
 			t.Errorf("%s: got %v, want %v", name, tc.err, tc.want)
@@ -323,7 +374,11 @@ func TestEventMatchesSchema(t *testing.T) {
 // The example is a module of its own, so it proves that the package can be
 // imported from outside. go test ./... does not visit it.
 func TestExampleModule(t *testing.T) {
-	cmd := exec.Command("go", "test", "-count=1", "./...")
+	cmd := exec.Command("go", "vet", "./...")
+	if os.Getenv("OPENSUBLEDGER_TEST_URL") != "" {
+		cmd = exec.Command("go", "test", "-count=1", "./...")
+		cmd.Env = append(os.Environ(), "TEMPORAL_TEST_ADDRESS="+temporalAddress(t))
+	}
 	cmd.Dir = "examples/embed"
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, out)

@@ -80,11 +80,11 @@ err := ledger.Transact(ctx, func(tx *opensubledger.Tx) error {
 })
 ```
 
-The [example application](examples/embed/main.go) completes a delivery, receives a payment and closes the month with PostgreSQL only. Run it against a disposable database:
+The [example application](examples/embed/main.go) completes a delivery, receives a payment and closes the month. You need PostgreSQL and [Temporal](https://temporal.io), which carries on approvals and retries. Events are posted directly in PostgreSQL, so registering them does not depend on Temporal being up. Run it against a disposable database:
 
 ```sh
 cd examples/embed
-DATABASE_URL='postgres://postgres:test@localhost:5432/postgres?sslmode=disable' go run .
+DATABASE_URL='postgres://postgres:test@localhost:5432/postgres?sslmode=disable' TEMPORAL_ADDRESS=localhost:7233 go run .
 ```
 
 ## Run the full stack
@@ -105,7 +105,7 @@ The [guide](docs/en/guide.md) continues with the monthly close, partial payments
 
 Go evaluates policies and writes journals in PostgreSQL transactions. PostgreSQL holds every accounting record. Temporal only coordinates waiting, approvals and retries.
 
-What comes next: tested setup in an existing database, running everything without Temporal, and larger embedding examples. See the [roadmap](docs/en/roadmap.md) and [architecture (日本語)](ARCHITECTURE.md).
+What comes next: tested setup in an existing database and Temporal cluster, and larger embedding examples. See the [roadmap](docs/en/roadmap.md) and [architecture (日本語)](ARCHITECTURE.md).
 
 ## Contributing
 

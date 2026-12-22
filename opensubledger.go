@@ -16,6 +16,13 @@
 //		return err
 //	})
 //
+// # Temporal
+//
+// Temporal carries on work that waits: a close until it is approved, and an
+// event until the one it refers to arrives. Run [RunWorker] in the application
+// or in its own process. Events are posted directly in PostgreSQL, so
+// registering them does not depend on Temporal being up.
+//
 // # Database
 //
 // The package works on connections of github.com/jackc/pgx/v5. Set the search
@@ -24,10 +31,8 @@
 // it changes in the same transaction. Approvals need a separate login with
 // the role osl_approver, see [NewApprover].
 //
-// Events that wait for an earlier one, and backfills, are processed by the
-// worker of this repository. Retrying failed events, resolving held ones and
-// other corrections are done with the opensubledger command. All of them
-// share the database with this package.
+// Retrying failed events, resolving held ones and other corrections are done
+// with the opensubledger command on the same database.
 //
 // # Compatibility
 //
@@ -44,6 +49,7 @@ import (
 
 	"github.com/6igtree/opensubledger/internal/accounting"
 	"github.com/jackc/pgx/v5"
+	"go.temporal.io/sdk/client"
 )
 
 // DB is a *pgxpool.Pool or a *pgx.Conn. A Ledger is safe for concurrent use
@@ -59,10 +65,15 @@ type DB interface {
 func Init(ctx context.Context, admin DB) error { return accounting.Init(ctx, admin) }
 
 // Ledger records events and reads books.
-type Ledger struct{ db DB }
+type Ledger struct {
+	db       DB
+	temporal client.Client
+}
 
-// New returns a Ledger on connections with the role osl_app.
-func New(db DB) *Ledger { return &Ledger{db} }
+// New returns a Ledger on connections with the role osl_app. The Temporal
+// client is used by RequestClose only. Create it with client.NewLazyClient if
+// the application must start while Temporal is down.
+func New(db DB, c client.Client) *Ledger { return &Ledger{db, c} }
 
 // RegisterPolicy registers one version of a book's policy from YAML. The
 // first version creates the entity and book. Registering the same version

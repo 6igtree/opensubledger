@@ -9,11 +9,12 @@ import (
 
 func TestRun(t *testing.T) {
 	url := os.Getenv("OPENSUBLEDGER_TEST_URL")
-	if url == "" {
-		t.Skip("set OPENSUBLEDGER_TEST_URL")
+	address := os.Getenv("TEMPORAL_TEST_ADDRESS")
+	if url == "" || address == "" {
+		t.Skip("set OPENSUBLEDGER_TEST_URL and TEMPORAL_TEST_ADDRESS")
 	}
 	var out strings.Builder
-	if err := run(context.Background(), url, &out); err != nil {
+	if err := run(context.Background(), url, address, &out); err != nil {
 		t.Fatal(err)
 	}
 	want := `ap        -15000

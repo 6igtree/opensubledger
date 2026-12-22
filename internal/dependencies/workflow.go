@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/6igtree/opensubledger/internal/accounting"
-	"github.com/jackc/pgx/v5"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
@@ -48,16 +47,12 @@ func Sweep(ctx workflow.Context) error {
 	return workflow.NewContinueAsNewError(ctx, Sweep)
 }
 
-type Activities struct{ URL string }
+// Activities runs on connections with the role osl_app.
+type Activities struct{ DB accounting.DB }
 
 func (a Activities) Resume(ctx context.Context) (int, error) {
-	db, err := pgx.Connect(ctx, a.URL)
-	if err != nil {
-		return 0, errors.New("dependency database connection failed")
-	}
-	defer db.Close(context.Background())
-	recovered, closeErr := accounting.RecoverExpiredCloses(ctx, db)
-	n, err := accounting.ResumeDependencies(ctx, db)
+	recovered, closeErr := accounting.RecoverExpiredCloses(ctx, a.DB)
+	n, err := accounting.ResumeDependencies(ctx, a.DB)
 	if err != nil || closeErr != nil {
 		return 0, errors.New("dependency database operation failed")
 	}

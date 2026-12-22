@@ -1,6 +1,6 @@
 # ロードマップ
 
-OpenSubledger は、自社のシステムに組み込んで使う OSS である。ホスティングサービスとしては提供しない。会計の不変条件を守る機能は[実装済み](docs/implemented.md)なので、次は少ない部品で組み込めることを優先する。
+OpenSubledger は、自社のシステムに組み込んで使う OSS である。ホスティングサービスとしては提供しない。会計の不変条件を守る機能は[実装済み](docs/implemented.md)なので、次は自社のシステムへ組み込みやすくすることを優先する。必要な基盤は PostgreSQL と Temporal とする。
 
 順序を示すもので、リリース日の約束ではない。完了した項目は[実装済みの機能](docs/implemented.md)へ移す。[English](docs/en/roadmap.md)
 
@@ -22,10 +22,10 @@ OpenSubledger は、自社のシステムに組み込んで使う OSS である�
 ## v0.2 — 自社の Go アプリに組み込める
 
 - [ ] **既存の PostgreSQL への同居（[#23](https://github.com/6igtree/opensubledger/issues/23)）。** 専用スキーマへの導入、必要な権限、ロール名の衝突、接続プールの設定を検証し、手順にする。
-- [ ] **Temporal の任意化（[#24](https://github.com/6igtree/opensubledger/issues/24)）。** 月次締めは[公開パッケージ](docs/adr/0010-public-package.md)から Temporal なしで実行できる。依存待ちの再処理、過去イベントの取込、期限切れの申請の処理も、Temporal なしで実行できるようにする。定期実行のコマンドと関数を用意し、どちらの経路でも同じ DB 関数で確定する。承認、期限、再試行の結果が同じになることを検証する。
+- [ ] **既存の Temporal への同居（[#24](https://github.com/6igtree/opensubledger/issues/24)）。** Temporal は必須の構成要素とし、組み込む側がすでに運用しているクラスターを使えるようにする。1つの名前空間に複数の会計DBを置く場合の識別、権限、Worker の版の更新、停止時の影響を検証し、手順にする。
 - [ ] **組み込み例。** 配送管理アプリと接続して並行検算する（[#25](https://github.com/6igtree/opensubledger/issues/25)）。続けて代理回収型マーケットプレイスを、入金、支払、振込後の返品、次回精算での相殺まで通す（[#26](https://github.com/6igtree/opensubledger/issues/26)）。外部の人が動かせる例を `examples/` に置き、会計コアに業種固有の分岐を加えない。独立した配送の試作は整理する（[#9](https://github.com/6igtree/opensubledger/issues/9)）。
 
-完了の条件: 会計コア以外の部品を PostgreSQL だけに抑えた小さな Go アプリで、業務データの更新から月次締めまでを実行できる。
+完了の条件: 既存の PostgreSQL と Temporal を使う Go アプリで、業務データの更新から月次締めまでを実行できる。
 
 ## v0.3 — Go 以外からも使え、更新に追従できる
 
@@ -73,6 +73,7 @@ OpenSubledger は、自社のシステムに組み込んで使う OSS である�
 
 - 会計方針・ルール・評価器の版、過去の判断の再現性、確定済み記録の不変性、訂正履歴、監査証跡は、どの版でも必須とする。
 - 組み込み方によって不変条件を弱めない。ライブラリ、API、CLI は同じ会計コアと同じ DB の検査を通る。
+- PostgreSQL を記録の正本とし、Temporal は待機、承認、再試行を受け持つ。イベントの登録と仕訳は Temporal の停止中も受け付ける。
 - 業種固有の分岐をコアに加えない。会計判断は Go、不変条件は DB に置く。
 - v0.3 までは後方互換性を維持せず、互換レイヤーを作らない。v1.0 までは、互換性のない変更を CHANGELOG に記す。
 

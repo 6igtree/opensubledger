@@ -6,7 +6,7 @@ Keep your chart of accounts and rules in any directory you like. The [sample pol
 
 ## Setup
 
-`rules validate` and `preview` need only Go 1.26 or later. Everything else needs PostgreSQL, and the `close` command also needs Temporal. Docker Compose starts both. To call the ledger from your own Go code instead, start with the [example application](../../examples/embed/main.go), which closes a month without Temporal.
+`rules validate` and `preview` need only Go 1.26 or later. Everything else needs PostgreSQL, and the `close` command also needs Temporal. Docker Compose starts both. To call the ledger from your own Go code instead, start with the [example application](../../examples/embed/main.go).
 
 In the commands below, `docker compose run --rm core` can be replaced with `go run ./cmd/opensubledger` when these variables are set:
 
