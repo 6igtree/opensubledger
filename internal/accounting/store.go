@@ -705,7 +705,7 @@ func decide(ctx context.Context, tx pgx.Tx, bk string, p Policy, date string, e 
 	}
 	if len(e.References) > 0 {
 		var order *string
-		if err := tx.QueryRow(ctx, "SELECT osl_backfill_order($1,$2,$3,$4)", e.Entity, bk, e.Source, e.ID).Scan(&order); err != nil {
+		if err := tx.QueryRow(ctx, "SELECT osl_backfill_order($1,$2,$3,$4,$5::text::date)", e.Entity, bk, e.Source, e.ID, date).Scan(&order); err != nil {
 			return err
 		}
 		if order != nil {

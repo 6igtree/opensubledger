@@ -719,40 +719,42 @@ CREATE VIEW osl_allocation_keys AS
  AND EXISTS (SELECT FROM journal_entries j JOIN journal_lines l ON l.entry_id=j.id
              WHERE j.recognition_id=r.id AND l.item='open');
 
--- The ordering domain is a captured target's original event and purpose in
--- this book. Match the series rules of the effective policy, not event IDs.
-CREATE VIEW osl_backfill_series AS
- SELECT t.entity,t.book,t.source,t.event_id,t.accounting_date,e.occurred_at,e.received_at,
-  ref.ref_source,ref.ref_id,rule->>'purpose' AS purpose,
-  ref.relation='reverses' AND NOT e.payload ? 'amounts' AS derived
- FROM backfill_targets t JOIN accounting_events e USING(entity,source,event_id)
- JOIN event_references ref USING(entity,source,event_id)
- JOIN accounting_policies p ON (p.entity,p.book,p.version)=
-  (t.entity,t.book,osl_policy_in_force(t.entity,t.book,t.accounting_date))
+-- Match either a live or a captured event against a specific book version.
+-- Read the original references from the immutable fact, as osl_check_recognition
+-- does, so even a direct writer cannot bypass ordering by omitting index rows.
+CREATE VIEW osl_series_operations AS
+ SELECT e.entity,p.book,p.version,e.source,e.event_id,e.occurred_at,e.received_at,
+  ref->>'source' AS ref_source,ref->>'id' AS ref_id,rule->>'purpose' AS purpose,
+  ref->>'relation'='reverses' AND NOT e.payload ? 'amounts' AS derived
+ FROM accounting_events e JOIN accounting_policies p USING(entity)
+ CROSS JOIN jsonb_array_elements(e.payload->'references') ref
  CROSS JOIN jsonb_array_elements(p.definition->'rules') rule
- WHERE ref.ref_type='event' AND ref.relation IN ('corrects','reverses')
+ WHERE ref->>'type'='event' AND ref->>'relation' IN ('corrects','reverses')
  AND rule->'series'->>'op' IN ('adjust','reverse') AND rule->>'event'=e.event_type
  AND coalesce(e.payload->'attributes','{}') @> coalesce(rule->'conditions','{}');
 
--- Re-evaluate after locking, including retries. A failed or waiting predecessor
--- still matters until it posts or is explicitly dismissed. A derived reversal
--- cannot use reception order to decide which simultaneous changes it cancels.
-CREATE FUNCTION osl_backfill_order(ent text,bk text,src text,eid text) RETURNS text LANGUAGE plpgsql STABLE AS $$
+-- Only the predecessor must be a backfill target. Use the current attempt's
+-- accounting date, including an approved late posting date, on every path.
+CREATE FUNCTION osl_backfill_order(ent text,bk text,src text,eid text,posting_date date) RETURNS text LANGUAGE plpgsql STABLE AS $$
 BEGIN
- IF NOT EXISTS (SELECT FROM backfill_targets WHERE (entity,book,source,event_id)=(ent,bk,src,eid)) THEN
+ IF NOT EXISTS (SELECT FROM backfill_targets WHERE (entity,book)=(ent,bk))
+ OR NOT EXISTS (SELECT FROM accounting_events WHERE (entity,source,event_id)=(ent,src,eid) AND payload ? 'references') THEN
   RETURN NULL;
  END IF;
  RETURN (SELECT CASE
-  WHEN bool_or(a.derived AND (b.accounting_date,b.occurred_at)=(a.accounting_date,a.occurred_at))
+  WHEN bool_or(a.derived AND (t.accounting_date,b.occurred_at)=(posting_date,a.occurred_at))
    THEN 'BACKFILL_ORDER_AMBIGUOUS'
-  WHEN bool_or((b.accounting_date,b.occurred_at,b.derived,b.received_at,b.source COLLATE "C",b.event_id COLLATE "C")
-             < (a.accounting_date,a.occurred_at,a.derived,a.received_at,a.source COLLATE "C",a.event_id COLLATE "C")
+  WHEN bool_or((t.accounting_date,b.occurred_at,b.derived,b.received_at,b.source COLLATE "C",b.event_id COLLATE "C")
+             < (posting_date,a.occurred_at,a.derived,a.received_at,a.source COLLATE "C",a.event_id COLLATE "C")
     AND NOT EXISTS (SELECT FROM accounting_decisions d WHERE (d.entity,d.book,d.source,d.event_id)=
                     (b.entity,b.book,b.source,b.event_id)))
    THEN 'BACKFILL_PREDECESSOR_PENDING'
  END
- FROM osl_backfill_series a JOIN osl_backfill_series b USING(entity,book,ref_source,ref_id,purpose)
+ FROM osl_series_operations a JOIN osl_series_operations b USING(entity,book,ref_source,ref_id,purpose)
+ JOIN backfill_targets t ON (t.entity,t.book,t.source,t.event_id)=(b.entity,b.book,b.source,b.event_id)
  WHERE (a.entity,a.book,a.source,a.event_id)=(ent,bk,src,eid)
+ AND a.version=osl_policy_in_force(ent,bk,posting_date)
+ AND b.version=osl_policy_in_force(ent,bk,t.accounting_date)
  AND (a.source,a.event_id)<>(b.source,b.event_id)
  AND NOT EXISTS (SELECT FROM event_resolutions x WHERE (x.entity,x.book,x.source,x.event_id)=
   (b.entity,b.book,b.source,b.event_id) AND x.posting_date IS NULL));
@@ -773,7 +775,7 @@ CREATE VIEW osl_dependency_queue AS
     WHERE (r.entity,r.source,r.event_id)=(p.entity,p.source,p.event_id)
     AND r.relation IN ('corrects','reverses') AND r.ref_type='event'
     AND osl_origin_pending(p.entity,p.book,r.ref_source,r.ref_id,t.purpose))
-   AND osl_backfill_order(p.entity,p.book,p.source,p.event_id) IS DISTINCT FROM 'BACKFILL_PREDECESSOR_PENDING'
+   AND osl_backfill_order(p.entity,p.book,p.source,p.event_id,p.accounting_date) IS DISTINCT FROM 'BACKFILL_PREDECESSOR_PENDING'
    THEN 'READY' END AS action
  FROM event_processing p JOIN accounting_events e USING(entity,source,event_id)
  WHERE p.status='WAITING_DEPENDENCY'
@@ -893,7 +895,7 @@ BEGIN
  IF NEW.policy_version IS DISTINCT FROM osl_policy_in_force(NEW.entity,NEW.book,NEW.accounting_date) THEN
   RAISE EXCEPTION 'policy version % is not in force on %', NEW.policy_version, NEW.accounting_date;
  END IF;
- IF NEW.status='COMPLETED' AND osl_backfill_order(NEW.entity,NEW.book,NEW.source,NEW.event_id) IS NOT NULL THEN
+ IF NEW.status='COMPLETED' AND osl_backfill_order(NEW.entity,NEW.book,NEW.source,NEW.event_id,NEW.accounting_date) IS NOT NULL THEN
   RAISE EXCEPTION 'backfill series order not established';
  END IF;
  IF NEW.status='COMPLETED' AND NEW.accounting_date <= osl_closed_through(NEW.entity,NEW.book)

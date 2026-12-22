@@ -273,7 +273,7 @@ func TestBackfillSeriesOrder(t *testing.T) {
 				requireSuccess(t, err)
 				pending, err := Lookup(ctx, c, p.Entity, cancel.Source, cancel.ID)
 				requireSuccess(t, err)
-				if b := pending.Book(p.Book); b == nil || b.Status != StatusWaiting || b.Hold.Reason != "BACKFILL_PREDECESSOR_PENDING" {
+				if b := pending.Book(p.Book); b == nil || b.Status != StatusWaiting || b.Hold == nil || b.Hold.Reason != "BACKFILL_PREDECESSOR_PENDING" {
 					t.Fatal(b)
 				}
 				// Commit one predecessor, then continue the sweep on a new connection.
@@ -310,5 +310,94 @@ func TestBackfillSeriesOrder(t *testing.T) {
 				t.Fatalf("want %+v, got %+v", original, got)
 			}
 		})
+	}
+}
+
+// A live cancellation has no backfill target of its own. Only the new
+// book must wait for the already registered adjustment.
+func TestLiveReversalDuringBackfill(t *testing.T) {
+	ctx, c, c2 := testDB(t)
+	p, origin := seriesExample(t)
+	requireSuccess(t, Apply(ctx, c, p))
+	origin.OccurredAt = "2026-12-16T09:00:00+09:00"
+	adjustment := changeFee(origin, "z-adjust", "adjust", "20000")
+	adjustment.OccurredAt = "2026-12-16T10:00:00+09:00"
+	cancel := changeFee(origin, "a-cancel", "reverse", "0")
+	cancel.OccurredAt, cancel.Amounts = "2026-12-16T11:00:00+09:00", nil
+	for _, e := range []Event{origin, adjustment} {
+		s, err := post(ctx, c, e)
+		requireSuccess(t, err)
+		if only(t, s).Status != StatusCompleted {
+			t.Fatal(s)
+		}
+	}
+	originalBook := p.Book
+	p.Book = "copy"
+	requireSuccess(t, Apply(ctx, c, p))
+	request := func(e Event) {
+		t.Helper()
+		b := Backfill{p.Entity, p.Book, "load-" + e.ID, "2026-12-16", "2026-12-16", e.Type, 1}
+		s, err := b.Request(ctx, c)
+		if err != nil || s.Pending != 1 {
+			t.Fatal(s, err)
+		}
+	}
+	sweep := func(want int) {
+		t.Helper()
+		if n, err := ResumeDependencies(ctx, c2); err != nil || n != want {
+			t.Fatalf("sweep got %d, want %d: %v", n, want, err)
+		}
+	}
+	request(origin)
+	sweep(1)
+	request(adjustment)
+
+	// A different origin on the same day and purpose remains independent.
+	other := origin
+	other.ID, other.Coverage = "other", &Coverage{Items: []string{"project:other"}}
+	otherCancel := changeFee(other, "cancel-other", "reverse", "0")
+	otherCancel.OccurredAt, otherCancel.Amounts = cancel.OccurredAt, nil
+	for _, e := range []Event{other, otherCancel} {
+		sub, err := post(ctx, c, e)
+		requireSuccess(t, err)
+		if b := sub.Book(p.Book); b == nil || b.Status != StatusCompleted {
+			t.Fatal(b)
+		}
+	}
+
+	s, err := post(ctx, c, cancel)
+	requireSuccess(t, err)
+	if b := s.Book(originalBook); b == nil || b.Status != StatusCompleted || b.Decision == nil || len(b.Decision.Recognitions) != 1 || b.Decision.Recognitions[0].Effect != "-80000" {
+		t.Fatal(b)
+	}
+	waiting := func(b *BookResult) {
+		t.Helper()
+		if b == nil || b.Status != StatusWaiting || b.Hold == nil || b.Hold.Reason != "BACKFILL_PREDECESSOR_PENDING" || b.Decision != nil {
+			t.Fatalf("expected predecessor wait, got %+v", b)
+		}
+	}
+	waiting(s.Book(p.Book))
+	// A stale worker, direct SQL and manual retry all see the same predecessor.
+	changed, err := resumeDependency(ctx, c2, dependency{p.Entity, p.Book, cancel.Source, cancel.ID, 1})
+	if err != nil || changed {
+		t.Fatal(changed, err)
+	}
+	_, err = c.Exec(ctx, `INSERT INTO event_processing(entity,book,source,event_id,attempt,status,accounting_date,policy_version,operation_id)
+ VALUES($1,$2,$3,$4,2,'COMPLETED','2026-12-16',1,'skip')`, p.Entity, p.Book, cancel.Source, cancel.ID)
+	if err == nil || !strings.Contains(err.Error(), "backfill series order") {
+		t.Fatal(err)
+	}
+	retry, err := Retry(ctx, c, p.Entity, p.Book, cancel.Source, cancel.ID, "retry-before-adjust", 0)
+	requireSuccess(t, err)
+	waiting(&retry.Result)
+	sweep(1)
+	sweep(1)
+	sweep(0)
+	for _, book := range []string{originalBook, p.Book} {
+		h, err := Series(ctx, c, p.Entity, book, origin.Source, origin.ID, "service_revenue")
+		requireSuccess(t, err)
+		if len(h) != 3 || h[1].EventID != adjustment.ID || h[1].Effect != "-20000" || h[2].EventID != cancel.ID || h[2].Effect != "-80000" || h[2].Balance != "0" {
+			t.Fatal(book, h)
+		}
 	}
 }
