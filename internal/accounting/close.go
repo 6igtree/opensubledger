@@ -2,6 +2,7 @@ package accounting
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 )
 
 var (
+	ErrDueDeferral          = errors.New("resolve due deferred recognitions before closing: inspect close-check")
 	ErrUnresolved           = errors.New("unresolved events through close month")
 	ErrPendingReinstatement = errors.New("resolve pending reinstatements before closing")
 	ErrQuarantine           = errors.New("unresolved conflicting events: inspect quarantine before closing")
@@ -35,6 +37,32 @@ type Review struct {
 	Digest      string `json:"digest"`
 }
 
+type BlockerGroup struct {
+	Count int64             `json:"count"`
+	Items []json.RawMessage `json:"items"`
+}
+
+type CloseCheck struct {
+	InOrder    bool                    `json:"in_order"`
+	Reconciled bool                    `json:"reconciled"`
+	Summary    Review                  `json:"summary"`
+	Blockers   map[string]BlockerGroup `json:"blockers"`
+}
+
+// CheckClose reads the same snapshot as preparation without creating or expiring a review.
+func CheckClose(ctx context.Context, db DB, entity, book, month string) (CloseCheck, error) {
+	var v CloseCheck
+	if err := ValidatePeriod(entity, book, month); err != nil {
+		return v, err
+	}
+	err := pgx.BeginTxFunc(ctx, db, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT m.in_order,m.reconciled,m.summary,m.summary->'blockers'
+ FROM accounting_books b CROSS JOIN LATERAL osl_close_material(b.entity,b.book,$3::text::date) m
+ WHERE b.entity=$1 AND b.book=$2`, entity, book, month+"-01").Scan(&v.InOrder, &v.Reconciled, &v.Summary, &v.Blockers)
+	})
+	return v, err
+}
+
 type Request struct{ Entity, Book, Month, RunID string }
 
 // call runs one close function in its own transaction.
@@ -56,6 +84,8 @@ func closeError(err error) error {
 		return ErrReconcile
 	case pg.Code == "OSL03":
 		return ErrDigest
+	case pg.Code == "OSL11":
+		return ErrDueDeferral
 	case pg.Code == "OSL10":
 		return ErrUnresolved
 	case pg.Code == "OSL08":

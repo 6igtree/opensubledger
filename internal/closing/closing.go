@@ -96,6 +96,8 @@ func (a Activities) withDB(ctx context.Context, fn func(*pgx.Conn) error) error 
 	defer c.Close(ctx)
 	err = fn(c)
 	switch {
+	case errors.Is(err, accounting.ErrDueDeferral):
+		return temporal.NewNonRetryableApplicationError(err.Error(), "DueDeferral", nil)
 	case errors.Is(err, accounting.ErrUnresolved):
 		return temporal.NewNonRetryableApplicationError(err.Error(), "UnresolvedEvents", nil)
 	case errors.Is(err, accounting.ErrPendingReinstatement):

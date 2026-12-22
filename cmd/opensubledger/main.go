@@ -44,6 +44,10 @@ opensubledger trace ENTITY BOOK TRANSACTION_ID
 opensubledger held ENTITY BOOK YYYY-MM
 opensubledger unresolved ENTITY BOOK YYYY-MM
 opensubledger balances|journal|party-balances ENTITY BOOK YYYY-MM
+opensubledger schedule-deferral ENTITY BOOK SCHEDULE_ID DUE_DATE PURPOSE ITEM AMOUNT
+opensubledger deferrals ENTITY BOOK
+opensubledger dismiss-deferral ENTITY BOOK SCHEDULE_ID REVIEWER REASON
+opensubledger close-check ENTITY BOOK YYYY-MM
 opensubledger close ENTITY BOOK YYYY-MM
 opensubledger review RUN_ID
 opensubledger approve|reject RUN_ID REVIEWER`
@@ -52,6 +56,7 @@ opensubledger approve|reject RUN_ID REVIEWER`
 var arity = map[string]int{
 	"request-reinstatement": 3, "reinstatement": 3, "approve-reinstatement": 5, "reject-reinstatement": 5, "withdraw-reinstatement": 6, "post-reinstatement": 3,
 	"resolve": 11, "series": 6, "quarantine": 4, "dismiss-conflict": 7, "init": 1, "parties": 3, "party-code": 5, "rules": 3, "preview": 3, "submit": 2, "show": 4, "replay": 5, "retry": 6, "backfill": 8, "backfill-status": 3,
+	"schedule-deferral": 8, "deferrals": 3, "dismiss-deferral": 6, "close-check": 4,
 	"trace": 4, "held": 4, "unresolved": 4, "balances": 4, "journal": 4, "party-balances": 4, "close": 4, "review": 2, "approve": 3, "reject": 3,
 }
 
@@ -116,7 +121,7 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 	switch op {
 	case "init":
 		env = "OPENSUBLEDGER_ADMIN_URL"
-	case "resolve", "approve", "reject", "dismiss-conflict", "approve-reinstatement", "reject-reinstatement", "withdraw-reinstatement":
+	case "dismiss-deferral", "resolve", "approve", "reject", "dismiss-conflict", "approve-reinstatement", "reject-reinstatement", "withdraw-reinstatement":
 		env = "OPENSUBLEDGER_APPROVER_URL"
 	}
 	url := os.Getenv(env)
@@ -231,6 +236,14 @@ func execute(ctx context.Context, db accounting.DB, args []string, w io.Writer) 
 			version = v
 		}
 		return accounting.Retry(ctx, db, args[1], args[2], args[3], args[4], args[5], version)
+	case "schedule-deferral":
+		return (accounting.Deferral{Entity: args[1], Book: args[2], ID: args[3], DueDate: args[4], Purpose: args[5], Item: args[6], Amount: args[7]}).Schedule(ctx, db)
+	case "deferrals":
+		return accounting.Deferrals(ctx, db, args[1], args[2])
+	case "dismiss-deferral":
+		return accounting.DismissDeferral(ctx, db, args[1], args[2], args[3], args[4], args[5])
+	case "close-check":
+		return accounting.CheckClose(ctx, db, args[1], args[2], args[3])
 	case "unresolved":
 		return accounting.Unresolved(ctx, db, args[1], args[2], args[3])
 	case "held":

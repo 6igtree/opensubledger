@@ -190,6 +190,26 @@ docker compose run --rm core trace services primary order:42
 - 待機試行の登録から24時間を過ぎると DEPENDENCY_TIMEOUT、会計日の適用版が変わると DEPENDENCY_POLICY_CHANGED で HELD になります。担当者が原因を確認して retry してください。両条件が重なった場合も版変更を優先し、retry には有効な方針版の明示が必要です。誤送信の場合は理由付きで却下できます。
 - 締め後の遅延計上は手動で再試行します。承認後も依存先が未着の場合、retry は `late posting dependency pending` と待機理由を返し、CLOSED_PERIOD 保留と承認が残ります。Worker は自動計上しません。依存解決後に、引き続き有効な承認の操作IDと版を指定して retry してください。
 
+## 繰延認識の予定と締め前の確認
+
+[前受取引の例](../examples/payment-events/prepaid.jsonl)では12月に決済し、1月20日の役務提供時に10,000円を売上に振り替えます。初期化済みの新しい検証用DBで、対象イベントを送る前に予定を登録します。
+
+```sh
+docker compose run --rm core rules apply examples/payment-events/policy.yaml
+docker compose run --rm core schedule-deferral services primary jan-43 2027-01-20 service service:43 10000
+docker compose run --rm core close-check services primary 2026-12
+docker compose run --rm core close-check services primary 2027-01
+docker compose run --rm core submit examples/payment-events/prepaid.jsonl
+docker compose run --rm core deferrals services primary
+docker compose run --rm core close-check services primary 2027-01
+```
+
+- `schedule-deferral` の引数は法人、帳簿、予定ID、予定日、認識目的、明細キー、予定額です。通貨は帳簿から決まります。同じ帳簿で同じIDと内容を再送すると現在の状態を返します。別の内容や同じ明細への二重登録、計上済みのキー、締め済みの月は拒否します。
+- 予定を登録しても仕訳は作らず、認識キーを消費しません。期日になっても自動計上しません。通常のイベント取込で、同じ帳簿・目的の単一の明細キーに予定日と予定額が一致する初回認識があると `RECOGNIZED` になります。未計上は `PENDING`、会計日・認識額の相違や複数キーの一括認識は `MISMATCH` です。
+- `deferrals` は将来分を含む予定、実績、登録・却下履歴を返します。予定の誤りは承認者が `dismiss-deferral services primary jan-43 reviewer1 "契約の取消を確認"` のように根拠を残して却下します。必要なら新しい予定IDで登録し直します。却下は既存仕訳を変更しません。
+- `close-check` は申請や承認を変更しない事前照会です。対象月末以前の PENDING と MISMATCH は `blockers.DEFERRED_RECOGNITION` に出ます。上の例では12月の締めを妨げず、1月は取込まで停止します。ほかの未解決案件も理由別に `count` と `items` を返します。締め順序は `in_order`、仕訳照合と停止条件は `reconciled` で確認します。取込後は12月を締めてから1月を締めます。
+- 承認後も確定時に再照合します。対象月までの予定が追加され、その後却下されて未解決件数が元に戻っていても、承認した内容と変わったため STALE になります。
+
 ## 月次締めと Temporal
 
 CLIとWorkerは同じ版を使います。正式リリース前はDBの移行を提供しないため、スキーマが変わったら開発用DBを作り直してください（`docker compose down -v`）。締めの申請と判断には TEMPORAL_ADDRESS が必要です。

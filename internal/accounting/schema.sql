@@ -420,11 +420,79 @@ BEGIN
 END $$;
 CREATE TRIGGER capture_backfill AFTER INSERT ON backfill_requests FOR EACH ROW EXECUTE FUNCTION osl_capture_backfill();
 
+-- A schedule describes an expected initial recognition, never a journal.
+-- Its item key belongs to the registry only when the real event posts.
+CREATE TABLE deferrals (
+ entity text NOT NULL, book text NOT NULL, schedule_id text NOT NULL,
+ due_date date NOT NULL CHECK(due_date BETWEEN DATE '0001-01-01' AND DATE '9999-12-31'),
+ purpose text NOT NULL, item text NOT NULL, amount bigint NOT NULL CHECK(amount>0),
+ CHECK(schedule_id ~ '^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$' AND item ~ '^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$'),
+ created_at timestamptz NOT NULL DEFAULT clock_timestamp(), created_by text NOT NULL DEFAULT session_user,
+ PRIMARY KEY(entity,book,schedule_id), FOREIGN KEY(entity,book) REFERENCES accounting_books
+);
+CREATE INDEX deferrals_due ON deferrals(entity,book,due_date);
+CREATE INDEX deferrals_item ON deferrals(entity,book,purpose,item);
+CREATE TABLE deferral_dismissals (
+ entity text NOT NULL, book text NOT NULL, schedule_id text NOT NULL,
+ reviewer text NOT NULL CHECK(btrim(reviewer)<>''), reason text NOT NULL CHECK(btrim(reason)<>''),
+ decided_by text NOT NULL DEFAULT session_user, decided_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ PRIMARY KEY(entity,book,schedule_id), FOREIGN KEY(entity,book,schedule_id) REFERENCES deferrals
+);
+
+CREATE VIEW osl_deferrals AS
+ SELECT s.*,b.currency,x.reviewer,x.reason,x.decided_by,x.decided_at,
+ r.source,r.event_id,r.amount AS actual_amount,j.accounting_date,
+ CASE WHEN x.schedule_id IS NOT NULL THEN 'DISMISSED'
+      WHEN j.id IS NULL THEN 'PENDING'
+      WHEN j.accounting_date=s.due_date AND r.amount=s.amount
+       AND NOT EXISTS (SELECT FROM recognition_coverage k WHERE k.recognition_id=r.id AND k.key<>s.item)
+      THEN 'RECOGNIZED' ELSE 'MISMATCH' END AS status
+ FROM deferrals s JOIN accounting_books b USING(entity,book)
+ LEFT JOIN deferral_dismissals x USING(entity,book,schedule_id)
+ LEFT JOIN recognition_coverage c ON x.schedule_id IS NULL AND
+  (c.entity,c.book,c.purpose,c.key)=(s.entity,s.book,s.purpose,s.item)
+ LEFT JOIN accounting_recognitions r ON r.id=c.recognition_id AND r.kind='initial'
+ LEFT JOIN journal_entries j ON j.recognition_id=r.id;
+
+CREATE FUNCTION osl_check_deferral() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ PERFORM osl_lock_entity(NEW.entity);
+ IF date_trunc('month',NEW.due_date)::date<=osl_closed_through(NEW.entity,NEW.book)
+ OR NOT EXISTS (SELECT FROM accounting_policies p CROSS JOIN jsonb_array_elements(p.definition->'recognition') rp
+  WHERE (p.entity,p.book,p.version)=(NEW.entity,NEW.book,osl_policy_in_force(NEW.entity,NEW.book,NEW.due_date))
+  AND rp->>'purpose'=NEW.purpose AND rp->>'coverage'='item' AND rp->>'status' IS DISTINCT FROM 'retired') THEN
+  RAISE EXCEPTION 'deferral requires an open period and active item purpose';
+ END IF;
+ IF EXISTS(SELECT FROM recognition_coverage WHERE (entity,book,purpose,key)=(NEW.entity,NEW.book,NEW.purpose,NEW.item))
+ OR EXISTS(SELECT FROM osl_deferrals WHERE (entity,book,purpose,item)=(NEW.entity,NEW.book,NEW.purpose,NEW.item)
+  AND status<>'DISMISSED') THEN RAISE EXCEPTION 'item already recognized or scheduled'; END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER check_deferral BEFORE INSERT ON deferrals FOR EACH ROW EXECUTE FUNCTION osl_check_deferral();
+
+CREATE FUNCTION osl_dismiss_deferral(ent text,bk text,sid text,who text,why text)
+ RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$
+DECLARE prior osl_deferrals;
+BEGIN
+ PERFORM osl_lock_entity(ent);
+ SELECT * INTO STRICT prior FROM osl_deferrals WHERE (entity,book,schedule_id)=(ent,bk,sid);
+ IF prior.status='DISMISSED' THEN
+  IF (prior.reviewer,prior.reason,prior.decided_by) IS DISTINCT FROM (who,why,session_user::text) THEN
+   RAISE EXCEPTION 'deferral already dismissed' USING ERRCODE='OSL04';
+  END IF;
+ ELSIF prior.status='RECOGNIZED' THEN
+  RAISE EXCEPTION 'deferral already recognized' USING ERRCODE='OSL04';
+ ELSE
+  INSERT INTO deferral_dismissals(entity,book,schedule_id,reviewer,reason) VALUES(ent,bk,sid,who,why);
+ END IF;
+ RETURN 'DISMISSED';
+END $$;
+
 -- Every accounting record is append-only, including TRUNCATE.
 DO $$
 DECLARE t text;
 BEGIN
- FOREACH t IN ARRAY ARRAY['backfill_requests','backfill_targets','event_resolutions','reinstatement_requests','reinstatement_reviews','reinstatement_withdrawals','currencies','accounting_entities','accounting_books','accounting_policies',
+ FOREACH t IN ARRAY ARRAY['deferrals','deferral_dismissals','backfill_requests','backfill_targets','event_resolutions','reinstatement_requests','reinstatement_reviews','reinstatement_withdrawals','currencies','accounting_entities','accounting_books','accounting_policies',
   'event_quarantine','quarantine_dismissals','accounting_events','event_references','event_processing','accounting_closes','accounting_decisions',
   'accounting_recognitions','recognition_coverage','journal_entries','journal_lines','allocations',
   'accounting_snapshots','close_reviews','close_approvals','close_results','counterparties','counterparty_roles','counterparty_refs'] LOOP
@@ -1155,6 +1223,33 @@ CREATE FUNCTION osl_journal_csv(ent text, bk text, period date) RETURNS bytea LA
  WHERE l.entity=ent AND l.book=bk AND l.accounting_date>=period AND l.accounting_date<(period+interval '1 month')::date
 $$;
 
+-- This same list drives the preflight, the approval gate and confirmation.
+CREATE FUNCTION osl_close_blockers(ent text,bk text,period date) RETURNS jsonb LANGUAGE sql STABLE AS $$
+ WITH cutoff AS (SELECT (period+interval '1 month')::date AS stop),
+ cases(kind,detail) AS (
+  SELECT coalesce(p.hold->>'reason',p.status),jsonb_build_object('source',p.source,'event_id',p.event_id,
+    'attempt',p.attempt,'status',p.status,'date',p.accounting_date)
+   FROM osl_unresolved p,cutoff WHERE p.entity=ent AND p.book=bk AND p.accounting_date<stop
+  UNION ALL
+  SELECT 'QUARANTINE',jsonb_build_object('source',q.source,'event_id',q.event_id,'digest',q.digest)
+   FROM osl_quarantine_scope(ent,bk,period) q LEFT JOIN quarantine_dismissals d USING(entity,source,event_id,digest)
+   WHERE d.digest IS NULL
+  UNION ALL
+  SELECT 'REINSTATEMENT',jsonb_build_object('operation_id',operation_id,'status',status,'date',accounting_date)
+   FROM osl_reinstatements,cutoff WHERE entity=ent AND book=bk AND accounting_date<stop AND status IN ('PENDING','APPROVED')
+  UNION ALL
+  SELECT 'BACKFILL',jsonb_build_object('operation_id',operation_id,'source',source,'event_id',event_id,'date',accounting_date)
+   FROM osl_pending_backfill,cutoff WHERE entity=ent AND book=bk AND accounting_date<stop
+  UNION ALL
+  SELECT 'DEFERRED_RECOGNITION',jsonb_build_object('schedule_id',schedule_id,'purpose',purpose,'item',item,
+    'date',due_date,'status',status,'amount',osl_amount(amount,currency),'currency',currency)
+   FROM osl_deferrals,cutoff WHERE entity=ent AND book=bk AND due_date<stop AND status IN ('PENDING','MISMATCH')
+ )
+ SELECT coalesce(jsonb_object_agg(kind,grouped),'{}') FROM (
+  SELECT kind,jsonb_build_object('count',count(*),'items',jsonb_agg(detail ORDER BY detail::text COLLATE "C")) AS grouped
+  FROM cases GROUP BY kind) groups
+$$;
+
 -- What a close approves. The digest covers the identity of every decision to
 -- date with its policy version and expected journal, the month-end report,
 -- unresolved processing in the month with attempts, the policy versions in
@@ -1165,7 +1260,7 @@ CREATE FUNCTION osl_close_material(ent text, bk text, period date,
 LANGUAGE plpgsql STABLE AS $$
 DECLARE
  next date := (period+interval '1 month')::date;
- backfills bigint; requests jsonb; pending boolean; conflicts jsonb; blocked boolean; decisions jsonb; unresolved jsonb; policies jsonb; mismatch boolean;
+ blockers jsonb; schedules jsonb; requests jsonb; conflicts jsonb; decisions jsonb; policies jsonb; mismatch boolean;
  n bigint; no_posting bigint; held bigint; failed bigint; cur text; debit numeric; credit numeric;
 BEGIN
  in_order := osl_can_close(ent,bk,period);
@@ -1176,9 +1271,8 @@ BEGIN
  INTO n,no_posting,mismatch,decisions
  FROM accounting_decisions d JOIN accounting_policies p ON (p.entity,p.book,p.version)=(d.entity,d.book,d.policy_version)
  WHERE d.entity=ent AND d.book=bk AND d.accounting_date<next;
- SELECT count(*) FILTER (WHERE status IN ('HELD','WAITING_DEPENDENCY')),count(*) FILTER (WHERE status='FAILED'),
-  coalesce(jsonb_agg(jsonb_build_array(source,event_id,status,attempt) ORDER BY source COLLATE "C",event_id COLLATE "C"),'[]')
- INTO held,failed,unresolved
+ SELECT count(*) FILTER (WHERE status IN ('HELD','WAITING_DEPENDENCY')),count(*) FILTER (WHERE status='FAILED')
+ INTO held,failed
  FROM osl_unresolved WHERE entity=ent AND book=bk AND accounting_date<next;
  SELECT coalesce(jsonb_agg(jsonb_build_array(version,digest) ORDER BY version),'[]') INTO policies
  FROM accounting_policies WHERE entity=ent AND book=bk AND effective_from<next;
@@ -1186,24 +1280,25 @@ BEGIN
  INTO cur,debit,credit
  FROM accounting_books b LEFT JOIN osl_lines l ON (l.entity,l.book)=(b.entity,b.book) AND l.accounting_date>=period AND l.accounting_date<next
  WHERE b.entity=ent AND b.book=bk GROUP BY b.currency;
- SELECT coalesce(bool_or(d.digest IS NULL),false),
-  coalesce(jsonb_agg(jsonb_build_array(q.source,q.event_id,q.digest,d.reviewer,d.reason,d.decided_by,d.decided_at AT TIME ZONE 'UTC')
+ SELECT coalesce(jsonb_agg(jsonb_build_array(q.source,q.event_id,q.digest,d.reviewer,d.reason,d.decided_by,d.decided_at AT TIME ZONE 'UTC')
     ORDER BY q.source COLLATE "C",q.event_id COLLATE "C",q.digest COLLATE "C"),'[]')
- INTO blocked,conflicts FROM osl_quarantine_scope(ent,bk,period) q
+ INTO conflicts FROM osl_quarantine_scope(ent,bk,period) q
  LEFT JOIN quarantine_dismissals d USING(entity,source,event_id,digest);
  SELECT jsonb_agg(jsonb_build_array(operation_id,digest,status,withdrawal_reviewer,withdrawal_reason,withdrawn_by,withdrawn_at AT TIME ZONE 'UTC')
-   ORDER BY operation_id COLLATE "C"),
-  coalesce(bool_or(status IN ('PENDING','APPROVED')),false) INTO requests,pending
+   ORDER BY operation_id COLLATE "C") INTO requests
  FROM osl_reinstatements WHERE entity=ent AND book=bk AND accounting_date<next;
- SELECT count(*) INTO backfills FROM osl_pending_backfill WHERE entity=ent AND book=bk AND accounting_date<next;
- reconciled := backfills=0 AND held=0 AND failed=0 AND NOT pending AND NOT mismatch AND debit=credit AND NOT blocked;
+ SELECT jsonb_agg(jsonb_build_array(schedule_id,due_date,purpose,item,amount,status,source,event_id,
+  reviewer,reason,decided_by,decided_at AT TIME ZONE 'UTC') ORDER BY schedule_id COLLATE "C") INTO schedules
+ FROM osl_deferrals WHERE entity=ent AND book=bk AND due_date<next;
+ blockers:=osl_close_blockers(ent,bk,period);
+ reconciled := blockers='{}' AND NOT mismatch AND debit=credit;
  report := osl_month_report(ent,bk,period);
  journal_csv := osl_journal_csv(ent,bk,period);
  summary := jsonb_build_object('first_period',(SELECT to_char(first_period,'YYYY-MM') FROM accounting_books WHERE entity=ent AND book=bk),
-  'pending_backfill',backfills,'pending_reinstatement',pending,'blocked_by_quarantine',blocked,'decisions_to_date',n,'no_posting_to_date',no_posting,'held_in_period',held,'failed_in_period',failed,
+  'blockers',blockers,'decisions_to_date',n,'no_posting_to_date',no_posting,'held_in_period',held,'failed_in_period',failed,
   'currency',cur,'debit',osl_amount(debit,cur),'credit',osl_amount(credit,cur),'open_items',jsonb_array_length(report->'open_items'));
  summary := summary||jsonb_build_object('digest',encode(sha256(convert_to(jsonb_build_array(summary,in_order,reconciled,
-  decisions,unresolved,conflicts,requests,policies,
+  decisions,conflicts,requests,schedules,policies,
   (SELECT jsonb_agg(jsonb_build_array(a.operation_id,a.attempt,a.reason,a.reviewer,a.approved_by,a.version,to_char(a.posting_date,'YYYY-MM-DD')) ORDER BY a.operation_id COLLATE "C")
    FROM event_resolutions a JOIN event_processing p USING (entity,book,source,event_id,attempt)
    WHERE a.entity=ent AND a.book=bk AND p.accounting_date<next),report,osl_csv_format())::text,'UTF8')||journal_csv),'hex'));
@@ -1241,13 +1336,16 @@ BEGIN
  IF NOT m.in_order THEN
   RAISE EXCEPTION 'close months in sequence from the first activity' USING ERRCODE='OSL01';
  END IF;
- IF (m.summary->>'blocked_by_quarantine')::boolean THEN
+ IF m.summary->'blockers' ? 'QUARANTINE' THEN
   RAISE EXCEPTION 'unresolved conflicting events' USING ERRCODE='OSL05';
  END IF;
- IF (m.summary->>'pending_reinstatement')::boolean THEN
+ IF m.summary->'blockers' ? 'REINSTATEMENT' THEN
   RAISE EXCEPTION 'pending reinstatement' USING ERRCODE='OSL08';
  END IF;
- IF (m.summary->>'pending_backfill')::bigint+(m.summary->>'held_in_period')::bigint+(m.summary->>'failed_in_period')::bigint>0 THEN
+ IF m.summary->'blockers' ? 'DEFERRED_RECOGNITION' THEN
+  RAISE EXCEPTION 'due deferred recognitions' USING ERRCODE='OSL11';
+ END IF;
+ IF m.summary->'blockers'<>'{}' THEN
   RAISE EXCEPTION 'unresolved events' USING ERRCODE='OSL10';
  END IF;
  IF NOT m.reconciled THEN
@@ -1348,6 +1446,9 @@ BEGIN
  EXECUTE 'GRANT EXECUTE ON FUNCTION osl_withdraw_reinstatement(text,text,text,text,text) TO osl_approver';
  EXECUTE 'REVOKE EXECUTE ON FUNCTION osl_resolve(text,text,text,text,integer,text,date,bigint,text,text) FROM PUBLIC';
  EXECUTE 'GRANT EXECUTE ON FUNCTION osl_resolve(text,text,text,text,integer,text,date,bigint,text,text) TO osl_approver';
+ EXECUTE 'REVOKE EXECUTE ON FUNCTION osl_dismiss_deferral(text,text,text,text,text) FROM PUBLIC';
+ EXECUTE 'GRANT EXECUTE ON FUNCTION osl_dismiss_deferral(text,text,text,text,text) TO osl_approver';
+ EXECUTE 'GRANT INSERT(entity,book,schedule_id,due_date,purpose,item,amount) ON deferrals TO osl_app';
  EXECUTE 'GRANT INSERT ON backfill_requests, reinstatement_requests, event_quarantine, accounting_entities, accounting_books, accounting_policies, accounting_events, event_references,
   event_processing, accounting_decisions, accounting_recognitions, recognition_coverage, journal_entries, journal_lines,
   allocations, counterparties, counterparty_roles, counterparty_refs TO osl_app';

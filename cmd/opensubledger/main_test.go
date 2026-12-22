@@ -47,3 +47,23 @@ func TestBackfillInvalidInput(t *testing.T) {
 		}
 	}
 }
+
+func TestDeferralCLI(t *testing.T) {
+	t.Setenv("OPENSUBLEDGER_APPROVER_URL", "")
+	t.Setenv("OPENSUBLEDGER_DATABASE_URL", "")
+	for _, tc := range []struct{ args, env string }{
+		{"schedule-deferral services primary jan 2027-01-20 service service:43 10000", "OPENSUBLEDGER_DATABASE_URL"},
+		{"deferrals services primary", "OPENSUBLEDGER_DATABASE_URL"},
+		{"dismiss-deferral services primary jan reviewer typo", "OPENSUBLEDGER_APPROVER_URL"},
+		{"close-check services primary 2027-01", "OPENSUBLEDGER_DATABASE_URL"},
+	} {
+		args := strings.Fields(tc.args)
+		var buf bytes.Buffer
+		if err := run(context.Background(), args, &buf); err == nil || err.Error() != "set "+tc.env {
+			t.Fatal(args, err)
+		}
+		if err := run(context.Background(), args[:len(args)-1], &buf); err == nil || !strings.HasPrefix(err.Error(), "usage") {
+			t.Fatal(args, err)
+		}
+	}
+}
