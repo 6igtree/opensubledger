@@ -21,10 +21,9 @@ OpenSubledger is open source software that you embed in your own system. It is n
 
 ## v0.2: embed it in your Go application
 
-- [ ] **Public Go package.** The core is under `internal/` and cannot be imported. Publish a small package for registering policies and events, queries and the close. Tables and internal types stay outside the public contract. [Registering events in your own transaction (日本語)](../adr/0009-caller-transaction.md) is implemented internally and becomes available through this package.
-- [ ] **Share an existing PostgreSQL database.** Test and document a dedicated schema, the privileges needed, role name collisions and connection pool settings.
-- [ ] **Make Temporal optional.** Run the monthly close and dependency retries without it, through a scheduled command or function. Both paths must finalize through the same database functions and give the same results for approvals, deadlines and retries.
-- [ ] **Embedding examples.** Connect a delivery management application and compare the results in parallel. Then run a marketplace through receipts, payouts, returns after payout and offsetting. Put examples anyone can run in `examples/`, with no industry-specific branches in the core. Tidy up the separate logistics prototype ([#9](https://github.com/6igtree/opensubledger/issues/9)).
+- [ ] **Share an existing PostgreSQL database.** ([#23](https://github.com/6igtree/opensubledger/issues/23)) Test and document a dedicated schema, the privileges needed, role name collisions and connection pool settings.
+- [ ] **Make Temporal optional.** ([#24](https://github.com/6igtree/opensubledger/issues/24)) The Go package already closes months without it. Dependency retries, backfills and expired closes must also run without it, through a scheduled command or function. Both paths must finalize through the same database functions and give the same results for approvals, deadlines and retries.
+- [ ] **Embedding examples.** Connect a delivery management application and compare the results in parallel ([#25](https://github.com/6igtree/opensubledger/issues/25)). Then run a marketplace through receipts, payouts, returns after payout and offsetting ([#26](https://github.com/6igtree/opensubledger/issues/26)). Put examples anyone can run in `examples/`, with no industry-specific branches in the core. Tidy up the separate logistics prototype ([#9](https://github.com/6igtree/opensubledger/issues/9)).
 
 Done when a small Go application with PostgreSQL as its only other component can go from a business update to a monthly close.
 

@@ -33,6 +33,9 @@ type DB interface {
 var (
 	ErrConflictingEvent = errors.New("event id already received with different contents")
 	ErrReplayMismatch   = errors.New("replay differs from the recorded decision")
+	ErrInvalidEvent     = errors.New("invalid accounting event")
+	ErrUnknownEntity    = errors.New("unknown entity")
+	ErrUnhandledEvent   = errors.New("no book handles the event")
 	ErrIsolation        = errors.New("accounting writes need a READ COMMITTED transaction")
 )
 
@@ -540,13 +543,13 @@ func decodeBatch(raws []json.RawMessage) (batch, error) {
 	for i, raw := range raws {
 		e, err := DecodeEvent(raw)
 		if err != nil {
-			return batch{}, fmt.Errorf("event %d: %w", i+1, err)
+			return batch{}, fmt.Errorf("event %d: %w: %w", i+1, ErrInvalidEvent, err)
 		}
 		if e.Source == reinstatementSource {
-			return batch{}, errors.New("use request-reinstatement for manual re-recognition")
+			return batch{}, fmt.Errorf("event %d: %w: use request-reinstatement for manual re-recognition", i+1, ErrInvalidEvent)
 		}
 		if e.Entity != events[0].Entity && i > 0 {
-			return batch{}, fmt.Errorf("mixed entities")
+			return batch{}, fmt.Errorf("event %d: %w: mixed entities", i+1, ErrInvalidEvent)
 		}
 		events[i] = e
 	}
@@ -566,7 +569,7 @@ func (b batch) submit(ctx context.Context, tx pgx.Tx) (results []Submission, qua
 		return nil, false, err
 	}
 	if !known {
-		return nil, false, fmt.Errorf("unknown entity %q: apply a policy first", entity)
+		return nil, false, fmt.Errorf("%w %q: apply a policy first", ErrUnknownEntity, entity)
 	}
 	if _, err := tx.Exec(ctx, "SELECT osl_lock_entity($1)", entity); err != nil {
 		return nil, false, err
@@ -694,7 +697,7 @@ func receive(ctx context.Context, tx pgx.Tx, books []book, e Event, raw json.Raw
 		}
 	}
 	if len(targets) == 0 {
-		return Submission{}, fmt.Errorf("no book of %s handles %s at that date", e.Entity, e.Type)
+		return Submission{}, fmt.Errorf("%w: %s, type %s at that date", ErrUnhandledEvent, e.Entity, e.Type)
 	}
 	// The database derives type, time, transaction and digest from these.
 	_, err = tx.Exec(ctx, `INSERT INTO accounting_events(entity,source,event_id,payload,raw) VALUES($1,$2,$3,$4,$5)`,

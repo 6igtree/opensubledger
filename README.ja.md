@@ -60,6 +60,27 @@ go run ./cmd/opensubledger preview examples/accounting/policy.yaml examples/acco
 
 決済の実行、資金の預かり、税額の計算はしません。総勘定元帳の代わりにはならず、会計基準への準拠も保証しません。
 
+## Go アプリに組み込む
+
+業務データの更新と会計の登録が、同時に確定します。
+
+```go
+err := ledger.Transact(ctx, func(tx *opensubledger.Tx) error {
+	if _, err := tx.Exec(ctx, "UPDATE deliveries SET status='completed' WHERE id=$1", id); err != nil {
+		return err
+	}
+	_, err := tx.Submit(ctx, event)
+	return err
+})
+```
+
+[見本のアプリ](examples/embed/main.go)では、配送の完了、入金、月次締めまでを PostgreSQL だけで実行できます。検証用の DB で試してください。
+
+```sh
+cd examples/embed
+DATABASE_URL='postgres://postgres:test@localhost:5432/postgres?sslmode=disable' go run .
+```
+
 ## 全体を動かす
 
 Docker Compose で PostgreSQL、Temporal、Worker、デモ画面が起動します。
@@ -78,7 +99,7 @@ docker compose run --rm core balances demo primary 2026-12
 
 Go が方針を評価し、PostgreSQL のトランザクションで仕訳を記録します。会計記録の正本はすべて PostgreSQL にあります。Temporal は待機、承認、再試行の進行だけを受け持ちます。
 
-- 設計判断（ADR）：[会計イベント](docs/adr/0003-accounting-events.md) · [認識ポリシー](docs/adr/0004-recognition-policy.md) · [認識系列](docs/adr/0005-recognition-series.md) · [会計日と締め](docs/adr/0006-accounting-dates-and-periods.md) · [DB権限](docs/adr/0007-database-privileges.md) · [帳簿ごとの処理](docs/adr/0008-per-book-processing.md) · [組み込む側のトランザクション](docs/adr/0009-caller-transaction.md)
+- 設計判断（ADR）：[会計イベント](docs/adr/0003-accounting-events.md) · [認識ポリシー](docs/adr/0004-recognition-policy.md) · [認識系列](docs/adr/0005-recognition-series.md) · [会計日と締め](docs/adr/0006-accounting-dates-and-periods.md) · [DB権限](docs/adr/0007-database-privileges.md) · [帳簿ごとの処理](docs/adr/0008-per-book-processing.md) · [組み込む側のトランザクション](docs/adr/0009-caller-transaction.md) · [公開 Go パッケージ](docs/adr/0010-public-package.md)
 
 ## 参加する
 

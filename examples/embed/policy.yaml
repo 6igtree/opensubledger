@@ -1,0 +1,36 @@
+# Synthetic example without tax. It illustrates one possible policy.
+entity: acme
+book: primary
+version: 1
+effectiveFrom: "2026-01-01"
+timezone: Asia/Tokyo
+currency: JPY
+accounts:
+  - {code: ar, name: Accounts receivable, type: asset, openItemManagement: true}
+  - {code: ap, name: Accounts payable, type: liability, openItemManagement: true}
+  - {code: bank, name: Bank, type: asset}
+  - {code: revenue, name: Service revenue, type: revenue}
+  - {code: expense, name: Subcontracting expense, type: expense}
+recognition:
+  - {purpose: sales, coverage: item, namespace: deliveries}
+  - {purpose: subcontracting, coverage: item, namespace: deliveries}
+  - {purpose: collection, coverage: item, namespace: payments}
+rules:
+  - id: delivery-sales
+    event: delivery.completed
+    purpose: sales
+    postings:
+      - {account: ar, side: debit, amount: fare, item: open, party: customer}
+      - {account: revenue, side: credit, amount: fare}
+  - id: delivery-cost
+    event: delivery.completed
+    purpose: subcontracting
+    postings:
+      - {account: expense, side: debit, amount: cost}
+      - {account: ap, side: credit, amount: cost, item: open, party: carrier}
+  - id: payment-received
+    event: payment.received
+    purpose: collection
+    postings:
+      - {account: bank, side: debit, amount: received}
+      - {account: ar, side: credit, amount: received, item: settle, party: customer}

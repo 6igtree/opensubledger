@@ -66,6 +66,27 @@ A delivery can earn revenue in December, appear on an invoice in January and be 
 
 It does not run payments, hold funds, calculate tax or replace a general ledger. It cannot guarantee compliance with an accounting standard.
 
+## Embed it in a Go application
+
+The business update and its accounting commit together, or not at all:
+
+```go
+err := ledger.Transact(ctx, func(tx *opensubledger.Tx) error {
+	if _, err := tx.Exec(ctx, "UPDATE deliveries SET status='completed' WHERE id=$1", id); err != nil {
+		return err
+	}
+	_, err := tx.Submit(ctx, event)
+	return err
+})
+```
+
+The [example application](examples/embed/main.go) completes a delivery, receives a payment and closes the month with PostgreSQL only. Run it against a disposable database:
+
+```sh
+cd examples/embed
+DATABASE_URL='postgres://postgres:test@localhost:5432/postgres?sslmode=disable' go run .
+```
+
 ## Run the full stack
 
 Docker Compose starts PostgreSQL, Temporal, the worker and a demo review screen.
@@ -84,7 +105,7 @@ The [guide](docs/en/guide.md) continues with the monthly close, partial payments
 
 Go evaluates policies and writes journals in PostgreSQL transactions. PostgreSQL holds every accounting record. Temporal only coordinates waiting, approvals and retries.
 
-What comes next: a public Go package you can embed, events registered in your own database transaction, and optional Temporal. See the [roadmap](docs/en/roadmap.md) and [architecture (日本語)](ARCHITECTURE.md).
+What comes next: tested setup in an existing database, running everything without Temporal, and larger embedding examples. See the [roadmap](docs/en/roadmap.md) and [architecture (日本語)](ARCHITECTURE.md).
 
 ## Contributing
 
