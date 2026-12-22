@@ -21,11 +21,7 @@ OpenSubledger is open source software that you embed in your own system. It is n
 
 ## v0.2: embed it in your Go application
 
-- [ ] **Public Go package.** The core is under `internal/` and cannot be imported. Publish a small package for registering policies and events, queries and the close. Tables and internal types stay outside the public contract.
-- [ ] **Register events in your own transaction.** Every operation opens its own transaction today. Accept the caller's `pgx.Tx`, so a business update and its event commit together. An ADR must first decide:
-  - whether to decide and post in that transaction, or only store the event and process it later. The former holds the entity lock until the caller's transaction ends.
-  - how to keep the record of a conflicting resend when the caller rolls back.
-  - what to do for applications that use an isolation level other than READ COMMITTED.
+- [ ] **Public Go package.** The core is under `internal/` and cannot be imported. Publish a small package for registering policies and events, queries and the close. Tables and internal types stay outside the public contract. [Registering events in your own transaction (日本語)](../adr/0009-caller-transaction.md) is implemented internally and becomes available through this package.
 - [ ] **Share an existing PostgreSQL database.** Test and document a dedicated schema, the privileges needed, role name collisions and connection pool settings.
 - [ ] **Make Temporal optional.** Run the monthly close and dependency retries without it, through a scheduled command or function. Both paths must finalize through the same database functions and give the same results for approvals, deadlines and retries.
 - [ ] **Embedding examples.** Connect a delivery management application and compare the results in parallel. Then run a marketplace through receipts, payouts, returns after payout and offsetting. Put examples anyone can run in `examples/`, with no industry-specific branches in the core. Tidy up the separate logistics prototype ([#9](https://github.com/6igtree/opensubledger/issues/9)).
