@@ -23,7 +23,7 @@ The features that protect accounting integrity are [implemented (日本語)](../
 
 ## v0.2: use it from your services over gRPC
 
-- [ ] **gRPC server ([#6](https://github.com/6igtree/opensubledger/issues/6)).** Register events; read statuses, decisions, journals, holds, open items and balances; request and approve closes. It calls the same functions as the CLI and makes no accounting decisions. It authenticates calling services and limits their entities, sources and operations.
+- [ ] **gRPC server ([#6](https://github.com/6igtree/opensubledger/issues/6)).** Follow the [contract](../../proto/opensubledger/v1alpha1). Register event types and check events against them on receipt. Register events; read statuses, decisions, journals, holds, open items and balances; request and approve closes. It calls the same functions as the CLI and makes no accounting decisions. It authenticates calling services and limits their entities, sources and operations.
 - [ ] **API decisions before release.** Limits and paging of lists ([#35](https://github.com/6igtree/opensubledger/issues/35)) and error mapping ([#36](https://github.com/6igtree/opensubledger/issues/36)).
 - [ ] **Performance of intake and closes.** Fewer database round trips per event ([#39](https://github.com/6igtree/opensubledger/issues/39)) and closes that work for months with many events ([#34](https://github.com/6igtree/opensubledger/issues/34)).
 - [ ] **A dependable delivery example ([#23](https://github.com/6igtree/opensubledger/issues/23)).** An outbox table, a sender, a queue, a consumer and a dead-letter queue in `examples/`, tested with outages, duplicates and reordering.

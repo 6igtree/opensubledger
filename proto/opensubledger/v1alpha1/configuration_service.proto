@@ -1,0 +1,107 @@
+syntax = "proto3";
+
+package opensubledger.v1alpha1;
+
+import "buf/validate/validate.proto";
+import "opensubledger/v1alpha1/event.proto";
+import "opensubledger/v1alpha1/event_type.proto";
+import "opensubledger/v1alpha1/result.proto";
+
+option go_package = "github.com/6igtree/opensubledger/gen/opensubledger/v1alpha1;opensubledgerv1alpha1";
+
+// ConfigurationService registers event types and policies, usually from a
+// deployment pipeline. Callers need the administrator permission.
+service ConfigurationService {
+  // ApplyEventType registers a type or extends it. Applying the same type
+  // again changes nothing. An incompatible change fails with
+  // FAILED_PRECONDITION.
+  rpc ApplyEventType(ApplyEventTypeRequest) returns (ApplyEventTypeResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  // ListEventTypes lists the registered types by name.
+  rpc ListEventTypes(ListEventTypesRequest) returns (ListEventTypesResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // ApplyPolicy registers one version of a book's policy. It fails if the
+  // policy uses a name that the event type does not declare.
+  rpc ApplyPolicy(ApplyPolicyRequest) returns (ApplyPolicyResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  // PreviewPolicy shows what a policy would post for events. It stores
+  // nothing and ignores what is already in the book.
+  rpc PreviewPolicy(PreviewPolicyRequest) returns (PreviewPolicyResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+}
+
+// ApplyEventTypeRequest carries a complete type.
+message ApplyEventTypeRequest {
+  // The type.
+  EventType event_type = 1 [(buf.validate.field).required = true];
+}
+
+// ApplyEventTypeResponse returns the registered type.
+message ApplyEventTypeResponse {
+  // The type.
+  EventType event_type = 1;
+}
+
+// ListEventTypesRequest selects types.
+message ListEventTypesRequest {
+  // Most elements to return. 0 means 100.
+  int32 page_size = 1 [(buf.validate.field).int32 = {
+    gte: 0
+    lte: 1000
+  }];
+  // Token from the previous page.
+  string page_token = 2;
+}
+
+// ListEventTypesResponse is one page.
+message ListEventTypesResponse {
+  // The types.
+  repeated EventType event_types = 1;
+  // Empty on the last page.
+  string next_page_token = 2;
+}
+
+// ApplyPolicyRequest carries a policy file.
+message ApplyPolicyRequest {
+  // The policy as YAML, the form people review.
+  string policy_yaml = 1 [(buf.validate.field).string = {
+    min_len: 1
+    max_bytes: 1048576
+  }];
+  // Purposes confirmed not to count the same thing as another purpose.
+  repeated string acknowledged_purposes = 2;
+}
+
+// ApplyPolicyResponse identifies the registered version.
+message ApplyPolicyResponse {
+  // Legal entity.
+  string entity = 1;
+  // Book of the entity.
+  string book = 2;
+  // Registered version.
+  int64 version = 3;
+}
+
+// PreviewPolicyRequest carries a policy and events to try.
+message PreviewPolicyRequest {
+  // The policy as YAML.
+  string policy_yaml = 1 [(buf.validate.field).string = {
+    min_len: 1
+    max_bytes: 1048576
+  }];
+  // The events.
+  repeated AccountingEvent events = 2 [(buf.validate.field).repeated = {
+    min_items: 1
+    max_items: 100
+  }];
+}
+
+// PreviewPolicyResponse has one result per event, in the same order.
+message PreviewPolicyResponse {
+  // The results.
+  repeated BookResult results = 1;
+}

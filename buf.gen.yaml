@@ -1,0 +1,8 @@
+version: v2
+plugins:
+  - local: [go, tool, protoc-gen-go]
+    out: gen
+    opt: [module=github.com/6igtree/opensubledger/gen]
+inputs:
+  - directory: .
+    paths: [proto/opensubledger]

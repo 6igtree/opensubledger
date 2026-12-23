@@ -1,0 +1,99 @@
+syntax = "proto3";
+
+package opensubledger.v1alpha1;
+
+import "google/protobuf/timestamp.proto";
+import "opensubledger/v1alpha1/event.proto";
+
+option go_package = "github.com/6igtree/opensubledger/gen/opensubledger/v1alpha1;opensubledgerv1alpha1";
+
+// EventRecord is a stored event and what each book made of it.
+message EventRecord {
+  // The event as registered, normalized.
+  AccountingEvent event = 1;
+  // SHA-256 of the normalized event. Senders can compute and compare it.
+  bytes sha256 = 2;
+  // When OpenSubledger stored the event.
+  google.protobuf.Timestamp received_at = 3;
+  // The authenticated service that sent it.
+  string received_from = 4;
+  // One result for each book that handles the type.
+  repeated BookResult books = 5;
+}
+
+// BookResult is a book's latest result for an event.
+message BookResult {
+  // The book.
+  string book = 1;
+  // What the book made of the event.
+  BookStatus status = 2;
+  // Accounting date as YYYY-MM-DD in the book's time zone.
+  string accounting_date = 3;
+  // Policy version that was applied.
+  int64 policy_version = 4;
+  // Why there is no entry, if there is none.
+  Explanation explanation = 5;
+  // Entries posted for the event. Empty if none were needed or possible.
+  repeated JournalEntry entries = 6;
+}
+
+// BookStatus is the state of an event in a book. Everything but DECIDED
+// blocks closing the month.
+enum BookStatus {
+  // Never returned.
+  BOOK_STATUS_UNSPECIFIED = 0;
+  // Decided: posted, or no entry was needed.
+  BOOK_STATUS_DECIDED = 1;
+  // Waits for an event it refers to. Resumes by itself.
+  BOOK_STATUS_WAITING = 2;
+  // A person must decide.
+  BOOK_STATUS_HELD = 3;
+  // The policy or master data must be fixed, then the event retried.
+  BOOK_STATUS_FAILED = 4;
+}
+
+// Explanation says why a book did not post.
+message Explanation {
+  // Stable code, for example "CLOSED_PERIOD". New codes may appear.
+  string code = 1;
+  // Text for people. It may change.
+  string message = 2;
+}
+
+// JournalEntry is one balanced entry.
+message JournalEntry {
+  // Identifier within OpenSubledger.
+  int64 entry_id = 1;
+  // Accounting purpose, for example "sales".
+  string purpose = 2;
+  // Rule of the policy that produced it.
+  string rule = 3;
+  // ISO 4217 code of the lines.
+  string currency = 4;
+  // At least one debit and one credit line.
+  repeated JournalLine lines = 5;
+}
+
+// JournalLine is one line of an entry.
+message JournalLine {
+  // Account code from the policy.
+  string account = 1;
+  // Debit or credit.
+  Side side = 2;
+  // Decimal amount, always positive.
+  string amount = 3;
+  // Counterparty, if the policy names one.
+  string party_id = 4;
+  // Dimensions of the event.
+  map<string, string> dimensions = 5;
+}
+
+// Side is the side of a journal line.
+enum Side {
+  // Never returned.
+  SIDE_UNSPECIFIED = 0;
+  // Debit.
+  SIDE_DEBIT = 1;
+  // Credit.
+  SIDE_CREDIT = 2;
+}
