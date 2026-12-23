@@ -1,0 +1,193 @@
+[
+ {
+  "name": "delivery",
+  "event": {
+   "entity": "demo",
+   "source": "dispatch",
+   "eventId": "d1",
+   "type": "delivery.completed",
+   "occurredAt": "2026-12-10T06:30:00Z",
+   "currency": "JPY",
+   "amounts": {
+    "fare": {
+     "value": "20000",
+     "taxInclusion": "TAX_INCLUSION_EXCLUSIVE"
+    },
+    "cost": {
+     "value": "15000.00"
+    }
+   },
+   "parties": [
+    {
+     "role": "supplier",
+     "partyId": "carrier:1"
+    },
+    {
+     "role": "customer",
+     "partyId": "buyer:1"
+    }
+   ],
+   "coverage": {
+    "items": {
+     "keys": [
+      "delivery:1002",
+      "delivery:1001"
+     ]
+    }
+   },
+   "attributes": {
+    "cost_status": "finalized"
+   },
+   "transactionId": "order:1001"
+  },
+  "normalized": "{\"amounts\":{\"cost\":{\"value\":\"15000\"},\"fare\":{\"taxInclusion\":\"TAX_INCLUSION_EXCLUSIVE\",\"value\":\"20000\"}},\"attributes\":{\"cost_status\":\"finalized\"},\"coverage\":{\"items\":{\"keys\":[\"delivery:1001\",\"delivery:1002\"]}},\"currency\":\"JPY\",\"entity\":\"demo\",\"eventId\":\"d1\",\"occurredAt\":\"2026-12-10T06:30:00Z\",\"parties\":[{\"partyId\":\"buyer:1\",\"role\":\"customer\"},{\"partyId\":\"carrier:1\",\"role\":\"supplier\"}],\"source\":\"dispatch\",\"transactionId\":\"order:1001\",\"type\":\"delivery.completed\"}",
+  "sha256": "a2ffc18eac1c1dd79c6b19b4cebe126a0abe22a2b1cea24a0d684de04d548d90"
+ },
+ {
+  "name": "payment",
+  "event": {
+   "entity": "demo",
+   "source": "bank",
+   "eventId": "p1",
+   "type": "payment.received",
+   "occurredAt": "2027-01-15T02:00:00.123456Z",
+   "currency": "JPY",
+   "amounts": {
+    "received": {
+     "value": "0.50"
+    }
+   },
+   "coverage": {
+    "items": {
+     "keys": [
+      "payment:1"
+     ]
+    }
+   },
+   "settlements": [
+    {
+     "itemKey": "delivery:1002",
+     "amount": "0.2"
+    },
+    {
+     "adjustment": {
+      "source": "billing",
+      "eventId": "adjust-1"
+     },
+     "amount": "0.10"
+    },
+    {
+     "itemKey": "delivery:1001",
+     "amount": "0.20"
+    }
+   ]
+  },
+  "normalized": "{\"amounts\":{\"received\":{\"value\":\"0.5\"}},\"coverage\":{\"items\":{\"keys\":[\"payment:1\"]}},\"currency\":\"JPY\",\"entity\":\"demo\",\"eventId\":\"p1\",\"occurredAt\":\"2027-01-15T02:00:00.123456Z\",\"settlements\":[{\"adjustment\":{\"eventId\":\"adjust-1\",\"source\":\"billing\"},\"amount\":\"0.1\"},{\"amount\":\"0.2\",\"itemKey\":\"delivery:1001\"},{\"amount\":\"0.2\",\"itemKey\":\"delivery:1002\"}],\"source\":\"bank\",\"type\":\"payment.received\"}",
+  "sha256": "e86bb540f6ee344afc658129db37adf6fe7649ee8ab322a3d7b276372c83ea8f"
+ },
+ {
+  "name": "aggregate",
+  "event": {
+   "entity": "demo",
+   "source": "campaign",
+   "eventId": "winter",
+   "type": "campaign.rebate_confirmed",
+   "occurredAt": "2027-01-05T00:00:00.500Z",
+   "currency": "JPY",
+   "amounts": {
+    "total": {
+     "value": "1000000"
+    }
+   },
+   "coverage": {
+    "aggregate": {
+     "scope": {
+      "campaign_id": "winter",
+      "beneficiary": "partner:1"
+     },
+     "period": {
+      "start": "2026-11-30T15:00:00Z",
+      "end": "2026-12-31T15:00:00Z"
+     },
+     "count": "10000",
+     "total": "1000000.0"
+    }
+   },
+   "references": [
+    {
+     "relation": "RELATION_SUPPORTS",
+     "document": {
+      "recordId": "statement:1",
+      "sha256": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+     }
+    }
+   ]
+  },
+  "normalized": "{\"amounts\":{\"total\":{\"value\":\"1000000\"}},\"coverage\":{\"aggregate\":{\"count\":\"10000\",\"period\":{\"end\":\"2026-12-31T15:00:00Z\",\"start\":\"2026-11-30T15:00:00Z\"},\"scope\":{\"beneficiary\":\"partner:1\",\"campaign_id\":\"winter\"},\"total\":\"1000000\"}},\"currency\":\"JPY\",\"entity\":\"demo\",\"eventId\":\"winter\",\"occurredAt\":\"2027-01-05T00:00:00.500Z\",\"references\":[{\"document\":{\"recordId\":\"statement:1\",\"sha256\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"},\"relation\":\"RELATION_SUPPORTS\"}],\"source\":\"campaign\",\"type\":\"campaign.rebate_confirmed\"}",
+  "sha256": "0b674b251f15a361ac8920848233072a71b0e6327dad1cf59af28c69dbe71996"
+ },
+ {
+  "name": "text and taxes",
+  "event": {
+   "entity": "demo",
+   "source": "dispatch",
+   "eventId": "t1",
+   "type": "delivery.completed",
+   "occurredAt": "2026-12-10T06:30:00Z",
+   "currency": "JPY",
+   "amounts": {
+    "gross": {
+     "value": "22000"
+    },
+    "tax": {
+     "value": "0.0"
+    }
+   },
+   "taxes": [
+    {
+     "appliesTo": "gross",
+     "taxAmount": "tax",
+     "taxableBase": "20000.00",
+     "rate": "0.100",
+     "code": "標準 ",
+     "category": "a\"b\\c\n\u0001<&>",
+     "calculatedBy": "billing",
+     "status": "TAX_STATUS_FINAL"
+    }
+   ],
+   "attributes": {
+    "memo": "運賃 😀"
+   }
+  },
+  "normalized": "{\"amounts\":{\"gross\":{\"value\":\"22000\"},\"tax\":{\"value\":\"0\"}},\"attributes\":{\"memo\":\"運賃 😀\"},\"currency\":\"JPY\",\"entity\":\"demo\",\"eventId\":\"t1\",\"occurredAt\":\"2026-12-10T06:30:00Z\",\"source\":\"dispatch\",\"taxes\":[{\"appliesTo\":\"gross\",\"calculatedBy\":\"billing\",\"category\":\"a\\\"b\\\\c\\n\\u0001<&>\",\"code\":\"標準 \",\"rate\":\"0.1\",\"status\":\"TAX_STATUS_FINAL\",\"taxAmount\":\"tax\",\"taxableBase\":\"20000\"}],\"type\":\"delivery.completed\"}",
+  "sha256": "9b805de53e6ad1ee984d4e81856f12c0551421547796255a0f52fe936944ff83"
+ },
+ {
+  "name": "correction without amounts",
+  "event": {
+   "entity": "demo",
+   "source": "dispatch",
+   "eventId": "c1",
+   "type": "fee.reverse",
+   "occurredAt": "2026-12-10T06:30:00Z",
+   "references": [
+    {
+     "relation": "RELATION_REVERSES",
+     "event": {
+      "source": "projects",
+      "eventId": "e3"
+     }
+    },
+    {
+     "relation": "RELATION_RELATES_TO",
+     "event": {
+      "source": "a",
+      "eventId": "b"
+     }
+    }
+   ]
+  },
+  "normalized": "{\"entity\":\"demo\",\"eventId\":\"c1\",\"occurredAt\":\"2026-12-10T06:30:00Z\",\"references\":[{\"event\":{\"eventId\":\"b\",\"source\":\"a\"},\"relation\":\"RELATION_RELATES_TO\"},{\"event\":{\"eventId\":\"e3\",\"source\":\"projects\"},\"relation\":\"RELATION_REVERSES\"}],\"source\":\"dispatch\",\"type\":\"fee.reverse\"}",
+  "sha256": "0bd3f12fb8e9c24ff8e1b682aa9c8f6e7503daab14343437a1de20a9b6d698be"
+ }
+]
