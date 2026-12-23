@@ -62,14 +62,14 @@ rules:
     purpose: collection
     postings:
       - {account: bank, side: debit, amount: amount}
-      - {account: ar, side: credit, amount: amount, item: settle, party: customer}
+      - {account: ar, side: credit, amount: amount, item: settle, settles: [sales, invoiced_sales], party: customer}
   - id: sales-reduced
     event: sales.amount_reduced
     purpose: sales
     series: {op: adjust, target: sales, amount: reduction, direction: decrease}
     postings:
       - {account: revenue, side: debit, amount: reduction}
-      - {account: ar, side: credit, amount: reduction, item: settle, party: customer}
+      - {account: ar, side: credit, amount: reduction, item: settle, settles: [sales], party: customer}
   - id: invoiced-with-tax
     event: sales.invoiced
     purpose: invoiced_sales

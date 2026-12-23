@@ -130,6 +130,7 @@ These examples omit tax and assume specific contractual terms. They illustrate p
 - `recognition` sets how each `purpose` avoids double counting. `coverage: item` registers the keys in the event's `coverage.items`. `coverage: scope` registers all values of its dimensions plus the month of `source_period`. Neither can change after registration.
 - A used `purpose` cannot be deleted. Retire it with `status: retired`.
 - `rules` match an event type and exact string values in `attributes`. `outcome: NO_POSTING_REQUIRED` needs a `reason` and has no postings.
+- A settlement line has `item: settle` and `settles`, the purposes whose open items it closes, for example `settles: [sales, invoiced_sales]`. Events name only the objects a payment is for. If an object has more than one open item among those purposes on the account, the book fails instead of guessing.
 - When an event carries `allocations` that this book does not settle, state `allocations: ignore` in the matching rules, with or without postings. Otherwise the book fails instead of silently dropping them. A rule with an `item: settle` line cannot use it.
 - In `postings`, `amount` names an entry in the event's `amounts`, and `party` names a role in its `parties`. There are no formulas and no custom code.
 - By default, the accounting date is `occurred_at` in the book's time zone. `dateBasis: source_period_end` uses the last day of the source period instead.

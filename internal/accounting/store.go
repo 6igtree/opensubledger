@@ -586,8 +586,8 @@ func (b batch) submit(ctx context.Context, tx pgx.Tx) (results []Submission, qua
 			if len(b.events) > 1 && len(e.Allocations) > 0 {
 				var waiting bool
 				err := tx.QueryRow(ctx, `SELECT NOT EXISTS(SELECT FROM accounting_events WHERE entity=$1 AND source=$2 AND event_id=$3)
- AND EXISTS (SELECT FROM jsonb_to_recordset($4::jsonb) a(item text,purpose text) WHERE NOT EXISTS (
-  SELECT FROM osl_allocation_keys c WHERE c.entity=$1 AND c.purpose=a.purpose AND c.key=a.item))`, entity, e.Source, e.ID, e.Allocations).Scan(&waiting)
+ AND EXISTS (SELECT FROM jsonb_to_recordset($4::jsonb) a(item text) WHERE NOT EXISTS (
+  SELECT FROM osl_allocation_keys c WHERE c.entity=$1 AND c.key=a.item))`, entity, e.Source, e.ID, e.Allocations).Scan(&waiting)
 				if err != nil {
 					return nil, false, err
 				}
@@ -843,10 +843,10 @@ func decide(ctx context.Context, tx pgx.Tx, bk string, p Policy, date string, e 
 	if len(conflicts) > 0 {
 		return a.insert(ctx, tx, e, StatusHeld, &Hold{Reason: HoldCoverageConflict, Conflicts: conflicts, Expected: d.Recognitions}, nil)
 	}
-	if d.settles() {
+	if settles := p.settles(d); settles != nil {
 		var missing bool
-		err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM jsonb_to_recordset($3::jsonb) a(item text,purpose text)
- WHERE NOT EXISTS(SELECT FROM osl_allocation_keys c WHERE (c.entity,c.book,c.purpose,c.key)=($1,$2,a.purpose,a.item)))`, e.Entity, bk, e.Allocations).Scan(&missing)
+		err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM jsonb_to_recordset($3::jsonb) a(item text)
+ WHERE NOT EXISTS(SELECT FROM osl_allocation_keys c WHERE (c.entity,c.book,c.key)=($1,$2,a.item) AND c.purpose=ANY($4)))`, e.Entity, bk, e.Allocations, settles).Scan(&missing)
 		if err != nil {
 			return err
 		}
@@ -936,16 +936,16 @@ func record(ctx context.Context, tx pgx.Tx, a attempt, p Policy, d Decision, e E
 				return err
 			}
 			for k, a := range l.Allocations {
-				tag, err := tx.Exec(ctx, `INSERT INTO allocations(entry_id,line_no,ordinal,item,purpose,target_entry_id,target_line_no,amount)
- SELECT $1,$2,$3,$4,$5,o.entry_id,o.line_no,$6 FROM osl_allocation_keys c
- JOIN journal_entries j ON j.recognition_id=c.recognition_id JOIN journal_lines o ON o.entry_id=j.id
- WHERE (c.entity,c.book,c.purpose,c.key)=($7,$8,$5,$4) AND o.item='open' AND o.account=$9`,
-					entry, n, k, a.Item, a.Purpose, minor(a.Amount), e.Entity, bk, l.Account)
+				var targets int
+				err := tx.QueryRow(ctx, `WITH target AS MATERIALIZED (SELECT * FROM osl_settlement_targets($1,$2,$4)),
+ written AS (INSERT INTO allocations(entry_id,line_no,ordinal,item,target_entry_id,target_line_no,amount)
+  SELECT $1,$2,$3,$4,entry_id,line_no,$5 FROM target WHERE (SELECT count(*) FROM target)=1)
+ SELECT count(*) FROM target`, entry, n, k, a.Item, minor(a.Amount)).Scan(&targets)
 				if err != nil {
 					return err
 				}
-				if tag.RowsAffected() != 1 {
-					return errBook{fmt.Errorf("no open %s item for %s/%s", l.Account, a.Item, a.Purpose)}
+				if targets != 1 {
+					return errBook{fmt.Errorf("%d open %s items for %s in the purposes the policy settles, need one", targets, l.Account, a.Item)}
 				}
 			}
 		}

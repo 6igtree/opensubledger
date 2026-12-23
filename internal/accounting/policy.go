@@ -20,7 +20,7 @@ import (
 
 // Evaluator identifies the code that turns a policy and an event into a
 // decision. Change it whenever the same inputs could produce another result.
-const Evaluator = "opensubledger-evaluator/8"
+const Evaluator = "opensubledger-evaluator/9"
 
 // A policy is a complete, immutable chart, recognition policy and rule set
 // for one book.
@@ -109,6 +109,9 @@ type Posting struct {
 	Amount  string `yaml:"amount" json:"amount"`
 	Item    string `yaml:"item" json:"item,omitempty"`
 	Party   string `yaml:"party" json:"party,omitempty"`
+	// Settles lists the purposes whose open items a settle line closes. The
+	// event names only the items.
+	Settles []string `yaml:"settles" json:"settles,omitempty"`
 }
 
 const (
@@ -300,6 +303,9 @@ func (p Policy) Validate() error {
 				}
 				tracked[l.Account] = true
 			}
+			if err := r.validateSettles(l, purposes); err != nil {
+				return err
+			}
 			switch l.Side {
 			case "debit":
 				debit = true
@@ -317,6 +323,23 @@ func (p Policy) Validate() error {
 }
 
 // Two sets of equality conditions overlap unless they disagree on a shared key.
+// validateSettles checks the purposes of a line. Retired ones are allowed, as
+// their items may still be open. A series operation settles its own series.
+func (r Rule) validateSettles(l Posting, purposes map[string]bool) error {
+	if (l.Item == "settle") != (len(l.Settles) > 0) {
+		return fmt.Errorf("%s: %s: item: settle and settles go together", r.ID, l.Account)
+	}
+	for i, purpose := range l.Settles {
+		if !purposes[purpose] || slices.Contains(l.Settles[:i], purpose) {
+			return fmt.Errorf("%s: settles unknown or repeated purpose %q", r.ID, purpose)
+		}
+		if r.Series != nil && purpose != r.Purpose {
+			return fmt.Errorf("%s: a series operation settles only %s", r.ID, r.Purpose)
+		}
+	}
+	return nil
+}
+
 func overlap(a, b map[string]string) bool {
 	for k, v := range a {
 		if w, ok := b[k]; ok && v != w {

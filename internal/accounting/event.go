@@ -64,10 +64,12 @@ type Coverage struct {
 	Count int64             `json:"count,omitempty"`
 	Total string            `json:"total,omitempty"`
 }
+
+// Allocation settles part of what Item opened. The policy's settlement line
+// says for which purposes, as senders do not know how books recognize.
 type Allocation struct {
-	Item    string `json:"item"`
-	Purpose string `json:"purpose"`
-	Amount  string `json:"amount"`
+	Item   string `json:"item"`
+	Amount string `json:"amount"`
 }
 type Reference struct {
 	Relation string `json:"relation"`
@@ -205,14 +207,13 @@ func (e Event) Validate() error {
 			return fmt.Errorf("coverage total: %w", err)
 		}
 	}
-	seen := map[[2]string]bool{}
+	seen := map[string]bool{}
 	for _, a := range e.Allocations {
-		key := [2]string{a.Item, a.Purpose}
 		n, err := money.Parse(cur, a.Amount)
-		if err != nil || n.Minor == 0 || seen[key] {
-			return fmt.Errorf("invalid or duplicate allocation %s/%s", a.Item, a.Purpose)
+		if err != nil || n.Minor == 0 || seen[a.Item] {
+			return fmt.Errorf("invalid or duplicate allocation %s", a.Item)
 		}
-		seen[key] = true
+		seen[a.Item] = true
 	}
 	return nil
 }

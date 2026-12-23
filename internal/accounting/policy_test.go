@@ -144,7 +144,7 @@ func TestRejected(t *testing.T) {
 			e.Coverage = &Coverage{Scope: map[string]string{"a": "b"}, Count: 1, Total: "1"}
 			e.SourcePeriod = &Interval{"2026-12-01T00:00:00+09:00", "2027-01-01T00:00:00+09:00"}
 		},
-		func(e *Event) { e.Allocations = []Allocation{{"order:1", "agency_sale", "10000"}} },
+		func(e *Event) { e.Allocations = []Allocation{{"order:1", "10000"}} },
 	} {
 		e := event(t, "marketplace")
 		change(&e)

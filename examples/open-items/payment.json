@@ -9,5 +9,5 @@
   "amounts": {"amount": {"value": "15000"}},
   "parties": [{"role": "supplier", "id": "carrier:1"}],
   "coverage": {"items": ["transfer:1"]},
-  "allocations": [{"item": "order:1", "purpose": "outsourcing", "amount": "15000"}]
+  "allocations": [{"item": "order:1", "amount": "15000"}]
 }
