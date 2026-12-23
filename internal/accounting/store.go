@@ -23,8 +23,7 @@ var schema string
 
 // DB is satisfied by *pgx.Conn and *pgxpool.Pool. Every operation in this
 // package runs in its own transaction, so the CLI, the close worker and a
-// future API share the same application service. SubmitTx is the exception:
-// it registers events in a transaction of the caller.
+// server share the same application service.
 type DB interface {
 	Begin(ctx context.Context) (pgx.Tx, error)
 	BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error)
@@ -33,7 +32,6 @@ type DB interface {
 var (
 	ErrConflictingEvent = errors.New("event id already received with different contents")
 	ErrReplayMismatch   = errors.New("replay differs from the recorded decision")
-	ErrIsolation        = errors.New("accounting writes need a READ COMMITTED transaction")
 )
 
 // Roles of the accounting database besides osl_owner. Init creates all
@@ -466,63 +464,13 @@ func Submit(ctx context.Context, db DB, raws ...json.RawMessage) ([]Submission, 
 		results, quarantined, err = b.submit(ctx, tx)
 		return err
 	})
-	return b.outcome(results, quarantined, err)
-}
-
-// SubmitTx is Submit inside the caller's transaction: the events, decisions
-// and journals become permanent when the caller commits, together with its
-// own changes, and disappear when it rolls back.
-//
-// The entity stays locked until the caller's transaction ends, so other
-// accounting work of the entity waits. Submit last, commit promptly, and
-// submit several entities in a fixed order. The transaction must be READ
-// COMMITTED; any other level returns ErrIsolation.
-//
-// After an error the caller's transaction is still usable and holds none of
-// the batch. A batch rejected with ErrConflictingEvent has recorded its
-// conflicts in the transaction. A caller that rolls back loses that record
-// and must store it with RecordConflicts afterwards.
-func SubmitTx(ctx context.Context, tx pgx.Tx, raws ...json.RawMessage) ([]Submission, error) {
-	b, err := decodeBatch(raws)
 	if err != nil {
 		return nil, err
 	}
-	var level string
-	if err := tx.QueryRow(ctx, "SELECT current_setting('transaction_isolation')").Scan(&level); err != nil {
-		return nil, err
+	if quarantined {
+		return nil, fmt.Errorf("%w: batch rejected, inspect quarantine for entity %s", ErrConflictingEvent, b.entity)
 	}
-	if level != string(pgx.ReadCommitted) {
-		return nil, fmt.Errorf("%w, not %s", ErrIsolation, level)
-	}
-	var results []Submission
-	var quarantined bool
-	// Begin on a transaction sets a savepoint.
-	err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error {
-		results, quarantined, err = b.submit(ctx, sp)
-		return err
-	})
-	return b.outcome(results, quarantined, err)
-}
-
-// RecordConflicts quarantines the events of a batch that differ from
-// committed ones, in its own transaction, and reports whether there were
-// any. It never registers an event. Call it after rolling back a
-// transaction in which SubmitTx returned ErrConflictingEvent: until then
-// that transaction holds the entity lock this function waits for.
-func RecordConflicts(ctx context.Context, db DB, raws ...json.RawMessage) (bool, error) {
-	b, err := decodeBatch(raws)
-	if err != nil {
-		return false, err
-	}
-	var found bool
-	err = writeTx(ctx, db, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "SELECT osl_lock_entity($1)", b.entity); err != nil {
-			return err
-		}
-		found, err = quarantineConflicts(ctx, tx, b.events, b.raws)
-		return err
-	})
-	return found && err == nil, err
+	return results, nil
 }
 
 // batch is a decoded submission: events of one entity with their wire form.
@@ -616,16 +564,6 @@ func (b batch) submit(ctx context.Context, tx pgx.Tx) (results []Submission, qua
 		pending = next
 	}
 	return results, false, nil
-}
-
-func (b batch) outcome(results []Submission, quarantined bool, err error) ([]Submission, error) {
-	if err != nil {
-		return nil, err
-	}
-	if quarantined {
-		return nil, fmt.Errorf("%w: batch rejected, inspect quarantine for entity %s", ErrConflictingEvent, b.entity)
-	}
-	return results, nil
 }
 
 // book holds a book's policy versions, newest effective date first.
