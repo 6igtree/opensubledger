@@ -57,6 +57,6 @@ OpenSubledger を独立したサービスとして、利用する会社のプラ
 
 ## 影響
 
-- 呼び出し側のトランザクションで登録する `SubmitTx` と `RecordConflicts` は使わなくなるため、削除する（[#46](https://github.com/6igtree/opensubledger/issues/46)）。
+- 呼び出し側のトランザクションで登録する `SubmitTx` と `RecordConflicts` は使わなくなるため、削除した（[#46](https://github.com/6igtree/opensubledger/issues/46)）。
 - 登録の応答時間と同時実行が利用者に直接影響する。DB との往復（[#39](https://github.com/6igtree/opensubledger/issues/39)）と、締めの間の法人ロック（[#34](https://github.com/6igtree/opensubledger/issues/34)）を先に改善する。
 - 一覧の上限とページング（[#35](https://github.com/6igtree/opensubledger/issues/35)）、エラーの対応（[#36](https://github.com/6igtree/opensubledger/issues/36)）は、API を公開する前に決める。
