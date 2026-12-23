@@ -2,52 +2,36 @@ package accounting
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/6igtree/opensubledger/internal/contract"
 	"github.com/jackc/pgx/v5"
 )
 
-// Preflight the entire batch under the entity lock. Only conflicts with
-// committed facts belong in quarantine. Do not create any new facts when
-// the batch is rejected, even if a valid event precedes the conflict.
-func quarantineConflicts(ctx context.Context, tx pgx.Tx, events []Event, raws []json.RawMessage) (bool, error) {
-	rows, err := tx.Query(ctx, `SELECT i.ordinality-1 FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY AS i(payload,ordinality)
- JOIN accounting_events e ON e.entity=$1 AND e.source=i.payload->>'source' AND e.event_id=i.payload->>'id'
- WHERE e.payload<>i.payload`, events[0].Entity, events)
+// quarantine records content that differs from the registered event of the
+// same identity, once for each content.
+func quarantine(ctx context.Context, tx pgx.Tx, e Event) error {
+	normalized, err := e.MarshalJSON()
 	if err != nil {
-		return false, err
+		return err
 	}
-	indexes, err := pgx.CollectRows(rows, pgx.RowTo[int])
-	if err != nil {
-		return false, err
-	}
-	for _, i := range indexes {
-		e := events[i]
-		// The database derives the digest of the normalized content and
-		// keeps the first wire form of each content.
-		_, err = tx.Exec(ctx, `INSERT INTO event_quarantine(entity,source,event_id,payload,raw) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`,
-			e.Entity, e.Source, e.ID, e, []byte(raws[i]))
-		if err != nil {
-			return false, err
-		}
-	}
-	return len(indexes) > 0, nil
+	_, err = tx.Exec(ctx, `INSERT INTO event_quarantine(entity,source,event_id,normalized,normalization) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`,
+		e.Entity, e.Source, e.ID, normalized, contract.NormalizationVersion)
+	return err
 }
 
 type QuarantinedEvent struct {
-	Original          Event      `json:"original"`
-	Incoming          Event      `json:"incoming"`
-	OriginalRawDigest string     `json:"original_raw_digest"`
-	IncomingRawDigest string     `json:"incoming_raw_digest"`
-	Digest            string     `json:"digest"`
-	ReceivedAt        time.Time  `json:"received_at"`
-	Reason            string     `json:"dismissal_reason,omitempty"`
-	Reviewer          string     `json:"reviewer,omitempty"`
-	DecidedBy         string     `json:"decided_by,omitempty"`
-	DecidedAt         *time.Time `json:"decided_at,omitempty"`
+	Original       Event      `json:"original"`
+	Incoming       Event      `json:"incoming"`
+	OriginalDigest string     `json:"original_digest"`
+	Digest         string     `json:"digest"` // of the incoming event
+	ReceivedAt     time.Time  `json:"received_at"`
+	Reason         string     `json:"dismissal_reason,omitempty"`
+	Reviewer       string     `json:"reviewer,omitempty"`
+	DecidedBy      string     `json:"decided_by,omitempty"`
+	DecidedAt      *time.Time `json:"decided_at,omitempty"`
 }
 
 // Quarantine includes earlier conflicts that could affect this close.
@@ -61,7 +45,7 @@ func Quarantine(ctx context.Context, db DB, entity, book, month string) ([]Quara
 		if err := tx.QueryRow(ctx, "SELECT 1 FROM accounting_books WHERE entity=$1 AND book=$2", entity, book).Scan(&one); err != nil {
 			return err
 		}
-		rows, err := tx.Query(ctx, `SELECT e.payload,q.payload,e.digest,q.raw_digest,q.digest,q.received_at,
+		rows, err := tx.Query(ctx, `SELECT e.payload,q.payload,e.digest,q.digest,q.received_at,
  coalesce(d.reason,''),coalesce(d.reviewer,''),coalesce(d.decided_by,''),d.decided_at
  FROM osl_quarantine_scope($1,$2,$3::text::date) s
  JOIN event_quarantine q USING(entity,source,event_id,digest)

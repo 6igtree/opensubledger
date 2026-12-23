@@ -52,8 +52,9 @@ func TestQuarantine(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := Lookup(ctx, c, next.Entity, next.Source, next.ID); !errors.Is(err, pgx.ErrNoRows) {
-		t.Fatal("batch partially accepted", err)
+	// The conflict rejects only the event that has it.
+	if s, err := Lookup(ctx, c, next.Entity, next.Source, next.ID); err != nil || s.Books[0].Attempt != 1 {
+		t.Fatalf("%+v %v", s, err)
 	}
 	got, err := post(ctx, c, e)
 	must(err)
@@ -67,7 +68,7 @@ func TestQuarantine(t *testing.T) {
 	}
 	list, err := Quarantine(ctx, c, p.Entity, p.Book, r.Month)
 	must(err)
-	if len(list) != 1 || !reflect.DeepEqual(list[0].Original, e) || !reflect.DeepEqual(list[0].Incoming, changed) || list[0].IncomingRawDigest == list[0].OriginalRawDigest {
+	if len(list) != 1 || !reflect.DeepEqual(list[0].Original, e) || !reflect.DeepEqual(list[0].Incoming, changed) || list[0].Digest == list[0].OriginalDigest {
 		t.Fatal(list)
 	}
 	if got, err := Confirm(ctx, c, r.RunID); err != nil || got != "STALE" {
@@ -131,8 +132,10 @@ func TestQuarantineScopeAndHistory(t *testing.T) {
 	}
 	raw, err := json.MarshalIndent(x, "", "  ")
 	must(err)
-	if _, err = Submit(ctx, c, raw); !errors.Is(err, ErrConflictingEvent) {
-		t.Fatal(err)
+	outcomes, err := SubmitJSON(ctx, c, raw)
+	must(err)
+	if r := outcomes[0].Rejected; r == nil || r.Reason != RejectedConflict {
+		t.Fatalf("%+v", outcomes[0])
 	}
 	tokyo, err := Quarantine(ctx, c, p.Entity, "primary", "2026-12")
 	must(err)

@@ -29,7 +29,7 @@ func TestScenarios(t *testing.T) {
 		t.Helper()
 		raws, err := SplitEvents(read(file))
 		must(err)
-		subs, err := Submit(ctx, c, raws...)
+		subs, err := submitRaw(ctx, c, raws...)
 		must(err)
 		var out []BookResult
 		for _, s := range subs {
@@ -103,7 +103,7 @@ func TestScenarios(t *testing.T) {
 	}
 	s, err := Lookup(ctx, c, "demo", "billing", "invoice-2")
 	must(err)
-	if tax := s.Event.Taxes[0]; tax.CalculatedBy != "billing" || tax.Rate != "0.10" || tax.Status != "final" {
+	if tax := s.Event.Taxes[0]; tax.CalculatedBy != "billing" || tax.Rate != "0.1" || tax.Status != "final" {
 		t.Fatal(tax)
 	}
 

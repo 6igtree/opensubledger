@@ -6,7 +6,7 @@ Until the first stable release, any version may change the event schema, command
 
 First developer preview.
 
-- Accounting Event Schema v1 and versioned YAML policies, with an offline `preview`
+- An accounting event contract in Protobuf and versioned YAML policies, with an offline `preview`
 - Journals in PostgreSQL with duplicate protection, append-only records and replay
 - Partial settlement, corrections, full reversals and approved re-recognition
 - Late events, conflicting resends, out-of-order events and backfills into new books

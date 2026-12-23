@@ -54,29 +54,30 @@ CREATE TABLE accounting_policies (
  FOREIGN KEY (entity,book) REFERENCES accounting_books
 );
 
--- Facts, shared by every book of the entity. raw keeps the bytes received
--- and payload the normalized event, which identifies it. Type, time,
--- transaction and digest are derived here from payload and raw, never taken
--- from the writer, so every check that reads them sees the stored fact.
+-- Facts, shared by every book of the entity. normalized holds the bytes that
+-- identify an event, by the version of the normalization rules (ADR 0011).
+-- Payload, type, time, transaction and digest are derived here from those
+-- bytes, never taken from the writer, so every check sees the stored fact.
 CREATE TABLE accounting_events (
  entity text NOT NULL REFERENCES accounting_entities, source text NOT NULL, event_id text NOT NULL,
  event_type text NOT NULL, occurred_at timestamptz NOT NULL, transaction_id text,
- payload jsonb NOT NULL, raw bytea NOT NULL,
- digest text NOT NULL GENERATED ALWAYS AS ('sha256:'||encode(sha256(raw),'hex')) STORED,
+ normalized bytea NOT NULL, normalization integer NOT NULL CHECK (normalization>0), payload jsonb NOT NULL,
+ digest text NOT NULL GENERATED ALWAYS AS ('sha256:'||encode(sha256(normalized),'hex')) STORED,
  received_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ received_from text NOT NULL DEFAULT session_user CHECK (btrim(received_from)<>''),
  PRIMARY KEY (entity,source,event_id)
 );
 CREATE INDEX accounting_events_type_idx ON accounting_events(entity,event_type);
 CREATE INDEX accounting_events_transaction_idx ON accounting_events(entity,transaction_id) WHERE transaction_id IS NOT NULL;
 -- Conflicting resubmissions never replace facts or enter book processing.
--- digest identifies the normalized content a dismissal applies to; it and
--- the time are derived here like those of a fact.
+-- digest identifies the content a dismissal applies to. All is derived like
+-- that of a fact.
 CREATE TABLE event_quarantine (
  entity text NOT NULL, source text NOT NULL, event_id text NOT NULL,
  digest text NOT NULL, occurred_at timestamptz NOT NULL,
- payload jsonb NOT NULL, raw bytea NOT NULL,
- raw_digest text NOT NULL GENERATED ALWAYS AS ('sha256:'||encode(sha256(raw),'hex')) STORED,
+ normalized bytea NOT NULL, normalization integer NOT NULL CHECK (normalization>0), payload jsonb NOT NULL,
  received_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ received_from text NOT NULL DEFAULT session_user CHECK (btrim(received_from)<>''),
  PRIMARY KEY(entity,source,event_id,digest),
  FOREIGN KEY(entity,source,event_id) REFERENCES accounting_events
 );
@@ -93,29 +94,45 @@ CREATE TABLE quarantine_dismissals (
 -- exactly: a rounded time could move an event across midnight.
 CREATE FUNCTION osl_event_time(payload jsonb, ent text, src text, eid text) RETURNS timestamptz LANGUAGE plpgsql STABLE AS $$
 BEGIN
- IF payload->>'entity' IS DISTINCT FROM ent OR payload->>'source' IS DISTINCT FROM src OR payload->>'id' IS DISTINCT FROM eid THEN
+ IF payload->>'entity' IS DISTINCT FROM ent OR payload->>'source' IS DISTINCT FROM src OR payload->>'eventId' IS DISTINCT FROM eid THEN
   RAISE EXCEPTION 'payload does not describe event %/%/%', ent, src, eid;
  END IF;
- IF NOT coalesce(payload->>'occurred_at' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?(Z|[+-][0-9]{2}:[0-9]{2})$',false) THEN
-  RAISE EXCEPTION 'occurred_at of %/%/% is not an instant with at most microseconds', ent, src, eid;
+ IF NOT coalesce(payload->>'occurredAt' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{3}([0-9]{3})?)?Z$',false) THEN
+  RAISE EXCEPTION 'occurredAt of %/%/% is not a normalized instant with at most microseconds', ent, src, eid;
  END IF;
- RETURN (payload->>'occurred_at')::timestamptz;
+ RETURN (payload->>'occurredAt')::timestamptz;
 END $$;
+
+-- The references and settlements of a payload in the core's terms: kind is
+-- event, document or external, and item is what osl_allocation_keys holds.
+CREATE FUNCTION osl_references(payload jsonb) RETURNS TABLE(relation text,kind text,source text,id text) LANGUAGE sql IMMUTABLE AS $$
+ SELECT lower(replace(r->>'relation','RELATION_','')),
+  CASE WHEN r ? 'event' THEN 'event' WHEN r ? 'document' THEN 'document' ELSE 'external' END,
+  r#>>'{event,source}',coalesce(r#>>'{event,eventId}',r#>>'{document,recordId}',r#>>'{external,recordId}')
+ FROM jsonb_array_elements(payload->'references') r
+$$;
+CREATE FUNCTION osl_settlements(payload jsonb) RETURNS TABLE(n bigint,item text,amount numeric) LANGUAGE sql IMMUTABLE AS $$
+ SELECT n,coalesce(s->>'itemKey','adjustment/'||(s#>>'{adjustment,source}')||'/'||(s#>>'{adjustment,eventId}')),(s->>'amount')::numeric
+ FROM jsonb_array_elements(payload->'settlements') WITH ORDINALITY x(s,n)
+$$;
+
 CREATE FUNCTION osl_derive_event() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
+ NEW.payload := convert_from(NEW.normalized,'UTF8')::jsonb;
  NEW.occurred_at := osl_event_time(NEW.payload,NEW.entity,NEW.source,NEW.event_id);
  NEW.event_type := NEW.payload->>'type';
- NEW.transaction_id := NEW.payload->>'transaction_id';
+ NEW.transaction_id := NEW.payload->>'transactionId';
  RETURN NEW;
 END $$;
 CREATE TRIGGER derive_event BEFORE INSERT ON accounting_events FOR EACH ROW EXECUTE FUNCTION osl_derive_event();
 -- The digest is computed before ON CONFLICT compares keys, so the same
--- normalized content is quarantined once, with its first wire form.
+-- content is quarantined once.
 CREATE FUNCTION osl_derive_quarantine() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  PERFORM osl_lock_entity(NEW.entity);
+ NEW.payload := convert_from(NEW.normalized,'UTF8')::jsonb;
  NEW.occurred_at := osl_event_time(NEW.payload,NEW.entity,NEW.source,NEW.event_id);
- NEW.digest := 'sha256:'||encode(sha256(convert_to(NEW.payload::text,'UTF8')),'hex');
+ NEW.digest := 'sha256:'||encode(sha256(NEW.normalized),'hex');
  RETURN NEW;
 END $$;
 CREATE TRIGGER derive_quarantine BEFORE INSERT ON event_quarantine
@@ -177,8 +194,8 @@ CREATE VIEW osl_processing AS
 
 CREATE FUNCTION osl_policy_date(fact jsonb,occurred timestamptz,zone_name text,basis text)
 RETURNS date LANGUAGE sql STABLE AS $$
- SELECT CASE WHEN basis='source_period_end' AND fact->'source_period' IS NOT NULL
-  THEN (((fact#>>'{source_period,to}')::timestamptz-interval '1 microsecond') AT TIME ZONE zone_name)::date
+ SELECT CASE WHEN basis='source_period_end' AND fact->'period' IS NOT NULL
+  THEN (((fact#>>'{period,end}')::timestamptz-interval '1 microsecond') AT TIME ZONE zone_name)::date
   ELSE (occurred AT TIME ZONE zone_name)::date END
 $$;
 
@@ -331,7 +348,7 @@ CREATE TABLE counterparty_refs (
 );
 
 CREATE TABLE reinstatement_requests (
- entity text, book text NOT NULL, operation_id text, payload jsonb NOT NULL, raw bytea NOT NULL,
+ entity text, book text NOT NULL, operation_id text, normalized bytea NOT NULL, payload jsonb NOT NULL,
  decision jsonb NOT NULL, policy_version bigint NOT NULL, accounting_date date NOT NULL,
  reversal_id bigint NOT NULL REFERENCES accounting_recognitions(id), digest text NOT NULL,
  requested_by text NOT NULL, requested_at timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -587,18 +604,19 @@ CREATE FUNCTION osl_request_reinstatement() RETURNS trigger LANGUAGE plpgsql AS 
 DECLARE proposal jsonb; last_kind text; last_date date;
 BEGIN
  PERFORM osl_lock_entity(NEW.entity);
+ NEW.payload := convert_from(NEW.normalized,'UTF8')::jsonb;
  IF EXISTS(SELECT FROM backfill_requests WHERE entity=NEW.entity AND operation_id=NEW.operation_id)
  OR EXISTS(SELECT FROM event_resolutions WHERE entity=NEW.entity AND operation_id=NEW.operation_id) OR EXISTS(SELECT FROM event_processing WHERE entity=NEW.entity AND operation_id=NEW.operation_id) THEN
   RAISE EXCEPTION 'operation already used';
  END IF;
  proposal:=NEW.decision#>'{recognitions,0}';
  IF NEW.payload->>'source' IS DISTINCT FROM 'osl.reinstatement'
- OR NEW.payload->>'entity' IS DISTINCT FROM NEW.entity OR NEW.payload->>'id' IS DISTINCT FROM NEW.operation_id
+ OR NEW.payload->>'entity' IS DISTINCT FROM NEW.entity OR NEW.payload->>'eventId' IS DISTINCT FROM NEW.operation_id
  OR jsonb_array_length(NEW.decision->'recognitions') IS DISTINCT FROM 1
  OR proposal->>'kind' IS DISTINCT FROM 're_recognition'
  OR nullif(btrim(NEW.payload#>>'{attributes,reason_code}'),'') IS NULL
- OR NOT EXISTS(SELECT FROM jsonb_array_elements(NEW.payload->'references') x
-  WHERE x->>'relation'='supports' AND x->>'type' IN ('document','external') AND btrim(x->>'id')<>'') THEN
+ OR NOT EXISTS(SELECT FROM osl_references(NEW.payload) x
+  WHERE x.relation='supports' AND x.kind IN ('document','external') AND btrim(x.id)<>'') THEN
   RAISE EXCEPTION 'invalid reinstatement request or missing evidence';
  END IF;
  NEW.policy_version:=(NEW.decision->>'policy_version')::bigint;
@@ -648,7 +666,7 @@ CREATE VIEW osl_reinstatements AS
 CREATE FUNCTION osl_check_reinstatement_event() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF NOT EXISTS (SELECT FROM osl_reinstatements q WHERE q.entity=NEW.entity AND q.operation_id=NEW.event_id
-   AND q.status='POSTED' AND q.raw=NEW.raw AND q.payload=NEW.payload) THEN
+   AND q.status='POSTED' AND q.normalized=NEW.normalized) THEN
   RAISE EXCEPTION 'manual event without posted reinstatement';
  END IF;
  RETURN NULL;
@@ -747,12 +765,12 @@ $$;
 -- does, so even a direct writer cannot bypass ordering by omitting index rows.
 CREATE VIEW osl_series_operations AS
  SELECT e.entity,p.book,p.version,e.source,e.event_id,e.occurred_at,e.received_at,
-  ref->>'source' AS ref_source,ref->>'id' AS ref_id,rule->>'purpose' AS purpose,
-  ref->>'relation'='reverses' AND NOT e.payload ? 'amounts' AS derived
+  ref.source AS ref_source,ref.id AS ref_id,rule->>'purpose' AS purpose,
+  ref.relation='reverses' AND NOT e.payload ? 'amounts' AS derived
  FROM accounting_events e JOIN accounting_policies p USING(entity)
- CROSS JOIN jsonb_array_elements(e.payload->'references') ref
+ CROSS JOIN osl_references(e.payload) ref
  CROSS JOIN jsonb_array_elements(p.definition->'rules') rule
- WHERE ref->>'type'='event' AND ref->>'relation' IN ('corrects','reverses')
+ WHERE ref.kind='event' AND ref.relation IN ('corrects','reverses')
  AND rule->'series'->>'op' IN ('adjust','reverse') AND rule->>'event'=e.event_type
  AND coalesce(e.payload->'attributes','{}') @> coalesce(rule->'conditions','{}');
 
@@ -798,8 +816,8 @@ CREATE VIEW osl_dependency_queue AS
   CASE WHEN p.policy_version IS DISTINCT FROM osl_policy_in_force(p.entity,p.book,p.accounting_date) THEN 'DEPENDENCY_POLICY_CHANGED'
    WHEN p.processed_at <= statement_timestamp()-interval '24 hours' THEN 'DEPENDENCY_TIMEOUT'
    WHEN (NOT EXISTS (
-    SELECT FROM jsonb_array_elements(e.payload->'allocations') a WHERE NOT EXISTS (
-     SELECT FROM osl_allocation_keys c WHERE (c.entity,c.book,c.key)=(p.entity,p.book,a->>'item')
+    SELECT FROM osl_settlements(e.payload) a WHERE NOT EXISTS (
+     SELECT FROM osl_allocation_keys c WHERE (c.entity,c.book,c.key)=(p.entity,p.book,a.item)
      AND c.purpose IN (SELECT osl_settles(p.entity,p.book,p.policy_version,p.source,p.event_id))))
     OR osl_ignores_allocations(p.entity,p.book,p.policy_version,p.source,p.event_id))
    AND NOT EXISTS (
@@ -814,13 +832,12 @@ CREATE VIEW osl_dependency_queue AS
  AND NOT EXISTS (SELECT FROM event_processing n WHERE (n.entity,n.book,n.source,n.event_id)=(p.entity,p.book,p.source,p.event_id) AND n.attempt>p.attempt)
  AND NOT EXISTS (SELECT FROM event_resolutions x WHERE (x.entity,x.book,x.source,x.event_id,x.attempt)=(p.entity,p.book,p.source,p.event_id,p.attempt) AND x.posting_date IS NULL);
 
--- Only duplicate adjudication compares decimal values. Intake still uses
--- the untouched payload, including its original decimal spelling.
-CREATE FUNCTION osl_duplicate_amounts(fact jsonb) RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$
- SELECT jsonb_build_array(
-  (SELECT jsonb_object_agg(key,(value->>'value')::numeric) FROM jsonb_each(fact->'amounts')),
-  (SELECT jsonb_agg(jsonb_set(part,'{amount}',to_jsonb((part->>'amount')::numeric)) ORDER BY n)
-   FROM jsonb_array_elements(fact->'allocations') WITH ORDINALITY a(part,n)))
+-- What two notices of one fact must have in common. Their identity, time and
+-- references may differ, and one may leave out an amount's tax treatment.
+-- Normalization has already removed differences of writing.
+CREATE FUNCTION osl_duplicate_content(payload jsonb) RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$
+ SELECT payload-ARRAY['source','eventId','occurredAt','transactionId','references','amounts']||jsonb_build_object('amounts',
+  (SELECT jsonb_object_agg(key,value->'value') FROM jsonb_each(payload->'amounts')))
 $$;
 
 CREATE FUNCTION osl_resolve(ent text,bk text,src text,eid text,n integer,op text,target date,v bigint,who text,why text)
@@ -860,13 +877,10 @@ BEGIN
     IS DISTINCT FROM
     (SELECT jsonb_agg(osl_recognition_json(r.id)-'rule' ORDER BY r.purpose COLLATE "C")
      FROM accounting_recognitions r WHERE (r.entity,r.book,r.source,r.event_id)=
-     (ent,bk,existing->>'source',existing->>'id')) THEN
+     (ent,bk,existing->>'source',existing->>'eventId')) THEN
    RAISE EXCEPTION 'expected recognitions differ from posted recognitions';
   END IF;
-  IF (original->'dimensions',original->'source_period',original->'taxes',osl_duplicate_amounts(original))
-    IS DISTINCT FROM (existing->'dimensions',existing->'source_period',existing->'taxes',osl_duplicate_amounts(existing))
-   OR (original->'coverage',original->'currency',original->'parties',original->'type',original->'attributes')
-   IS DISTINCT FROM (existing->'coverage',existing->'currency',existing->'parties',existing->'type',existing->'attributes') THEN
+  IF osl_duplicate_content(original) IS DISTINCT FROM osl_duplicate_content(existing) THEN
    RAISE EXCEPTION 'partial or differing coverage cannot be dismissed';
   END IF;
  END IF;
@@ -966,12 +980,12 @@ BEGIN
  SELECT payload INTO STRICT fact FROM accounting_events
  WHERE (entity,source,event_id)=(NEW.entity,NEW.source,NEW.event_id);
  settlements:=jsonb_path_query_array(NEW.plan,'$[*].lines[*] ? (@.item == "settle")');
- IF jsonb_array_length(settlements)>0 OR (fact ? 'allocations'
+ IF jsonb_array_length(settlements)>0 OR (fact ? 'settlements'
   AND NOT osl_ignores_allocations(NEW.entity,NEW.book,NEW.policy_version,NEW.source,NEW.event_id)) THEN
-  IF jsonb_array_length(settlements)<>1 OR NOT fact ? 'allocations' OR EXISTS (
-   SELECT FROM jsonb_array_elements(fact->'allocations') WITH ORDINALITY f(part,n)
+  IF jsonb_array_length(settlements)<>1 OR NOT fact ? 'settlements' OR EXISTS (
+   SELECT FROM osl_settlements(fact) f
    FULL JOIN jsonb_array_elements(settlements#>'{0,allocations}') WITH ORDINALITY s(part,n) USING(n)
-   WHERE (f.part->>'item',(f.part->>'amount')::numeric)
+   WHERE (f.item,f.amount)
     IS DISTINCT FROM (s.part->>'item',(s.part->>'amount')::numeric)
   ) THEN RAISE EXCEPTION 'settlement allocations differ from event'; END IF;
   IF EXISTS (
@@ -1003,7 +1017,7 @@ END $$;
 -- A recognition needs an active purpose with the same coverage in the
 -- policy version its decision pinned.
 CREATE FUNCTION osl_check_recognition() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
-DECLARE op jsonb; fact jsonb; origin jsonb; remaining numeric; expected numeric; rel text; posting_date date; latest date;
+DECLARE op jsonb; fact jsonb; origin record; remaining numeric; expected numeric; rel text; posting_date date; latest date;
 BEGIN
  PERFORM osl_require_current(NEW.entity,NEW.book,NEW.source,NEW.event_id);
  IF NOT EXISTS (SELECT FROM accounting_decisions d
@@ -1036,9 +1050,8 @@ BEGIN
   RAISE EXCEPTION 'series operation does not match policy';
  END IF;
  rel:=CASE NEW.kind WHEN 'reversal' THEN 'reverses' ELSE 'corrects' END;
- SELECT x INTO STRICT origin FROM jsonb_array_elements(fact->'references') x
- WHERE x->>'relation' IN ('corrects','reverses');
- IF origin->>'type' IS DISTINCT FROM 'event' OR origin->>'relation' IS DISTINCT FROM rel THEN
+ SELECT * INTO STRICT origin FROM osl_references(fact) x WHERE x.relation IN ('corrects','reverses');
+ IF origin.kind IS DISTINCT FROM 'event' OR origin.relation IS DISTINCT FROM rel THEN
   RAISE EXCEPTION 'wrong series reference';
  END IF;
  expected:=(fact->'amounts'->(op->>'amount')->>'value')::numeric;
@@ -1054,9 +1067,9 @@ BEGIN
  -- Serialize changes against the immutable initial recognition.
  SELECT id INTO NEW.series_id FROM accounting_recognitions
  WHERE (entity,book,purpose,currency)=(NEW.entity,NEW.book,NEW.purpose,NEW.currency)
- AND source=origin->>'source' AND event_id=origin->>'id' AND kind='initial' FOR UPDATE;
+ AND source=origin.source AND event_id=origin.id AND kind='initial' FOR UPDATE;
  IF NOT FOUND THEN
-  IF osl_origin_pending(NEW.entity,NEW.book,origin->>'source',origin->>'id',NEW.purpose) THEN
+  IF osl_origin_pending(NEW.entity,NEW.book,origin.source,origin.id,NEW.purpose) THEN
    RAISE EXCEPTION 'missing series origin' USING ERRCODE='OSL11';
   END IF;
   RAISE EXCEPTION 'SERIES_ORIGIN_MISSING' USING ERRCODE='OSL07';
@@ -1077,13 +1090,13 @@ BEGIN
  -- A reversal after reinstatement must identify the latest approved
  -- generation. The reverses reference still identifies the original.
  IF NEW.kind='reversal' AND
-  ARRAY(SELECT x->>'id' FROM jsonb_array_elements(fact->'references') x
-    WHERE x->>'relation'='relates_to' AND x->>'type'='event' AND x->>'source'='osl.reinstatement'
+  ARRAY(SELECT x.id FROM osl_references(fact) x
+    WHERE x.relation='relates_to' AND x.kind='event' AND x.source='osl.reinstatement'
     -- Ignore only proven sibling series of this same original event.
     AND NOT EXISTS (SELECT FROM accounting_recognitions g JOIN accounting_recognitions root ON root.id=g.series_id
-     WHERE (g.entity,g.source,g.event_id)=(NEW.entity,'osl.reinstatement',x->>'id')
+     WHERE (g.entity,g.source,g.event_id)=(NEW.entity,'osl.reinstatement',x.id)
      AND g.kind='re_recognition' AND g.series_id<>NEW.series_id
-     AND (root.source,root.event_id)=(origin->>'source',origin->>'id')))
+     AND (root.source,root.event_id)=(origin.source,origin.id)))
   IS DISTINCT FROM ARRAY(SELECT r.event_id FROM accounting_recognitions r
     WHERE r.series_id=NEW.series_id AND r.kind='re_recognition' ORDER BY r.id DESC LIMIT 1) THEN
   RAISE EXCEPTION 'SERIES_GENERATION_CONFLICT' USING ERRCODE='OSL07';

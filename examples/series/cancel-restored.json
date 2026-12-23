@@ -1,23 +1,15 @@
 {
-  "schema": "opensubledger.accounting-event.v1",
   "entity": "series_demo",
   "source": "projects",
-  "id": "cancel2",
+  "eventId": "cancel2",
   "type": "fee.reverse",
-  "occurred_at": "2026-12-16T10:00:00+09:00",
+  "occurredAt": "2026-12-16T10:00:00+09:00",
   "currency": "JPY",
   "references": [
+    {"relation": "RELATION_REVERSES", "event": {"source": "projects", "eventId": "e3"}},
     {
-      "relation": "reverses",
-      "type": "event",
-      "source": "projects",
-      "id": "e3"
-    },
-    {
-      "relation": "relates_to",
-      "type": "event",
-      "source": "osl.reinstatement",
-      "id": "restore"
+      "relation": "RELATION_RELATES_TO",
+      "event": {"source": "osl.reinstatement", "eventId": "restore"}
     }
   ]
 }

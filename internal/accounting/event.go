@@ -1,119 +1,317 @@
 package accounting
 
 import (
-	"bytes"
-	"encoding/json"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
+	"strings"
 	"time"
 
+	pb "github.com/6igtree/opensubledger/gen/opensubledger/v1alpha1"
+	"github.com/6igtree/opensubledger/internal/contract"
 	"github.com/6igtree/opensubledger/internal/money"
-	"github.com/6igtree/opensubledger/spec"
-	"github.com/santhosh-tekuri/jsonschema/v6"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// Event is Accounting Event Schema v1. It holds upstream facts only: books,
-// accounting dates, accounts and journals are decided by each book's policy.
+// Event is an accounting event as the core works with it. The contract is
+// the Protobuf message AccountingEvent: JSON of an Event, in the database and
+// in output, is the normalized form of that message.
 type Event struct {
-	Schema        string                `json:"schema"`
-	Entity        string                `json:"entity"`
-	Source        string                `json:"source"`
-	ID            string                `json:"id"`
-	Type          string                `json:"type"`
-	OccurredAt    string                `json:"occurred_at"`
-	SourcePeriod  *Interval             `json:"source_period,omitempty"`
-	Currency      string                `json:"currency,omitempty"`
-	Amounts       map[string]AmountFact `json:"amounts,omitempty"`
-	Taxes         []Tax                 `json:"taxes,omitempty"`
-	Parties       []PartyRole           `json:"parties,omitempty"`
-	Coverage      *Coverage             `json:"coverage,omitempty"`
-	Allocations   []Allocation          `json:"allocations,omitempty"`
-	References    []Reference           `json:"references,omitempty"`
-	Attributes    map[string]string     `json:"attributes,omitempty"`
-	Dimensions    map[string]string     `json:"dimensions,omitempty"`
-	TransactionID string                `json:"transaction_id,omitempty"`
+	Entity        string
+	Source        string
+	ID            string
+	Type          string
+	OccurredAt    string // RFC 3339
+	SourcePeriod  *Interval
+	Currency      string
+	Amounts       map[string]AmountFact
+	Taxes         []Tax
+	Parties       []PartyRole
+	Coverage      *Coverage
+	Allocations   []Allocation
+	References    []Reference
+	Attributes    map[string]string
+	Dimensions    map[string]string
+	TransactionID string
 }
 
+// Interval is the period a fact is about, up to but not including To.
 type Interval struct {
-	From string `json:"from"`
-	To   string `json:"to"`
+	From string
+	To   string
 }
 type AmountFact struct {
-	Value        string `json:"value"`
-	TaxInclusion string `json:"tax_inclusion,omitempty"`
+	Value        string
+	TaxInclusion string
 }
 type Tax struct {
-	AppliesTo    string `json:"applies_to"`
-	TaxAmount    string `json:"tax_amount,omitempty"`
-	TaxableBase  string `json:"taxable_base,omitempty"`
-	Rate         string `json:"rate,omitempty"`
-	Code         string `json:"code,omitempty"`
-	Category     string `json:"category,omitempty"`
-	CalculatedBy string `json:"calculated_by"`
-	Status       string `json:"status"`
-	Evidence     string `json:"evidence,omitempty"`
+	AppliesTo    string
+	TaxAmount    string
+	TaxableBase  string
+	Rate         string
+	Code         string
+	Category     string
+	CalculatedBy string
+	Status       string
+	Evidence     string
 }
 type PartyRole struct {
-	Role string `json:"role"`
-	ID   string `json:"id"`
+	Role string
+	ID   string
 }
+
+// Coverage has Items, or Scope for the event's SourcePeriod.
 type Coverage struct {
-	Items []string          `json:"items,omitempty"`
-	Scope map[string]string `json:"scope,omitempty"`
-	Count int64             `json:"count,omitempty"`
-	Total string            `json:"total,omitempty"`
+	Items []string
+	Scope map[string]string
+	Count int64
+	Total string
 }
 
 // Allocation settles part of what Item opened. The policy's settlement line
-// says for which purposes, as senders do not know how books recognize.
+// says for which purposes, as senders do not know how books recognize. Item
+// is a coverage key, or adjustment/<source>/<id> for an adjusting event.
 type Allocation struct {
 	Item   string `json:"item"`
 	Amount string `json:"amount"`
 }
 type Reference struct {
-	Relation string `json:"relation"`
-	Type     string `json:"type"`
-	Source   string `json:"source,omitempty"`
-	ID       string `json:"id"`
-	Digest   string `json:"digest,omitempty"`
+	Relation string
+	Type     string // event, document or external
+	Source   string
+	ID       string
+	Digest   string // sha256:<hex>
 }
 
 var token = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$`)
 
-var eventSchema = func() *jsonschema.Schema {
-	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(spec.AccountingEventV1))
+const adjustmentItem = "adjustment/"
+
+// The core's names of enum values are the contract's without their prefix.
+func enumName(prefix, value string) string {
+	if value = strings.TrimPrefix(value, prefix); value == "UNSPECIFIED" {
+		return ""
+	}
+	return strings.ToLower(value)
+}
+
+func enumValue(values map[string]int32, prefix, name string) (int32, error) {
+	if name == "" {
+		return 0, nil
+	}
+	v, ok := values[prefix+strings.ToUpper(name)]
+	if !ok {
+		return 0, fmt.Errorf("unknown value %q", name)
+	}
+	return v, nil
+}
+
+// fromProto reads a message that passed the contract's checks.
+func fromProto(m *pb.AccountingEvent) Event {
+	e := Event{Entity: m.GetEntity(), Source: m.GetSource(), ID: m.GetEventId(), Type: m.GetType(),
+		OccurredAt: formatInstant(m.GetOccurredAt()), Currency: m.GetCurrency(),
+		Attributes: m.GetAttributes(), Dimensions: m.GetDimensions(), TransactionID: m.GetTransactionId()}
+	if p := m.GetPeriod(); p != nil {
+		e.SourcePeriod = &Interval{formatInstant(p.GetStart()), formatInstant(p.GetEnd())}
+	}
+	for name, a := range m.GetAmounts() {
+		if e.Amounts == nil {
+			e.Amounts = map[string]AmountFact{}
+		}
+		e.Amounts[name] = AmountFact{a.GetValue(), enumName("TAX_INCLUSION_", a.GetTaxInclusion().String())}
+	}
+	for _, t := range m.GetTaxes() {
+		e.Taxes = append(e.Taxes, Tax{t.GetAppliesTo(), t.GetTaxAmount(), t.GetTaxableBase(), t.GetRate(), t.GetCode(),
+			t.GetCategory(), t.GetCalculatedBy(), enumName("TAX_STATUS_", t.GetStatus().String()), t.GetEvidence()})
+	}
+	for _, p := range m.GetParties() {
+		e.Parties = append(e.Parties, PartyRole{p.GetRole(), p.GetPartyId()})
+	}
+	if items := m.GetCoverage().GetItems(); items != nil {
+		e.Coverage = &Coverage{Items: items.GetKeys()}
+	}
+	if a := m.GetCoverage().GetAggregate(); a != nil {
+		e.Coverage = &Coverage{Scope: a.GetScope(), Count: a.GetCount(), Total: a.GetTotal()}
+	}
+	for _, s := range m.GetSettlements() {
+		item := s.GetItemKey()
+		if a := s.GetAdjustment(); a != nil {
+			item = adjustmentItem + a.GetSource() + "/" + a.GetEventId()
+		}
+		e.Allocations = append(e.Allocations, Allocation{item, s.GetAmount()})
+	}
+	for _, r := range m.GetReferences() {
+		out := Reference{Relation: enumName("RELATION_", r.GetRelation().String())}
+		record := r.GetDocument()
+		switch {
+		case r.GetEvent() != nil:
+			out.Type, out.Source, out.ID = "event", r.GetEvent().GetSource(), r.GetEvent().GetEventId()
+		case record != nil:
+			out.Type = "document"
+		default:
+			out.Type, record = "external", r.GetExternal()
+		}
+		if record != nil {
+			out.ID = record.GetRecordId()
+			if len(record.GetSha256()) > 0 {
+				out.Digest = "sha256:" + hex.EncodeToString(record.GetSha256())
+			}
+		}
+		e.References = append(e.References, out)
+	}
+	return e
+}
+
+// Proto returns the event as the contract's message. It fails on values that
+// the message cannot express and does not check the contract's rules.
+func (e Event) Proto() (*pb.AccountingEvent, error) {
+	at, err := parseTimestamp(e.OccurredAt)
 	if err != nil {
-		panic(err)
+		return nil, fmt.Errorf("occurred_at: %w", err)
 	}
-	c := jsonschema.NewCompiler()
-	const url = "accounting-event.v1.schema.json"
-	if err = c.AddResource(url, doc); err != nil {
-		panic(err)
+	m := &pb.AccountingEvent{Entity: e.Entity, Source: e.Source, EventId: e.ID, Type: e.Type, OccurredAt: at, Currency: e.Currency,
+		Attributes: e.Attributes, Dimensions: e.Dimensions, TransactionId: e.TransactionID}
+	for name, a := range e.Amounts {
+		if m.Amounts == nil {
+			m.Amounts = map[string]*pb.Amount{}
+		}
+		inclusion, err := enumValue(pb.TaxInclusion_value, "TAX_INCLUSION_", a.TaxInclusion)
+		if err != nil {
+			return nil, fmt.Errorf("amount %s: tax inclusion: %w", name, err)
+		}
+		m.Amounts[name] = &pb.Amount{Value: a.Value, TaxInclusion: pb.TaxInclusion(inclusion)}
 	}
-	return c.MustCompile(url)
-}()
+	for _, t := range e.Taxes {
+		status, err := enumValue(pb.TaxStatus_value, "TAX_STATUS_", t.Status)
+		if err != nil {
+			return nil, fmt.Errorf("tax status: %w", err)
+		}
+		m.Taxes = append(m.Taxes, &pb.Tax{AppliesTo: t.AppliesTo, TaxAmount: t.TaxAmount, TaxableBase: t.TaxableBase, Rate: t.Rate,
+			Code: t.Code, Category: t.Category, CalculatedBy: t.CalculatedBy, Status: pb.TaxStatus(status), Evidence: t.Evidence})
+	}
+	for _, p := range e.Parties {
+		m.Parties = append(m.Parties, &pb.Party{Role: p.Role, PartyId: p.ID})
+	}
+	if p := e.SourcePeriod; p != nil {
+		start, err1 := parseTimestamp(p.From)
+		end, err2 := parseTimestamp(p.To)
+		if err := errors.Join(err1, err2); err != nil {
+			return nil, fmt.Errorf("source period: %w", err)
+		}
+		m.Period = &pb.Period{Start: start, End: end}
+	}
+	switch c := e.Coverage; {
+	case c == nil:
+	case c.Scope != nil && c.Items != nil:
+		return nil, errors.New("coverage has either items or a scope")
+	case c.Scope != nil:
+		m.Coverage = &pb.Coverage{Covered: &pb.Coverage_Aggregate{Aggregate: &pb.Aggregate{Scope: c.Scope, Count: c.Count, Total: c.Total}}}
+	default:
+		m.Coverage = &pb.Coverage{Covered: &pb.Coverage_Items{Items: &pb.Items{Keys: c.Items}}}
+	}
+	for _, a := range e.Allocations {
+		s := &pb.Settlement{Amount: a.Amount}
+		if rest, ok := strings.CutPrefix(a.Item, adjustmentItem); ok {
+			source, id, ok := strings.Cut(rest, "/")
+			if !ok {
+				return nil, fmt.Errorf("allocation %q names no adjusting event", a.Item)
+			}
+			s.Target = &pb.Settlement_Adjustment{Adjustment: &pb.EventReference{Source: source, EventId: id}}
+		} else {
+			s.Target = &pb.Settlement_ItemKey{ItemKey: a.Item}
+		}
+		m.Settlements = append(m.Settlements, s)
+	}
+	for _, r := range e.References {
+		relation, err := enumValue(pb.Relation_value, "RELATION_", r.Relation)
+		if err != nil {
+			return nil, fmt.Errorf("reference relation: %w", err)
+		}
+		out := &pb.Reference{Relation: pb.Relation(relation)}
+		record := &pb.RecordReference{RecordId: r.ID}
+		if r.Digest != "" {
+			if record.Sha256, err = hex.DecodeString(strings.TrimPrefix(r.Digest, "sha256:")); err != nil {
+				return nil, fmt.Errorf("reference digest: %w", err)
+			}
+		}
+		switch r.Type {
+		case "event":
+			out.Target = &pb.Reference_Event{Event: &pb.EventReference{Source: r.Source, EventId: r.ID}}
+		case "document":
+			out.Target = &pb.Reference_Document{Document: record}
+		case "external":
+			out.Target = &pb.Reference_External{External: record}
+		default:
+			return nil, fmt.Errorf("unknown reference type %q", r.Type)
+		}
+		m.References = append(m.References, out)
+	}
+	return m, nil
+}
 
-// ErrSchema marks input that violates the published JSON Schema.
-var ErrSchema = errors.New("accounting event v1 schema violation")
+// MarshalJSON writes the normalized form.
+func (e Event) MarshalJSON() ([]byte, error) {
+	m, err := e.Proto()
+	if err != nil {
+		return nil, err
+	}
+	n, err := contract.Normalize(m)
+	return n.JSON, err
+}
 
-// DecodeEvent accepts exactly one JSON value that satisfies the public schema
-// and the semantic checks the schema cannot express.
-func DecodeEvent(raw []byte) (Event, error) {
-	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
+// UnmarshalJSON reads what MarshalJSON wrote. Use DecodeEvent for input.
+func (e *Event) UnmarshalJSON(raw []byte) error {
+	m, err := contract.FromJSON(raw)
+	if err != nil {
+		return err
+	}
+	*e = fromProto(m)
+	return nil
+}
+
+// newEvent checks a message and returns its normalized event. Rejections are
+// final: the same message can never be registered.
+func newEvent(m *pb.AccountingEvent) (Event, error) {
+	problems, err := contract.Check(m)
 	if err != nil {
 		return Event{}, err
 	}
-	if err = eventSchema.Validate(doc); err != nil {
-		return Event{}, fmt.Errorf("%w: %v", ErrSchema, err)
+	if len(problems) > 0 {
+		return Event{}, invalid(problems...)
+	}
+	n, err := contract.Normalize(m)
+	if err != nil {
+		return Event{}, err
 	}
 	var e Event
-	d := json.NewDecoder(bytes.NewReader(raw))
-	d.DisallowUnknownFields()
-	if err = d.Decode(&e); err != nil {
-		return Event{}, err
+	if err := e.UnmarshalJSON(n.JSON); err != nil {
+		return Event{}, fmt.Errorf("read the normalized event: %w", err)
 	}
-	return e, e.Validate()
+	if problems := e.checkMoney(); len(problems) > 0 {
+		return Event{}, invalid(problems...)
+	}
+	return e, nil
+}
+
+// normalize checks an event built in Go and returns its normalized form.
+func (e Event) normalize() (Event, error) {
+	m, err := e.Proto()
+	if err != nil {
+		return Event{}, invalid(contract.Violation{Message: err.Error()})
+	}
+	return newEvent(m)
+}
+
+// DecodeEvent reads one event in the Protobuf JSON mapping and checks it.
+func DecodeEvent(raw []byte) (Event, error) {
+	m, err := contract.FromJSON(raw)
+	if err != nil {
+		return Event{}, invalidJSON(err)
+	}
+	return newEvent(m)
 }
 
 // DecodeEvents reads a stream of events, such as JSON Lines.
@@ -133,89 +331,49 @@ func DecodeEvents(data []byte) ([]Event, error) {
 
 func parseInstant(s string) (time.Time, error) { return time.Parse(time.RFC3339Nano, s) }
 
-// sameEvent reports whether two events are the same fact. An event is
-// identified by its normalized payload, the JSON stored with it, in which
-// empty optional members are omitted: `"references": []` and no references
-// are the same event. The quarantine preflight compares the same JSON in
-// the database.
-func sameEvent(a, b Event) bool {
-	x, err := json.Marshal(a)
+func parseTimestamp(s string) (*timestamppb.Timestamp, error) {
+	t, err := parseInstant(s)
 	if err != nil {
-		return false
+		return nil, err
 	}
-	y, err := json.Marshal(b)
-	return err == nil && bytes.Equal(x, y)
+	return timestamppb.New(t), nil
 }
 
-// Validate re-checks the schema's structural rules on values built in Go and
-// adds the semantic rules JSON Schema cannot express.
-func (e Event) Validate() error {
-	raw, err := json.Marshal(e)
+func formatInstant(t *timestamppb.Timestamp) string { return t.AsTime().Format(time.RFC3339Nano) }
+
+// checkMoney applies the rules of the event's currency, which the contract
+// cannot express: this build knows it, and no amount is too precise.
+func (e Event) checkMoney() (found []contract.Violation) {
+	if e.Currency == "" {
+		return nil
+	}
+	cur, err := money.Lookup(e.Currency)
 	if err != nil {
-		return err
+		return []contract.Violation{{Field: "currency", Rule: "currency.supported", Message: err.Error()}}
 	}
-	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
-	if err != nil {
-		return err
-	}
-	if err = eventSchema.Validate(doc); err != nil {
-		return fmt.Errorf("%w: %v", ErrSchema, err)
-	}
-	if _, err = parseInstant(e.OccurredAt); err != nil {
-		return fmt.Errorf("occurred_at: %w", err)
-	}
-	if p := e.SourcePeriod; p != nil {
-		from, err1 := parseInstant(p.From)
-		to, err2 := parseInstant(p.To)
-		if err := errors.Join(err1, err2); err != nil || !from.Before(to) {
-			return fmt.Errorf("source_period must be a valid non-empty interval")
+	check := func(field, value string) {
+		if _, err := money.Parse(cur, value); value != "" && err != nil {
+			found = append(found, contract.Violation{Field: field, Rule: "currency.amount", Message: err.Error()})
 		}
 	}
-	var cur money.Currency
-	if e.Currency != "" {
-		if cur, err = money.Lookup(e.Currency); err != nil {
-			return err
-		}
-	}
-	for name, a := range e.Amounts {
-		if _, err := money.Parse(cur, a.Value); err != nil {
-			return fmt.Errorf("amount %s: %w", name, err)
-		}
+	for _, name := range slices.Sorted(maps.Keys(e.Amounts)) {
+		check(fmt.Sprintf("amounts[%q].value", name), e.Amounts[name].Value)
 	}
 	for i, t := range e.Taxes {
-		if _, ok := e.Amounts[t.AppliesTo]; !ok {
-			return fmt.Errorf("tax %d refers to unknown amount %q", i+1, t.AppliesTo)
-		}
-		if _, ok := e.Amounts[t.TaxAmount]; t.TaxAmount != "" && !ok {
-			return fmt.Errorf("tax %d refers to unknown tax amount %q", i+1, t.TaxAmount)
-		}
-		if t.TaxableBase != "" {
-			if _, err := money.Parse(cur, t.TaxableBase); err != nil {
-				return fmt.Errorf("tax %d taxable_base: %w", i+1, err)
-			}
-		}
+		check(fmt.Sprintf("taxes[%d].taxable_base", i), t.TaxableBase)
 	}
-	roles := map[string]bool{}
-	for _, p := range e.Parties {
-		if roles[p.Role] {
-			return fmt.Errorf("duplicate party role %q", p.Role)
-		}
-		roles[p.Role] = true
-	}
-	if c := e.Coverage; c != nil && c.Scope != nil {
-		if _, err := money.Parse(cur, c.Total); err != nil {
-			return fmt.Errorf("coverage total: %w", err)
-		}
+	if e.Coverage != nil {
+		check("coverage.aggregate.total", e.Coverage.Total)
 	}
 	seen := map[string]bool{}
-	for _, a := range e.Allocations {
-		n, err := money.Parse(cur, a.Amount)
-		if err != nil || n.Minor == 0 || seen[a.Item] {
-			return fmt.Errorf("invalid or duplicate allocation %s", a.Item)
+	for i, a := range e.Allocations {
+		check(fmt.Sprintf("settlements[%d].amount", i), a.Amount)
+		if seen[a.Item] {
+			found = append(found, contract.Violation{Field: fmt.Sprintf("settlements[%d]", i), Rule: "settlements.unique", Message: "settles the same item twice"})
 		}
 		seen[a.Item] = true
 	}
-	return nil
+	return found
 }
 
 func (e Event) party(role string) string {

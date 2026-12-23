@@ -113,8 +113,12 @@ func RequestReinstatement(ctx context.Context, db DB, bookName string, raw json.
 			if len(d.Recognitions) != 1 || d.Recognitions[0].Kind != "re_recognition" {
 				return errors.New("expected exactly one re-recognition")
 			}
-			_, err = tx.Exec(ctx, `INSERT INTO reinstatement_requests(entity,book,operation_id,payload,raw,decision)
- VALUES($1,$2,$3,$4,$5,$6)`, e.Entity, bookName, e.ID, e, []byte(raw), d)
+			normalized, err := e.MarshalJSON()
+			if err != nil {
+				return err
+			}
+			_, err = tx.Exec(ctx, `INSERT INTO reinstatement_requests(entity,book,operation_id,normalized,decision)
+ VALUES($1,$2,$3,$4,$5)`, e.Entity, bookName, e.ID, normalized, d)
 			if err != nil {
 				return err
 			}
@@ -165,14 +169,13 @@ func PostReinstatement(ctx context.Context, db DB, entity, id string) (Submissio
 		if r.Status != "APPROVED" {
 			return fmt.Errorf("reinstatement is %s", r.Status)
 		}
-		var raw []byte
 		var p Policy
-		err = tx.QueryRow(ctx, `SELECT q.raw,p.definition FROM reinstatement_requests q JOIN accounting_policies p
- ON (p.entity,p.book,p.version)=(q.entity,q.book,q.policy_version) WHERE q.entity=$1 AND q.operation_id=$2`, entity, id).Scan(&raw, &p)
+		err = tx.QueryRow(ctx, `SELECT p.definition FROM reinstatement_requests q JOIN accounting_policies p
+ ON (p.entity,p.book,p.version)=(q.entity,q.book,q.policy_version) WHERE q.entity=$1 AND q.operation_id=$2`, entity, id).Scan(&p)
 		if err != nil {
 			return err
 		}
-		s, err = receive(ctx, tx, []book{{name: r.Book, policies: []Policy{p}}}, r.Event, raw)
+		s, err = receive(ctx, tx, []book{{name: r.Book, policies: []Policy{p}}}, r.Event)
 		if err != nil {
 			return err
 		}

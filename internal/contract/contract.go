@@ -12,6 +12,7 @@ import (
 	"buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate"
 	"buf.build/go/protovalidate"
 	pb "github.com/6igtree/opensubledger/gen/opensubledger/v1alpha1"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
@@ -22,9 +23,9 @@ const RuleUnknownField = "unknown_field"
 
 // Violation is one way an event breaks the contract.
 type Violation struct {
-	Field   string // path, for example amounts["fare"].value
-	Rule    string
-	Message string
+	Field   string `json:"field,omitempty"` // path, for example amounts["fare"].value
+	Rule    string `json:"rule"`
+	Message string `json:"message"`
 }
 
 var validator = sync.OnceValues(func() (protovalidate.Validator, error) {
@@ -100,6 +101,16 @@ func unknownFields(found []Violation, path string, m protoreflect.Message) []Vio
 		return true
 	})
 	return found
+}
+
+// FromJSON reads an event in the Protobuf JSON mapping. Unknown members are
+// errors, as unknown fields are in Check.
+func FromJSON(raw []byte) (*pb.AccountingEvent, error) {
+	e := &pb.AccountingEvent{}
+	if err := protojson.Unmarshal(raw, e); err != nil {
+		return nil, fmt.Errorf("not an AccountingEvent: %w", err)
+	}
+	return e, nil
 }
 
 // Decode reads an event from a queue message.

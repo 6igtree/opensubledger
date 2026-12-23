@@ -52,7 +52,7 @@ The preview returns the balanced entry as JSON:
 | Payable to the merchant (`ap`) | | 9,000 |
 | Commission revenue (`commission`) | | 1,000 |
 
-The JSON above is shortened. See [all required fields](docs/en/domain.md#accounting-event-schema-v1).
+The JSON above is shortened. See [all required fields](docs/en/domain.md#accounting-event-contract).
 
 ## Why use it?
 

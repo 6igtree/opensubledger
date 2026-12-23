@@ -57,7 +57,7 @@ rules:
 }
 
 func orderEvents() (charged, free, payment Event) {
-	e := Event{Schema: "opensubledger.accounting-event.v1", Entity: "shop", Source: "shop", Currency: "JPY",
+	e := Event{Entity: "shop", Source: "shop", Currency: "JPY",
 		OccurredAt: "2026-12-10T00:00:00Z", Parties: []PartyRole{{Role: "customer", ID: "buyer:1"}}}
 	charged = e
 	charged.ID, charged.Type, charged.Amounts = "o1", "order.shipped", amounts("goods", "1000", "shipping", "300")
@@ -146,7 +146,7 @@ func TestSettlementTargetGuard(t *testing.T) {
 		d, err := p.Evaluate(e)
 		requireSuccess(t, err)
 		err = pgx.BeginFunc(ctx, c, func(tx pgx.Tx) error {
-			if _, err := tx.Exec(ctx, "INSERT INTO accounting_events(entity,source,event_id,payload,raw) VALUES($1,$2,$3,$4,'')", e.Entity, e.Source, e.ID, e); err != nil {
+			if err := insertFact(ctx, tx, e); err != nil {
 				return err
 			}
 			if err := (attempt{book: "main", number: 1, date: d.AccountingDate, version: 1}).insert(ctx, tx, e, StatusCompleted, nil, nil); err != nil {

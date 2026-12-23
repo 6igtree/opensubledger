@@ -1,12 +1,11 @@
 {
-  "schema": "opensubledger.accounting-event.v1",
   "entity": "demo",
   "source": "shop",
-  "id": "e2",
+  "eventId": "e2",
   "type": "transaction.recognized",
-  "occurred_at": "2026-12-15T10:00:00+09:00",
+  "occurredAt": "2026-12-15T10:00:00+09:00",
   "currency": "JPY",
   "amounts": {"gross": {"value": "10000"}, "merchant_net": {"value": "9000"}, "commission": {"value": "1000"}},
-  "coverage": {"items": ["order:456"]},
+  "coverage": {"items": {"keys": ["order:456"]}},
   "attributes": {"model": "agency"}
 }

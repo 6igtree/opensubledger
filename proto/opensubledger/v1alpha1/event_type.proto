@@ -49,6 +49,11 @@ message EventType {
       3
     ]
   }];
+  // Whether events have a period. Aggregates always need one.
+  Presence period = 10 [(buf.validate.field).enum = {
+    defined_only: true
+    not_in: [0]
+  }];
 }
 
 // Name declares an amount, party role or dimension.

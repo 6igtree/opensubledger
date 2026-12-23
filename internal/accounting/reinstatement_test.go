@@ -44,7 +44,7 @@ func TestReinstatement(t *testing.T) {
 	if _, err = request(x); err == nil {
 		t.Fatal("active series")
 	}
-	_, err = Submit(ctx, c, read("cancel-remaining.json"))
+	_, err = submitRaw(ctx, c, read("cancel-remaining.json"))
 	must(err)
 	if _, err = post(ctx, c, x); err == nil {
 		t.Fatal("reserved source")
@@ -199,7 +199,7 @@ func reversedSeries(t *testing.T) (context.Context, *pgx.Conn, *pgx.Conn, Policy
 		_, err = post(ctx, c, e)
 	}
 	if err == nil {
-		_, err = Submit(ctx, c, read("cancel.json"))
+		_, err = submitRaw(ctx, c, read("cancel.json"))
 	}
 	if err == nil {
 		x, err = DecodeEvent(read("restore.json"))
@@ -282,13 +282,13 @@ func TestReinstatementWithdrawal(t *testing.T) {
 
 // writeUnder records an event with its decision, recognition and journal by
 // SQL, as a writer with INSERT could, the recognition under the given id.
-func writeUnder(ctx context.Context, db *pgx.Conn, p Policy, d Decision, e Event, raw []byte, id int64) error {
+func writeUnder(ctx context.Context, db *pgx.Conn, p Policy, d Decision, e Event, id int64) error {
 	cur, _ := money.Lookup(p.Currency)
 	minor := func(s string) int64 { n, _ := money.Parse(cur, s); return n.Minor }
 	r := d.Recognitions[0]
 	var entry int64
 	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `INSERT INTO accounting_events(entity,source,event_id,payload,raw) VALUES($1,$2,$3,$4,$5)`, e.Entity, e.Source, e.ID, e, raw)
+		err := insertFact(ctx, tx, e)
 		if err == nil {
 			err = attempt{book: p.Book, date: d.AccountingDate, number: 1, version: d.PolicyVersion}.insert(ctx, tx, e, StatusCompleted, nil, nil)
 		}
@@ -342,18 +342,14 @@ func TestReinstatementSeriesOrder(t *testing.T) {
 	}
 	rx, err := GetReinstatement(ctx, c, p.Entity, x.ID)
 	must(err)
-	var raw []byte
-	must(c.QueryRow(ctx, "SELECT raw FROM reinstatement_requests WHERE entity=$1 AND operation_id=$2", p.Entity, x.ID).Scan(&raw))
-	early(writeUnder(ctx, c, p, rx.Decision, rx.Event, raw, 0))
+	early(writeUnder(ctx, c, p, rx.Decision, rx.Event, 0))
 	_, err = PostReinstatement(ctx, c, p.Entity, x.ID)
 	must(err)
 	cancel := changeFee(e, "cancel2", "reverse", "80000")
 	cancel.References = append(cancel.References, Reference{Relation: "relates_to", Type: "event", Source: reinstatementSource, ID: x.ID})
 	d, err := p.Evaluate(cancel)
 	must(err)
-	raw, err = json.Marshal(cancel)
-	must(err)
-	early(writeUnder(ctx, c, p, d, cancel, raw, 0))
+	early(writeUnder(ctx, c, p, d, cancel, 0))
 	_, err = post(ctx, c, cancel)
 	must(err)
 	q, err := GetReinstatement(ctx, c, p.Entity, competitor.ID)

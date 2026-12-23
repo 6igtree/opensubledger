@@ -1,12 +1,11 @@
 {
-  "schema": "opensubledger.accounting-event.v1",
   "entity": "example",
   "source": "dispatch",
-  "id": "delivery-1",
+  "eventId": "delivery-1",
   "type": "delivery.completed",
-  "occurred_at": "2026-12-15T10:00:00+09:00",
+  "occurredAt": "2026-12-15T10:00:00+09:00",
   "currency": "JPY",
   "amounts": {"fare": {"value": "20000"}, "cost": {"value": "15000"}},
-  "parties": [{"role": "customer", "id": "buyer:1"}, {"role": "supplier", "id": "carrier:1"}],
-  "coverage": {"items": ["order:1"]}
+  "parties": [{"role": "customer", "partyId": "buyer:1"}, {"role": "supplier", "partyId": "carrier:1"}],
+  "coverage": {"items": {"keys": ["order:1"]}}
 }

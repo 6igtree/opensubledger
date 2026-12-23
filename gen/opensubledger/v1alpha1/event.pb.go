@@ -218,6 +218,9 @@ type AccountingEvent struct {
 	// When the fact happened, with at most microsecond precision. Not when it
 	// was sent. A book turns it into a date in its own time zone.
 	OccurredAt *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=occurred_at,json=occurredAt,proto3" json:"occurred_at,omitempty"`
+	// The period the fact is about, for example the month of a service. A book
+	// may use its last day as the accounting date. Required with an aggregate.
+	Period *Period `protobuf:"bytes,16,opt,name=period,proto3" json:"period,omitempty"`
 	// ISO 4217 code of every amount in the event.
 	Currency string `protobuf:"bytes,6,opt,name=currency,proto3" json:"currency,omitempty"`
 	// Amounts by name, for example "fare". The event type defines the names.
@@ -305,6 +308,13 @@ func (x *AccountingEvent) GetType() string {
 func (x *AccountingEvent) GetOccurredAt() *timestamppb.Timestamp {
 	if x != nil {
 		return x.OccurredAt
+	}
+	return nil
+}
+
+func (x *AccountingEvent) GetPeriod() *Period {
+	if x != nil {
+		return x.Period
 	}
 	return nil
 }
@@ -610,7 +620,7 @@ func (x *Party) GetPartyId() string {
 }
 
 // Coverage names what an event is about: single objects, or everything in a
-// scope for a period.
+// scope for the event's period.
 type Coverage struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// How the covered objects are given.
@@ -689,7 +699,7 @@ type Coverage_Items struct {
 }
 
 type Coverage_Aggregate struct {
-	// Everything in a scope for a period, sent as one total.
+	// Everything in a scope for the event's period, sent as one total.
 	Aggregate *Aggregate `protobuf:"bytes,2,opt,name=aggregate,proto3,oneof"`
 }
 
@@ -743,17 +753,16 @@ func (x *Items) GetKeys() []string {
 	return nil
 }
 
-// Aggregate is a total over many objects, with figures to check it by.
+// Aggregate is a total over many objects in the event's period, with figures
+// to check it by.
 type Aggregate struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Values that identify the scope, for example campaign_id.
 	Scope map[string]string `protobuf:"bytes,1,rep,name=scope,proto3" json:"scope,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	// Period the total covers.
-	Period *Period `protobuf:"bytes,2,opt,name=period,proto3" json:"period,omitempty"`
 	// Number of objects in the total.
-	Count int64 `protobuf:"varint,3,opt,name=count,proto3" json:"count,omitempty"`
+	Count int64 `protobuf:"varint,2,opt,name=count,proto3" json:"count,omitempty"`
 	// Sum of the objects, in the event's currency.
-	Total         string `protobuf:"bytes,4,opt,name=total,proto3" json:"total,omitempty"`
+	Total         string `protobuf:"bytes,3,opt,name=total,proto3" json:"total,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -791,13 +800,6 @@ func (*Aggregate) Descriptor() ([]byte, []int) {
 func (x *Aggregate) GetScope() map[string]string {
 	if x != nil {
 		return x.Scope
-	}
-	return nil
-}
-
-func (x *Aggregate) GetPeriod() *Period {
-	if x != nil {
-		return x.Period
 	}
 	return nil
 }
@@ -1195,7 +1197,7 @@ var File_opensubledger_v1alpha1_event_proto protoreflect.FileDescriptor
 
 const file_opensubledger_v1alpha1_event_proto_rawDesc = "" +
 	"\n" +
-	"\"opensubledger/v1alpha1/event.proto\x12\x16opensubledger.v1alpha1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xc0\x10\n" +
+	"\"opensubledger/v1alpha1/event.proto\x12\x16opensubledger.v1alpha1\x1a\x1bbuf/validate/validate.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xee\x11\n" +
 	"\x0fAccountingEvent\x12B\n" +
 	"\x06entity\x18\x01 \x01(\tB*\xbaH'r%2#^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$R\x06entity\x12B\n" +
 	"\x06source\x18\x02 \x01(\tB*\xbaH'r%2#^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$R\x06source\x12E\n" +
@@ -1203,7 +1205,8 @@ const file_opensubledger_v1alpha1_event_proto_rawDesc = "" +
 	"\x04type\x18\x04 \x01(\tB*\xbaH'r%2#^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$R\x04type\x12\xbf\x01\n" +
 	"\voccurred_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampB\x81\x01\xbaH~\xba\x01x\n" +
 	"\x18occurred_at.microseconds\x12*must not be more precise than microseconds\x1a0string(this).matches('^[^.]*([.][0-9]{1,6})?Z$')\xc8\x01\x01R\n" +
-	"occurredAt\x120\n" +
+	"occurredAt\x126\n" +
+	"\x06period\x18\x10 \x01(\v2\x1e.opensubledger.v1alpha1.PeriodR\x06period\x120\n" +
 	"\bcurrency\x18\x06 \x01(\tB\x14\xbaH\x11\xd8\x01\x01r\f2\n" +
 	"^[A-Z]{3}$R\bcurrency\x12\x81\x01\n" +
 	"\aamounts\x18\a \x03(\v24.opensubledger.v1alpha1.AccountingEvent.AmountsEntryB1\xbaH.\x9a\x01+\x10@\"'r%2#^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$R\aamounts\x12;\n" +
@@ -1230,8 +1233,9 @@ const file_opensubledger_v1alpha1_event_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a=\n" +
 	"\x0fDimensionsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01:\xcd\x03\xbaH\xc9\x03\x1a\xc1\x01\n" +
-	"\x0eevent.currency\x12;amounts, settlements and an aggregate total need a currency\x1arthis.currency != '' || (this.amounts.size() == 0 && this.settlements.size() == 0 && !has(this.coverage.aggregate))\x1aZ\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01:\xc3\x04\xbaH\xbf\x04\x1a\xc1\x01\n" +
+	"\x0eevent.currency\x12;amounts, settlements and an aggregate total need a currency\x1arthis.currency != '' || (this.amounts.size() == 0 && this.settlements.size() == 0 && !has(this.coverage.aggregate))\x1at\n" +
+	"\x16event.aggregate_period\x12'an aggregate needs the period it covers\x1a1!has(this.coverage.aggregate) || has(this.period)\x1aZ\n" +
 	"\x11event.party_roles\x12\x1feach party role may appear once\x1a$this.parties.map(p, p.role).unique()\x1a\xa6\x01\n" +
 	"\x11event.tax_amounts\x12(taxes must refer to amounts of the event\x1agthis.taxes.all(t, t.applies_to in this.amounts && (t.tax_amount == '' || t.tax_amount in this.amounts))\"\x9b\x01\n" +
 	"\x06Amount\x12<\n" +
@@ -1259,12 +1263,11 @@ const file_opensubledger_v1alpha1_event_proto_rawDesc = "" +
 	"\taggregate\x18\x02 \x01(\v2!.opensubledger.v1alpha1.AggregateH\x00R\taggregateB\x10\n" +
 	"\acovered\x12\x05\xbaH\x02\b\x01\"S\n" +
 	"\x05Items\x12J\n" +
-	"\x04keys\x18\x01 \x03(\tB6\xbaH3\x92\x010\b\x01\x10\xe8\a\x18\x01\"'r%2#^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$R\x04keys\"\x85\x03\n" +
+	"\x04keys\x18\x01 \x03(\tB6\xbaH3\x92\x010\b\x01\x10\xe8\a\x18\x01\"'r%2#^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$R\x04keys\"\xc5\x02\n" +
 	"\tAggregate\x12\xa0\x01\n" +
-	"\x05scope\x18\x01 \x03(\v2,.opensubledger.v1alpha1.Aggregate.ScopeEntryB\\\xbaHY\x9a\x01V\b\x01\x10 \"'r%2#^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$*'r%2#^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$R\x05scope\x12>\n" +
-	"\x06period\x18\x02 \x01(\v2\x1e.opensubledger.v1alpha1.PeriodB\x06\xbaH\x03\xc8\x01\x01R\x06period\x12\x1d\n" +
-	"\x05count\x18\x03 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\x05count\x12<\n" +
-	"\x05total\x18\x04 \x01(\tB&\xbaH#r!\x18(2\x1d^(0|[1-9][0-9]*)([.][0-9]+)?$R\x05total\x1a8\n" +
+	"\x05scope\x18\x01 \x03(\v2,.opensubledger.v1alpha1.Aggregate.ScopeEntryB\\\xbaHY\x9a\x01V\b\x01\x10 \"'r%2#^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$*'r%2#^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$R\x05scope\x12\x1d\n" +
+	"\x05count\x18\x02 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\x05count\x12<\n" +
+	"\x05total\x18\x03 \x01(\tB&\xbaH#r!\x18(2\x1d^(0|[1-9][0-9]*)([.][0-9]+)?$R\x05total\x1a8\n" +
 	"\n" +
 	"ScopeEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
@@ -1350,20 +1353,20 @@ var file_opensubledger_v1alpha1_event_proto_goTypes = []any{
 }
 var file_opensubledger_v1alpha1_event_proto_depIdxs = []int32{
 	19, // 0: opensubledger.v1alpha1.AccountingEvent.occurred_at:type_name -> google.protobuf.Timestamp
-	15, // 1: opensubledger.v1alpha1.AccountingEvent.amounts:type_name -> opensubledger.v1alpha1.AccountingEvent.AmountsEntry
-	5,  // 2: opensubledger.v1alpha1.AccountingEvent.taxes:type_name -> opensubledger.v1alpha1.Tax
-	6,  // 3: opensubledger.v1alpha1.AccountingEvent.parties:type_name -> opensubledger.v1alpha1.Party
-	7,  // 4: opensubledger.v1alpha1.AccountingEvent.coverage:type_name -> opensubledger.v1alpha1.Coverage
-	11, // 5: opensubledger.v1alpha1.AccountingEvent.settlements:type_name -> opensubledger.v1alpha1.Settlement
-	12, // 6: opensubledger.v1alpha1.AccountingEvent.references:type_name -> opensubledger.v1alpha1.Reference
-	16, // 7: opensubledger.v1alpha1.AccountingEvent.attributes:type_name -> opensubledger.v1alpha1.AccountingEvent.AttributesEntry
-	17, // 8: opensubledger.v1alpha1.AccountingEvent.dimensions:type_name -> opensubledger.v1alpha1.AccountingEvent.DimensionsEntry
-	0,  // 9: opensubledger.v1alpha1.Amount.tax_inclusion:type_name -> opensubledger.v1alpha1.TaxInclusion
-	1,  // 10: opensubledger.v1alpha1.Tax.status:type_name -> opensubledger.v1alpha1.TaxStatus
-	8,  // 11: opensubledger.v1alpha1.Coverage.items:type_name -> opensubledger.v1alpha1.Items
-	9,  // 12: opensubledger.v1alpha1.Coverage.aggregate:type_name -> opensubledger.v1alpha1.Aggregate
-	18, // 13: opensubledger.v1alpha1.Aggregate.scope:type_name -> opensubledger.v1alpha1.Aggregate.ScopeEntry
-	10, // 14: opensubledger.v1alpha1.Aggregate.period:type_name -> opensubledger.v1alpha1.Period
+	10, // 1: opensubledger.v1alpha1.AccountingEvent.period:type_name -> opensubledger.v1alpha1.Period
+	15, // 2: opensubledger.v1alpha1.AccountingEvent.amounts:type_name -> opensubledger.v1alpha1.AccountingEvent.AmountsEntry
+	5,  // 3: opensubledger.v1alpha1.AccountingEvent.taxes:type_name -> opensubledger.v1alpha1.Tax
+	6,  // 4: opensubledger.v1alpha1.AccountingEvent.parties:type_name -> opensubledger.v1alpha1.Party
+	7,  // 5: opensubledger.v1alpha1.AccountingEvent.coverage:type_name -> opensubledger.v1alpha1.Coverage
+	11, // 6: opensubledger.v1alpha1.AccountingEvent.settlements:type_name -> opensubledger.v1alpha1.Settlement
+	12, // 7: opensubledger.v1alpha1.AccountingEvent.references:type_name -> opensubledger.v1alpha1.Reference
+	16, // 8: opensubledger.v1alpha1.AccountingEvent.attributes:type_name -> opensubledger.v1alpha1.AccountingEvent.AttributesEntry
+	17, // 9: opensubledger.v1alpha1.AccountingEvent.dimensions:type_name -> opensubledger.v1alpha1.AccountingEvent.DimensionsEntry
+	0,  // 10: opensubledger.v1alpha1.Amount.tax_inclusion:type_name -> opensubledger.v1alpha1.TaxInclusion
+	1,  // 11: opensubledger.v1alpha1.Tax.status:type_name -> opensubledger.v1alpha1.TaxStatus
+	8,  // 12: opensubledger.v1alpha1.Coverage.items:type_name -> opensubledger.v1alpha1.Items
+	9,  // 13: opensubledger.v1alpha1.Coverage.aggregate:type_name -> opensubledger.v1alpha1.Aggregate
+	18, // 14: opensubledger.v1alpha1.Aggregate.scope:type_name -> opensubledger.v1alpha1.Aggregate.ScopeEntry
 	19, // 15: opensubledger.v1alpha1.Period.start:type_name -> google.protobuf.Timestamp
 	19, // 16: opensubledger.v1alpha1.Period.end:type_name -> google.protobuf.Timestamp
 	13, // 17: opensubledger.v1alpha1.Settlement.adjustment:type_name -> opensubledger.v1alpha1.EventReference

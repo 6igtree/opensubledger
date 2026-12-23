@@ -1,13 +1,12 @@
 {
-  "schema": "opensubledger.accounting-event.v1",
   "entity": "example",
   "source": "bank",
-  "id": "transfer-1",
+  "eventId": "transfer-1",
   "type": "bank.paid",
-  "occurred_at": "2027-01-20T10:00:00+09:00",
+  "occurredAt": "2027-01-20T10:00:00+09:00",
   "currency": "JPY",
   "amounts": {"amount": {"value": "15000"}},
-  "parties": [{"role": "supplier", "id": "carrier:1"}],
-  "coverage": {"items": ["transfer:1"]},
-  "allocations": [{"item": "order:1", "amount": "15000"}]
+  "parties": [{"role": "supplier", "partyId": "carrier:1"}],
+  "coverage": {"items": {"keys": ["transfer:1"]}},
+  "settlements": [{"itemKey": "order:1", "amount": "15000"}]
 }

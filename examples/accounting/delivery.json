@@ -1,12 +1,11 @@
 {
-  "schema": "opensubledger.accounting-event.v1",
   "entity": "demo",
   "source": "dispatch",
-  "id": "e1",
+  "eventId": "e1",
   "type": "delivery.completed",
-  "occurred_at": "2026-12-15T10:00:00+09:00",
+  "occurredAt": "2026-12-15T10:00:00+09:00",
   "currency": "JPY",
   "amounts": {"fare": {"value": "20000"}, "cost": {"value": "15000"}},
-  "coverage": {"items": ["delivery:123"]},
+  "coverage": {"items": {"keys": ["delivery:123"]}},
   "attributes": {"fare_status": "finalized", "cost_status": "finalized"}
 }

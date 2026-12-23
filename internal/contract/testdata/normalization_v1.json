@@ -94,6 +94,10 @@
    "type": "campaign.rebate_confirmed",
    "occurredAt": "2027-01-05T00:00:00.500Z",
    "currency": "JPY",
+   "period": {
+    "start": "2026-11-30T15:00:00Z",
+    "end": "2026-12-31T15:00:00Z"
+   },
    "amounts": {
     "total": {
      "value": "1000000"
@@ -104,10 +108,6 @@
      "scope": {
       "campaign_id": "winter",
       "beneficiary": "partner:1"
-     },
-     "period": {
-      "start": "2026-11-30T15:00:00Z",
-      "end": "2026-12-31T15:00:00Z"
      },
      "count": "10000",
      "total": "1000000.0"
@@ -123,8 +123,8 @@
     }
    ]
   },
-  "normalized": "{\"amounts\":{\"total\":{\"value\":\"1000000\"}},\"coverage\":{\"aggregate\":{\"count\":\"10000\",\"period\":{\"end\":\"2026-12-31T15:00:00Z\",\"start\":\"2026-11-30T15:00:00Z\"},\"scope\":{\"beneficiary\":\"partner:1\",\"campaign_id\":\"winter\"},\"total\":\"1000000\"}},\"currency\":\"JPY\",\"entity\":\"demo\",\"eventId\":\"winter\",\"occurredAt\":\"2027-01-05T00:00:00.500Z\",\"references\":[{\"document\":{\"recordId\":\"statement:1\",\"sha256\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"},\"relation\":\"RELATION_SUPPORTS\"}],\"source\":\"campaign\",\"type\":\"campaign.rebate_confirmed\"}",
-  "sha256": "0b674b251f15a361ac8920848233072a71b0e6327dad1cf59af28c69dbe71996"
+  "normalized": "{\"amounts\":{\"total\":{\"value\":\"1000000\"}},\"coverage\":{\"aggregate\":{\"count\":\"10000\",\"scope\":{\"beneficiary\":\"partner:1\",\"campaign_id\":\"winter\"},\"total\":\"1000000\"}},\"currency\":\"JPY\",\"entity\":\"demo\",\"eventId\":\"winter\",\"occurredAt\":\"2027-01-05T00:00:00.500Z\",\"period\":{\"end\":\"2026-12-31T15:00:00Z\",\"start\":\"2026-11-30T15:00:00Z\"},\"references\":[{\"document\":{\"recordId\":\"statement:1\",\"sha256\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"},\"relation\":\"RELATION_SUPPORTS\"}],\"source\":\"campaign\",\"type\":\"campaign.rebate_confirmed\"}",
+  "sha256": "68796ca097c2fa17b52b086672b0aa2e541fe5265c28188c25c9eceaf0ea99c8"
  },
  {
   "name": "text and taxes",
