@@ -67,6 +67,6 @@
 
 | 利用者 | 目指す体験 |
 |---|---|
-| Developer | 公開イベント契約と YAML を使い、自社のアプリとDBに少ない部品で組み込める。必要に応じて自社環境のAPIサーバーや[独自検証](docs/extensions.md)を追加できる |
+| Developer | 公開イベント契約と YAML を使い、自社のサービスから gRPC またはキュー経由でイベントを送れる。会計DBは業務サービスから分離し、必要に応じて[独自検証](docs/extensions.md)を追加できる |
 | Accountant | 経理・税理士が自社の管理画面から、SQLやTemporal UIを使わずに[月次の差異と会計判断](docs/accountant.md)を確認できる |
 | Auditor | [原証憑、適用版、承認、訂正、照合結果](docs/audit.md)をたどり、集約後も個別の記録を検証できる |

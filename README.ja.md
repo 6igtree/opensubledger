@@ -78,7 +78,9 @@ docker compose run --rm core balances demo primary 2026-12
 
 Go が方針を評価し、PostgreSQL のトランザクションで仕訳を記録します。会計記録の正本はすべて PostgreSQL にあります。Temporal は待機、承認、再試行の進行だけを受け持ちます。
 
-- 設計判断（ADR）：[会計イベント](docs/adr/0003-accounting-events.md) · [認識ポリシー](docs/adr/0004-recognition-policy.md) · [認識系列](docs/adr/0005-recognition-series.md) · [会計日と締め](docs/adr/0006-accounting-dates-and-periods.md) · [DB権限](docs/adr/0007-database-privileges.md) · [帳簿ごとの処理](docs/adr/0008-per-book-processing.md) · [組み込む側のトランザクション](docs/adr/0009-caller-transaction.md)
+自社のプライベートクラウドで、業務サービスとは別のデータベースを持つサービスとして動かす構成です。現在の入口はコマンドラインだけで、次に gRPC サーバーと、キューを使って確実に送る見本を作ります（[ロードマップ](ROADMAP.md)）。
+
+- 設計判断（ADR）：[会計イベント](docs/adr/0003-accounting-events.md) · [認識ポリシー](docs/adr/0004-recognition-policy.md) · [認識系列](docs/adr/0005-recognition-series.md) · [会計日と締め](docs/adr/0006-accounting-dates-and-periods.md) · [DB権限](docs/adr/0007-database-privileges.md) · [帳簿ごとの処理](docs/adr/0008-per-book-processing.md) · [サービスの境界](docs/adr/0010-service-boundary.md)
 
 ## 参加する
 
