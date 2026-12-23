@@ -2,9 +2,9 @@
 !go.mod
 !go.sum
 !cmd/
+!gen/
 !internal/
 !examples/
-!spec/
 !LICENSE
 !scripts/licenses.sh
 !scripts/licenses/

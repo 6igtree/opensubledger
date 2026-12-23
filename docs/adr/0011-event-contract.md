@@ -1,16 +1,17 @@
 # 0011 Protobuf を唯一の契約とし、イベントの種類を登録制にする
 
-2026-12-22 採用。契約の検査と正規化は [internal/contract](../../internal/contract) に実装した。会計コアへの適用、イベントの種類の登録、サーバーは未実装。[0010](0010-service-boundary.md) の入口を具体化する。契約は [proto/opensubledger/v1alpha1](../../proto/opensubledger/v1alpha1) にある。
+2026-12-22 採用。契約の検査、正規化、会計コアへの適用は実装済み。イベントの種類の登録とサーバーは未実装。[0010](0010-service-boundary.md) の入口を具体化する。契約は [proto/opensubledger/v1alpha1](../../proto/opensubledger/v1alpha1) にある。
 
 ## 決定
 
 ### 1. 契約は1つにする
 
-会計イベントを Protobuf の `AccountingEvent` で定義し、gRPC とキューの両方で同じメッセージを使う。形式の規則は [protovalidate](https://github.com/bufbuild/protovalidate) で契約に書き、送る側と受け取る側で同じ検査をする。[JSON Schema](../../spec/accounting-event.v1.schema.json) は実装の移行後に廃止する。
+会計イベントを Protobuf の `AccountingEvent` で定義し、gRPC とキューの両方で同じメッセージを使う。形式の規則は [protovalidate](https://github.com/bufbuild/protovalidate) で契約に書き、送る側と受け取る側で同じ検査をする。従来の JSON Schema は廃止した。CLI は [Protobuf の JSON 表現](https://protobuf.dev/programming-guides/json/)を読む。
 
 - キューのメッセージ本文は、バイナリ形式の `AccountingEvent` 1件とし、属性 `message_type` に `opensubledger.v1alpha1.AccountingEvent` を付ける。
 - サーバーは、入れ子を含めて知らないフィールドがあるイベントを拒否する。Protobuf の既定では黙って通り、金額などが抜けたまま計上されるためである。契約を拡張するときは、受け取る側を先に更新する。
 - パッケージは、互換性を約束するまで `v1alpha1` とする。v1.0 で `v1` にし、以後は互換性を壊す変更を CI で拒否する。
+- 対象期間 `period` はイベントの項目とする。当初は集計だけに持たせていたが、1件の役務にも対象期間があり、`dateBasis: source_period_end` の帳簿が会計日に使うため、2026-12-23 に改めた。集計では必須とする。
 - 業務別のメッセージ型は作らない。業種を増やすたびに契約が変わり、業種非依存の原則に反する。
 
 ### 2. イベントの種類を登録する
@@ -31,7 +32,7 @@ Protobuf の型では、`fare` のような金額の名前や必須項目を業�
   3. [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) に従い、空白を入れず、項目を名前順に書く。
   4. 一覧の要素を、3の形で書いた UTF-8 のバイト順に並べる。イベントの一覧には、順序に意味のあるものがない。
 - 正規化の規則には版を付け、ハッシュとともに保存する。送信側も同じ値を計算でき、照合に使える。
-- 受信したバイト列は残らない。送信元の根拠として、認証済みの呼び出し元と受信時刻を保存する。改ざんへの証明が必要な利用者には、送信側の署名を別に検討する。
+- 受信したバイト列は残らない。送信元の根拠として、受信元（`received_from`）と受信時刻を保存する。サーバーができるまで、受信元は DB の接続ユーザーになる。改ざんへの証明が必要な利用者には、送信側の署名を別に検討する。
 
 ### 4. 登録はイベント1件ごとに確定する
 
@@ -49,8 +50,6 @@ Protobuf の型では、`fare` のような金額の名前や必須項目を業�
 
 - 候補は、`settles` の目的で認識し、同じ科目で未消込として開いた明細とする。1件に定まらなければ推測せず FAILED とし、見つからなければ待機する。
 - DB は、登録済みの方針と判断の版から同じ候補を求める。直接 SQL で書いても、方針にない目的や、複数ある候補の一方を選べない。
-
-この決定は現行の JSON 契約にも適用済みで、`allocations` から `purpose` を除いた。
 
 ### 6. 権限ごとにサービスを分ける
 

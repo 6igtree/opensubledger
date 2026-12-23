@@ -2,10 +2,12 @@ package accounting
 
 import (
 	"context"
-	"encoding/json"
 	"os"
+	"slices"
 	"strings"
 	"testing"
+
+	pb "github.com/6igtree/opensubledger/gen/opensubledger/v1alpha1"
 )
 
 func example(t *testing.T, name string) []byte {
@@ -33,24 +35,47 @@ func event(t *testing.T, name string) Event {
 	return e
 }
 
-// post submits one event as JSON, the way every client does.
+// post submits one event, the way every client does, and returns a rejection
+// as the error.
 func post(ctx context.Context, db DB, e Event) (Submission, error) {
-	raw, err := json.Marshal(e)
-	if err != nil {
-		return Submission{}, err
-	}
-	s, err := Submit(ctx, db, raw)
+	s, err := postAll(ctx, db, e)
 	if err != nil {
 		return Submission{}, err
 	}
 	return s[0], nil
 }
+
+// postAll submits events in the given order. If some of several wait for
+// later ones, it resumes them as the worker does and returns the results.
 func postAll(ctx context.Context, db DB, events ...Event) ([]Submission, error) {
-	raws := make([]json.RawMessage, len(events))
+	messages := make([]*pb.AccountingEvent, len(events))
 	for i, e := range events {
-		raws[i], _ = json.Marshal(e)
+		var err error
+		if messages[i], err = e.Proto(); err != nil {
+			return nil, err
+		}
 	}
-	return Submit(ctx, db, raws...)
+	outcomes, err := Submit(ctx, db, messages...)
+	if err != nil {
+		return nil, err
+	}
+	list, err := accepted(outcomes)
+	if err != nil || len(list) == 1 || !slices.ContainsFunc(list, waits) {
+		return list, err
+	}
+	if _, err := ResumeDependencies(ctx, db); err != nil {
+		return nil, err
+	}
+	for i, s := range list {
+		if list[i], err = Lookup(ctx, db, s.Event.Entity, s.Event.Source, s.Event.ID); err != nil {
+			return nil, err
+		}
+	}
+	return list, nil
+}
+
+func waits(s Submission) bool {
+	return slices.ContainsFunc(s.Books, func(b BookResult) bool { return b.Status == StatusWaiting })
 }
 func amounts(kv ...string) map[string]AmountFact {
 	m := map[string]AmountFact{}

@@ -2,9 +2,9 @@
 
 | 概念 | 単位と役割 | 現在の対応 |
 |---|---|---|
-| 取引（Transaction） | 関連する活動を利用者がまとめて追う単位 | 任意の `transaction_id`。独立した取引マスタはない |
+| 取引（Transaction） | 関連する活動を利用者がまとめて追う単位 | 任意の `transactionId`。独立した取引マスタはない |
 | 業務イベント（Business Event） | 上流で発生した個々の事実 | コアは直接扱わない。上流かアダプターで会計イベントへ変換する |
-| 会計イベント（Accounting Event） | 会計処理の対象となる経済的事実。上流から直接受け取るか業務イベントから変換する | [Schema v1](spec/accounting-event.v1.schema.json)。法人単位の `accounting_events` に原本バイト列と正規化済み内容を保存。受信キーは法人・発行元・イベントID |
+| 会計イベント（Accounting Event） | 会計処理の対象となる経済的事実。上流から直接受け取るか業務イベントから変換する | [AccountingEvent](proto/opensubledger/v1alpha1/event.proto)。法人単位の `accounting_events` に正規化した内容とハッシュを保存。受信キーは法人・発行元・イベントID |
 | 会計判断（Accounting Decision） | 帳簿ごとの方針を適用した判断とその理由 | `accounting_decisions`。RECOGNIZE と NO_POSTING_REQUIRED、方針版・評価器版・期待仕訳。処理状態（COMPLETED・HELD）は `event_processing` に分離 |
 | 会計認識（Accounting Recognition） | 対象・目的・会計日・認識額が確定した記録 | `accounting_recognitions` と Registry の `recognition_coverage`。[認識ポリシー](docs/adr/0004-recognition-policy.md)の item・scope 方式 |
 | 仕訳（Journal Entry） | 会計判断に基づく貸借の一致した記録 | `journal_entries`。現行は1認識に1仕訳 |
@@ -50,19 +50,19 @@ PSPの返金資金決済と事業者からの回収は別の消込。デモの s
 
 12月分の還元金を1月に訂正する際も、元の対象期間は12月。発生時刻、受信時刻、帳簿で確定する会計日、ERP転記日はそれぞれ保持する。締め済みの月に発生した遅着は保留し、翌月へ黙って振り替えない。[現行の期間制御](docs/accounting.md)
 
-## Accounting Event Schema v1
+## 会計イベントの契約
 
-公開仕様は [JSON Schema](spec/accounting-event.v1.schema.json)。コアは受信時に同じスキーマで検証し、続けてスキーマで表せない意味の検査（日時、金額の精度、税内訳の参照先、取引先の役割の重複）を行う。[8つのユースケース](examples/scenarios/README.md)を同じスキーマで表現している。
+公開仕様は Protobuf の [AccountingEvent](proto/opensubledger/v1alpha1/event.proto)（[ADR 0011](docs/adr/0011-event-contract.md)）。コアは受信時に契約の規則を検査し、続けて契約で表せない通貨の対応と金額の精度を検査する。JSON で書くときは [Protobuf の JSON 表現](https://protobuf.dev/programming-guides/json/)に従う。[8つのユースケース](examples/scenarios/README.md)を同じ契約で表現している。
 
 | 領域 | 公開する事実と境界 |
 |---|---|
-| 識別 | `schema`、法人、発行元、イベントID、拡張可能な種別。法人・発行元・IDで再送を識別し、登録済みの内容と異なる再送は[隔離](docs/accounting.md)する。帳簿は含めない |
-| 時間・範囲 | オフセット付き（小数秒は6桁まで）の `occurred_at`。集計は半開区間の `source_period` と `coverage.scope`・件数・総額。個別は `coverage.items` |
+| 識別 | 法人、発行元、イベントID、拡張可能な種別。法人・発行元・IDで再送を識別し、登録済みの内容と異なる再送は[隔離](docs/accounting.md)する。帳簿は含めない |
+| 時間・範囲 | オフセット付き（小数秒は6桁まで）の `occurredAt`。対象期間は半開区間の `period`。集計は `coverage.aggregate` の範囲・件数・総額で、`period` が必須。個別は `coverage.items` |
 | 金額 | 1イベント1通貨の名前付き金額。値は10進文字列で、税込・税抜・対象外を任意に付ける。省略は不明を意味する。金額のない通知に架空のゼロを補わない |
 | 税 | 任意の `taxes`。対象金額と税額の参照、課税対象額、率、コード・区分、計算主体、確定状態、根拠。コアは参照と形式のみ検証し、税額を計算しない |
 | 当事者・属性 | 役割付きの `parties`、管理会計軸の `dimensions`、業務固有の `attributes`。取引IDは任意の相関情報 |
-| 関係・証拠 | `references` に関係（supports・corrects・reverses・relates_to）、参照先の型・ID、任意のハッシュ。`allocations` は消込先の明細キー・金額。どの認識目的の明細を消し込むかは帳簿の方針で決める |
+| 関係・証拠 | `references` に関係（supports・corrects・reverses・relates_to）、参照先（イベント・帳票・外部記録）、任意のハッシュ。`settlements` は消込先の明細キーか訂正イベントと、金額。どの認識目的の明細を消し込むかは帳簿の方針で決める |
 
-受信時刻と原本のハッシュは受信側で付ける。帳簿の選択、会計日（帳簿のタイムゾーンでの発生日）、認識方式、科目、仕訳、ERP転記結果は入力に含めない。
+受信時刻、受信元、原本のハッシュは受信側で付ける。帳簿の選択、会計日（帳簿のタイムゾーンでの発生日）、認識方式、科目、仕訳、ERP転記結果は入力に含めない。
 
 将来の外貨換算では取引通貨と帳簿の機能通貨を区別する。換算レート、適用日、取得元、換算額、為替差損益は帳簿別に記録する。通貨の精度と丸め方針を明示し、浮動小数点を経由しない。

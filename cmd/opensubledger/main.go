@@ -134,10 +134,10 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 	}
 	defer db.Close(ctx)
 	result, err := execute(ctx, db, args, w)
-	if err != nil || result == nil {
+	if err != nil && op != "submit" || result == nil {
 		return err
 	}
-	return out.Encode(result)
+	return errors.Join(out.Encode(result), err)
 }
 
 // execute calls the same application functions a future API exposes.
@@ -177,7 +177,7 @@ func execute(ctx context.Context, db accounting.DB, args []string, w io.Writer) 
 		if err != nil {
 			return nil, err
 		}
-		return accounting.Submit(ctx, db, raws...)
+		return submit(ctx, db, raws)
 	case "quarantine":
 		return accounting.Quarantine(ctx, db, args[1], args[2], args[3])
 	case "resolve":
@@ -283,6 +283,25 @@ func execute(ctx context.Context, db accounting.DB, args []string, w io.Writer) 
 		return nil, fmt.Errorf("%s recorded, the workflow will confirm it: %w", state, err)
 	}
 	return map[string]string{"decision": state, "run_id": args[1]}, nil
+}
+
+// submit registers events given as JSON. The outcomes are printed even if
+// some were rejected, which is an error of the command.
+func submit(ctx context.Context, db accounting.DB, raws []json.RawMessage) (any, error) {
+	outcomes, err := accounting.SubmitJSON(ctx, db, raws...)
+	if err != nil {
+		return nil, err
+	}
+	rejected := 0
+	for _, o := range outcomes {
+		if o.Rejected != nil {
+			rejected++
+		}
+	}
+	if rejected > 0 {
+		err = fmt.Errorf("%d of %d events rejected", rejected, len(outcomes))
+	}
+	return outcomes, err
 }
 
 func readPolicy(path string) (accounting.Policy, error) {

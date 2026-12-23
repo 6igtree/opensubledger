@@ -37,6 +37,10 @@ message AccountingEvent {
     }
   ];
 
+  // The period the fact is about, for example the month of a service. A book
+  // may use its last day as the accounting date. Required with an aggregate.
+  Period period = 16;
+
   // ISO 4217 code of every amount in the event.
   string currency = 6 [
     (buf.validate.field).ignore = IGNORE_IF_ZERO_VALUE,
@@ -86,6 +90,11 @@ message AccountingEvent {
     id: "event.currency"
     message: "amounts, settlements and an aggregate total need a currency"
     expression: "this.currency != '' || (this.amounts.size() == 0 && this.settlements.size() == 0 && !has(this.coverage.aggregate))"
+  };
+  option (buf.validate.message).cel = {
+    id: "event.aggregate_period"
+    message: "an aggregate needs the period it covers"
+    expression: "!has(this.coverage.aggregate) || has(this.period)"
   };
   option (buf.validate.message).cel = {
     id: "event.party_roles"
@@ -179,14 +188,14 @@ message Party {
 }
 
 // Coverage names what an event is about: single objects, or everything in a
-// scope for a period.
+// scope for the event's period.
 message Coverage {
   // How the covered objects are given.
   oneof covered {
     option (buf.validate.oneof).required = true;
     // Single objects.
     Items items = 1;
-    // Everything in a scope for a period, sent as one total.
+    // Everything in a scope for the event's period, sent as one total.
     Aggregate aggregate = 2;
   }
 }
@@ -204,7 +213,8 @@ message Items {
   ];
 }
 
-// Aggregate is a total over many objects, with figures to check it by.
+// Aggregate is a total over many objects in the event's period, with figures
+// to check it by.
 message Aggregate {
   // Values that identify the scope, for example campaign_id.
   map<string, string> scope = 1 [
@@ -215,12 +225,10 @@ message Aggregate {
     (buf.validate.field).map.keys.string.pattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$",
     (buf.validate.field).map.values.string.pattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$"
   ];
-  // Period the total covers.
-  Period period = 2 [(buf.validate.field).required = true];
   // Number of objects in the total.
-  int64 count = 3 [(buf.validate.field).int64.gt = 0];
+  int64 count = 2 [(buf.validate.field).int64.gt = 0];
   // Sum of the objects, in the event's currency.
-  string total = 4 [
+  string total = 3 [
     (buf.validate.field).string.pattern = "^(0|[1-9][0-9]*)([.][0-9]+)?$",
     (buf.validate.field).string.max_len = 40
   ];

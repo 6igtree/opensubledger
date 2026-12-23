@@ -129,7 +129,7 @@ func TestCommitChecks(t *testing.T) {
 				case "extra_line", "extra_recognition":
 					books, err := loadBooks(ctx, tx, p.Entity)
 					if err == nil {
-						_, err = receive(ctx, tx, books, sale, []byte("{}"))
+						_, err = receive(ctx, tx, books, sale)
 					}
 					if err != nil {
 						return err
@@ -166,7 +166,7 @@ func TestCommitChecks(t *testing.T) {
 					capture := paymentExample(t, "collection")[1]
 					books, err := loadBooks(ctx, tx, p.Entity)
 					if err == nil {
-						_, err = receive(ctx, tx, books, capture, []byte("{}"))
+						_, err = receive(ctx, tx, books, capture)
 					}
 					if err != nil {
 						t.Fatal(err)
@@ -174,7 +174,7 @@ func TestCommitChecks(t *testing.T) {
 					// The second capture fails in its book; the remainder is
 					// the database's check, not the application's.
 					capture.ID, capture.Coverage = "again", &Coverage{Items: []string{"capture:again"}}
-					s, err := receive(ctx, tx, books, capture, []byte("{}"))
+					s, err := receive(ctx, tx, books, capture)
 					if err == nil && s.Books[0].Status == StatusFailed {
 						err = errors.New(s.Books[0].Failure.Message)
 					}

@@ -89,7 +89,8 @@ func (p Policy) Evaluate(e Event) (Decision, error) {
 	if err := p.Validate(); err != nil {
 		return Decision{}, err
 	}
-	if err := e.Validate(); err != nil {
+	e, err := e.normalize()
+	if err != nil {
 		return Decision{}, err
 	}
 	date, err := p.AccountingDate(e)

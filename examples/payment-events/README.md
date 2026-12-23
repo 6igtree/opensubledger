@@ -27,8 +27,8 @@ The January check lists one pending deferred recognition. The schedule leaves De
 
 ## Contract
 
-The integration supplies [schema v1](../../spec/accounting-event.v1.schema.json) facts: amounts as decimal strings, party roles, coverage keys and explicit allocation targets. The optional `transaction_id` groups related events. Each event keeps its entity, source and ID for retries. Each book registers the coverage keys per purpose, so a second event for the same object is held instead of posted.
+The integration supplies [AccountingEvent](../../proto/opensubledger/v1alpha1/event.proto) facts: amounts as decimal strings, party roles, coverage keys and explicit `settlements`. The optional `transactionId` groups related events. Each event keeps its entity, source and ID for retries. Each book registers the coverage keys per purpose, so a second event for the same object is held instead of posted.
 
 In [policy.yaml](policy.yaml), a matching `outcome: NO_POSTING_REQUIRED` requires a reason and forbids posting lines. The decision retains its policy version. Unmatched events fail. Period locks apply to both kinds of decisions.
 
-A small JSONL batch commits atomically within one entity. In [collection.jsonl](collection.jsonl) the bank event appears first. Its allocation waits for the capture in the same batch. Missing targets remain in WAITING_DEPENDENCY. The worker retries when the prerequisites arrive.
+Each event in a JSONL file commits on its own, and the order does not matter. In [collection.jsonl](collection.jsonl) the bank event appears first. It is accepted and stays in WAITING_DEPENDENCY until the worker finds that its capture has arrived.

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/6igtree/opensubledger/internal/contract"
 	"github.com/6igtree/opensubledger/internal/money"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -30,8 +31,7 @@ type DB interface {
 }
 
 var (
-	ErrConflictingEvent = errors.New("event id already received with different contents")
-	ErrReplayMismatch   = errors.New("replay differs from the recorded decision")
+	ErrReplayMismatch = errors.New("replay differs from the recorded decision")
 )
 
 // Roles of the accounting database besides osl_owner. Init creates all
@@ -385,7 +385,7 @@ func bookResults(ctx context.Context, tx pgx.Tx, from, where string, args ...any
 	}
 	rows, err := tx.Query(ctx, `SELECT p.book,p.status,p.attempt,to_char(p.accounting_date,'YYYY-MM-DD'),p.policy_version,p.hold,p.failure,
  CASE WHEN a.posting_date IS NOT NULL THEN 'approved' WHEN policy.definition->>'dateBasis'='source_period_end'
- AND event.payload->'source_period' IS NOT NULL THEN 'source_period_end' ELSE 'occurrence' END,coalesce(a.reason,''),
+ AND event.payload->'period' IS NOT NULL THEN 'source_period_end' ELSE 'occurrence' END,coalesce(a.reason,''),
  (SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.revision),'[]') FROM event_resolutions x
  WHERE (x.entity,x.book,x.source,x.event_id)=(p.entity,p.book,p.source,p.event_id)`+filter+`),
  d.outcome,coalesce(d.policy_version,0),coalesce(d.evaluator,''),coalesce(d.rule_id,''),coalesce(d.reason,''),
@@ -448,124 +448,6 @@ func SplitEvents(data []byte) ([]json.RawMessage, error) {
 	return raws, nil
 }
 
-// Submit receives a small batch of one entity atomically. Retries return the
-// stored outcome. Explicit allocation targets within the batch, not source
-// timestamps or transaction IDs, decide the processing order.
-// ErrConflictingEvent rejects the entire batch. Conflicts with previously
-// committed facts are durably quarantined before returning the error.
-func Submit(ctx context.Context, db DB, raws ...json.RawMessage) ([]Submission, error) {
-	b, err := decodeBatch(raws)
-	if err != nil {
-		return nil, err
-	}
-	var results []Submission
-	var quarantined bool
-	err = writeTx(ctx, db, func(tx pgx.Tx) error {
-		results, quarantined, err = b.submit(ctx, tx)
-		return err
-	})
-	if err != nil {
-		return nil, err
-	}
-	if quarantined {
-		return nil, fmt.Errorf("%w: batch rejected, inspect quarantine for entity %s", ErrConflictingEvent, b.entity)
-	}
-	return results, nil
-}
-
-// batch is a decoded submission: events of one entity with their wire form.
-type batch struct {
-	entity string
-	events []Event
-	raws   []json.RawMessage
-}
-
-func decodeBatch(raws []json.RawMessage) (batch, error) {
-	if len(raws) == 0 {
-		return batch{}, errors.New("no events")
-	}
-	events := make([]Event, len(raws))
-	for i, raw := range raws {
-		e, err := DecodeEvent(raw)
-		if err != nil {
-			return batch{}, fmt.Errorf("event %d: %w", i+1, err)
-		}
-		if e.Source == reinstatementSource {
-			return batch{}, errors.New("use request-reinstatement for manual re-recognition")
-		}
-		if e.Entity != events[0].Entity && i > 0 {
-			return batch{}, fmt.Errorf("mixed entities")
-		}
-		events[i] = e
-	}
-	return batch{events[0].Entity, events, raws}, nil
-}
-
-// submit writes the batch in tx, or only its conflicts if it has any.
-func (b batch) submit(ctx context.Context, tx pgx.Tx) (results []Submission, quarantined bool, err error) {
-	entity := b.entity
-	results = make([]Submission, len(b.events))
-	pending := make([]int, len(b.events))
-	for i := range pending {
-		pending[i] = i
-	}
-	var known bool
-	if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM accounting_entities WHERE entity=$1)", entity).Scan(&known); err != nil {
-		return nil, false, err
-	}
-	if !known {
-		return nil, false, fmt.Errorf("unknown entity %q: apply a policy first", entity)
-	}
-	if _, err := tx.Exec(ctx, "SELECT osl_lock_entity($1)", entity); err != nil {
-		return nil, false, err
-	}
-	quarantined, err = quarantineConflicts(ctx, tx, b.events, b.raws)
-	if err != nil || quarantined {
-		return nil, quarantined, err
-	}
-	books, err := loadBooks(ctx, tx, entity)
-	if err != nil {
-		return nil, false, err
-	}
-	for len(pending) > 0 {
-		var next []int
-		for _, i := range pending {
-			e := b.events[i]
-			if len(b.events) > 1 && len(e.Allocations) > 0 {
-				var waiting bool
-				err := tx.QueryRow(ctx, `SELECT NOT EXISTS(SELECT FROM accounting_events WHERE entity=$1 AND source=$2 AND event_id=$3)
- AND EXISTS (SELECT FROM jsonb_to_recordset($4::jsonb) a(item text) WHERE NOT EXISTS (
-  SELECT FROM osl_allocation_keys c WHERE c.entity=$1 AND c.key=a.item))`, entity, e.Source, e.ID, e.Allocations).Scan(&waiting)
-				if err != nil {
-					return nil, false, err
-				}
-				if waiting {
-					next = append(next, i)
-					continue
-				}
-			}
-			s, err := receive(ctx, tx, books, e, b.raws[i])
-			if err != nil {
-				return nil, false, fmt.Errorf("%s/%s: %w", e.Source, e.ID, err)
-			}
-			results[i] = s
-		}
-		if len(next) == len(pending) {
-			// No more targets in this batch. Persist unresolved work per book.
-			for _, i := range next {
-				s, err := receive(ctx, tx, books, b.events[i], b.raws[i])
-				if err != nil {
-					return nil, false, err
-				}
-				results[i] = s
-			}
-			break
-		}
-		pending = next
-	}
-	return results, false, nil
-}
-
 // book holds a book's policy versions, newest effective date first.
 type book struct {
 	name     string
@@ -605,17 +487,16 @@ func (b book) effective(e Event) (Policy, string, bool, error) {
 	return Policy{}, "", false, nil
 }
 
-func receive(ctx context.Context, tx pgx.Tx, books []book, e Event, raw json.RawMessage) (Submission, error) {
-	old, err := load(ctx, tx, e.Entity, e.Source, e.ID)
-	if err == nil {
-		if !sameEvent(old.Event, e) {
-			return Submission{}, ErrConflictingEvent
-		}
-		return old, nil
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return Submission{}, err
-	}
+// sameEvent reports whether two events are the same fact: their normalized
+// forms are equal.
+func sameEvent(a, b Event) bool {
+	x, err1 := a.MarshalJSON()
+	y, err2 := b.MarshalJSON()
+	return err1 == nil && err2 == nil && bytes.Equal(x, y)
+}
+
+// receive stores a new event and lets every book that handles it decide.
+func receive(ctx context.Context, tx pgx.Tx, books []book, e Event) (Submission, error) {
 	type target struct {
 		book   string
 		policy Policy
@@ -632,11 +513,15 @@ func receive(ctx context.Context, tx pgx.Tx, books []book, e Event, raw json.Raw
 		}
 	}
 	if len(targets) == 0 {
-		return Submission{}, fmt.Errorf("no book of %s handles %s at that date", e.Entity, e.Type)
+		return Submission{}, &Rejection{Reason: RejectedUnhandled, Message: fmt.Sprintf("no book of %s handles %s at that date", e.Entity, e.Type)}
 	}
-	// The database derives type, time, transaction and digest from these.
-	_, err = tx.Exec(ctx, `INSERT INTO accounting_events(entity,source,event_id,payload,raw) VALUES($1,$2,$3,$4,$5)`,
-		e.Entity, e.Source, e.ID, e, []byte(raw))
+	normalized, err := e.MarshalJSON()
+	if err != nil {
+		return Submission{}, err
+	}
+	// The database derives everything else about the event from these bytes.
+	_, err = tx.Exec(ctx, `INSERT INTO accounting_events(entity,source,event_id,normalized,normalization) VALUES($1,$2,$3,$4,$5)`,
+		e.Entity, e.Source, e.ID, normalized, contract.NormalizationVersion)
 	if err != nil {
 		return Submission{}, err
 	}

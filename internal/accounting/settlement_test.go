@@ -75,8 +75,8 @@ func TestReceiptReconciliation(t *testing.T) {
 			if b := only(t, stored); b.Status != StatusCompleted {
 				t.Fatal(b, b.Failure)
 			}
-			if stored.Event.Allocations[0].Amount != "8000.00" {
-				t.Fatal("changed source")
+			if stored.Event.Allocations[0].Amount != "8000" {
+				t.Fatal("stored without normalization")
 			}
 			_, err = Replay(ctx, c, p.Entity, p.Book, fixed.Source, fixed.ID)
 			requireSuccess(t, err)
@@ -143,7 +143,7 @@ func TestSettlementSourceGuard(t *testing.T) {
 			lines[2].Allocations[0].Item = "order:2"
 		}
 		err = pgx.BeginFunc(ctx, c, func(tx pgx.Tx) error {
-			_, err := tx.Exec(ctx, "INSERT INTO accounting_events(entity,source,event_id,payload,raw) VALUES($1,$2,$3,$4,$5)", e.Entity, e.Source, e.ID, e, itemFile(t, "receipt-fee.json"))
+			err := insertFact(ctx, tx, e)
 			if err != nil {
 				return err
 			}
@@ -215,6 +215,10 @@ func TestDuplicateReceiptAmounts(t *testing.T) {
 	}
 	sameID := receiptExample(t, "receipt-fee")
 	sameID.Allocations[0].Amount = "8000.00"
+	if _, err := post(ctx, c, sameID); err != nil {
+		t.Fatal("the writing of an amount made another event", err)
+	}
+	sameID.Allocations[0].Amount = "7999"
 	if _, err := post(ctx, c, sameID); !errors.Is(err, ErrConflictingEvent) {
 		t.Fatal("same-ID payload conflict lost", err)
 	}

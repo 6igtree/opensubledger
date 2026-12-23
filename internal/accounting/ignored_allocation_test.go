@@ -66,7 +66,7 @@ const (
 )
 
 func annualEvents() (invoice Event, months []Event) {
-	e := Event{Schema: "opensubledger.accounting-event.v1", Entity: "vendor", Source: "billing", Currency: "JPY",
+	e := Event{Entity: "vendor", Source: "billing", Currency: "JPY",
 		Parties: []PartyRole{{Role: "customer", ID: "customer:1"}}}
 	invoice = e
 	invoice.ID, invoice.Type, invoice.OccurredAt = "invoice", "subscription.invoiced", "2026-12-01T00:00:00+09:00"
@@ -275,7 +275,7 @@ func TestIgnoredAllocationGuard(t *testing.T) {
 	}
 	_, err := post(ctx, c, invoice)
 	requireSuccess(t, err)
-	_, err = c.Exec(ctx, "INSERT INTO accounting_events(entity,source,event_id,payload,raw) VALUES($1,$2,$3,$4,'')", e.Entity, e.Source, e.ID, e)
+	err = insertFact(ctx, c, e)
 	requireSuccess(t, err)
 	for book, allowed := range map[string]bool{"settles": false, "unsaid": false, "skips": true} {
 		p := Policy{Entity: "vendor", Book: book, Version: 1, Currency: "JPY"}

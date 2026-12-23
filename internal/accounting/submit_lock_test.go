@@ -2,7 +2,6 @@ package accounting
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 	"time"
 
@@ -13,19 +12,12 @@ import (
 // looks to others just before it commits.
 func submitOpen(t *testing.T, ctx context.Context, c *pgx.Conn, events ...Event) pgx.Tx {
 	t.Helper()
-	raws := make([]json.RawMessage, len(events))
-	for i, e := range events {
-		var err error
-		raws[i], err = json.Marshal(e)
-		requireSuccess(t, err)
-	}
-	b, err := decodeBatch(raws)
-	requireSuccess(t, err)
 	tx, err := c.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	requireSuccess(t, err)
-	_, quarantined, err := b.submit(ctx, tx)
-	if err != nil || quarantined {
-		t.Fatal(quarantined, err)
+	for _, e := range events {
+		if _, conflict, err := register(ctx, tx, e); err != nil || conflict {
+			t.Fatal(conflict, err)
+		}
 	}
 	return tx
 }

@@ -223,7 +223,7 @@ func TestAcceptanceScopeCoverage(t *testing.T) {
 	if err = Apply(ctx, c, p); err != nil {
 		t.Fatal(err)
 	}
-	e := Event{Schema: "opensubledger.accounting-event.v1", Entity: p.Entity, ID: "batch1", Source: "campaign", Type: "rebate.confirmed",
+	e := Event{Entity: p.Entity, ID: "batch1", Source: "campaign", Type: "rebate.confirmed",
 		OccurredAt: "2026-12-31T23:00:00+09:00", SourcePeriod: &Interval{"2026-12-01T00:00:00+09:00", "2027-01-01T00:00:00+09:00"},
 		Currency: "JPY", Amounts: amounts("total", "1000000"), Parties: []PartyRole{{"beneficiary", "partner1"}},
 		Coverage: &Coverage{Scope: map[string]string{"beneficiary": "partner1", "campaign_id": "campaign1"}, Count: 10000, Total: "1000000"}}
@@ -277,7 +277,7 @@ func TestAcceptancePartialOverlap(t *testing.T) {
 		for i := from; i <= to; i++ {
 			items = append(items, fmt.Sprintf("line:%d", i))
 		}
-		return Event{Schema: "opensubledger.accounting-event.v1", Entity: p.Entity, ID: id, Source: "campaign", Type: "rebate.lines_confirmed",
+		return Event{Entity: p.Entity, ID: id, Source: "campaign", Type: "rebate.lines_confirmed",
 			OccurredAt: "2026-12-20T10:00:00+09:00", Currency: "JPY", Amounts: amounts("total", "500"), Coverage: &Coverage{Items: items}}
 	}
 	for _, step := range []struct {

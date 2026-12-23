@@ -47,7 +47,7 @@ docker compose run --rm core show demo dispatch e1
 docker compose run --rm core replay demo primary dispatch e1
 ```
 
-Reusing a stored event ID with different content rejects the whole batch and quarantines the conflicting versions. Run `docker compose run --rm core quarantine demo primary 2026-12` to compare them with the original. Unresolved conflicts block affected closes. See [review and dismissal (日本語)](../accounting.md).
+Reusing a stored event ID with different content rejects that event and quarantines the conflicting version. Other events in the same input are registered. Run `docker compose run --rm core quarantine demo primary 2026-12` to compare them with the original. Unresolved conflicts block affected closes. See [review and dismissal (日本語)](../accounting.md).
 
 For a correction walkthrough, use the [shared scenarios](../../examples/scenarios/README.md) in a separate database. Run `docker compose run --rm core series demo primary dispatch d1 sales` to inspect the original recognition, signed changes and running balance. Partial payments affect the receivable separately.
 
@@ -99,7 +99,7 @@ The [payment events demo](../../examples/payment-events/README.md) follows a ser
 
 ## One schema, eight use cases
 
-Upstream systems send facts, never accounts or journals: [Accounting Event Schema v1](../../spec/accounting-event.v1.schema.json) carries occurrence time, decimal amounts, externally calculated taxes, party roles, coverage keys or scopes, allocations and references. Each book decides the accounting date, purpose, recognition and journal from its own policy. The [scenario walkthrough (日本語)](../../examples/scenarios/README.md) runs a delivery, a monthly campaign rebate, a marketplace order, a failed payment, a partial payment, a correction, a late event after close and an externally taxed invoice through one book.
+Upstream systems send facts, never accounts or journals: an [AccountingEvent](../../proto/opensubledger/v1alpha1/event.proto) carries occurrence time, decimal amounts, externally calculated taxes, party roles, coverage keys or scopes, settlements and references. Each book decides the accounting date, purpose, recognition and journal from its own policy. The [scenario walkthrough (日本語)](../../examples/scenarios/README.md) runs a delivery, a monthly campaign rebate, a marketplace order, a failed payment, a partial payment, a correction, a late event after close and an externally taxed invoice through one book.
 
 ## One core, different business models
 
@@ -127,13 +127,13 @@ These examples omit tax and assume specific contractual terms. They illustrate p
 - One file holds the chart of accounts, recognition settings and rules for one `entity` and `book`. `version` is a positive integer and `effectiveFrom` is the first day it applies. `timezone` and `currency` are fixed per book.
 - To change a policy, advance both the version and the effective date. A version that reaches back into decided dates or closed months is refused.
 - `accounts` have a unique `code`, a `name`, and a `type`: asset, liability, equity, revenue or expense. Quote codes made only of digits.
-- `recognition` sets how each `purpose` avoids double counting. `coverage: item` registers the keys in the event's `coverage.items`. `coverage: scope` registers all values of its dimensions plus the month of `source_period`. Neither can change after registration.
+- `recognition` sets how each `purpose` avoids double counting. `coverage: item` registers the keys in the event's `coverage.items`. `coverage: scope` registers all values of its dimensions plus the month of the event's `period`. Neither can change after registration.
 - A used `purpose` cannot be deleted. Retire it with `status: retired`.
 - `rules` match an event type and exact string values in `attributes`. `outcome: NO_POSTING_REQUIRED` needs a `reason` and has no postings.
 - A settlement line has `item: settle` and `settles`, the purposes whose open items it closes, for example `settles: [sales, invoiced_sales]`. Events name only the objects a payment is for. If an object has more than one open item among those purposes on the account, the book fails instead of guessing.
-- When an event carries `allocations` that this book does not settle, state `allocations: ignore` in the matching rules, with or without postings. Otherwise the book fails instead of silently dropping them. A rule with an `item: settle` line cannot use it.
+- When an event carries `settlements` that this book does not settle, state `allocations: ignore` in the matching rules, with or without postings. Otherwise the book fails instead of silently dropping them. A rule with an `item: settle` line cannot use it.
 - In `postings`, `amount` names an entry in the event's `amounts`, and `party` names a role in its `parties`. There are no formulas and no custom code.
-- By default, the accounting date is `occurred_at` in the book's time zone. `dateBasis: source_period_end` uses the last day of the source period instead.
+- By default, the accounting date is `occurredAt` in the book's time zone. `dateBasis: source_period_end` uses the last day of the event's `period` instead.
 
 ## Processing statuses
 
@@ -146,7 +146,7 @@ These examples omit tax and assume specific contractual terms. They illustrate p
 | `WAITING_DEPENDENCY` | The allocation target or original event has not arrived | The worker retries, and holds the event after 24 hours |
 | `FAILED` | The policy, master data or a database check stopped this book | Fix the cause, then `retry` |
 
-A hold or failure creates no journal and claims no coverage key. Errors common to all books, such as a schema violation, reject the whole batch and store nothing.
+A hold or failure creates no journal and claims no coverage key. Errors common to all books, such as a contract violation, reject the event and store nothing. Each event is registered on its own, so other events in the same input are not affected.
 
 ## Current limits
 

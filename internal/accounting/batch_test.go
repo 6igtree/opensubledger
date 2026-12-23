@@ -4,6 +4,8 @@ import (
 	"os"
 	"reflect"
 	"testing"
+
+	pb "github.com/6igtree/opensubledger/gen/opensubledger/v1alpha1"
 )
 
 func paymentExample(t *testing.T, name string) []Event {
@@ -127,30 +129,50 @@ func TestPaymentIndependence(t *testing.T) {
 	}
 }
 
-func TestBatchAtomicity(t *testing.T) {
+// Events commit one by one: a rejected event does not hold back the others.
+func TestSubmitOutcomes(t *testing.T) {
 	ctx, c, _ := testDB(t)
 	p := paymentPolicy(t)
-	if err := Apply(ctx, c, p); err != nil {
-		t.Fatal(err)
-	}
+	requireSuccess(t, Apply(ctx, c, p))
 	dec := paymentExample(t, "service")
-	jan := paymentExample(t, "collection")
-	bad := jan[0]
-	bad.Type = "missing.rule"
-	bad.Allocations = nil
-	if _, err := postAll(ctx, c, append(dec, bad)...); err == nil {
-		t.Fatal("unhandled event after valid events")
+	unhandled, invalid, foreign, reserved, conflict := dec[0], dec[0], dec[0], dec[0], dec[1]
+	unhandled.ID, unhandled.Type = "u", "missing.rule"
+	invalid.ID, invalid.Amounts = "i", amounts("price", "0.5")
+	foreign.Entity = "unknown"
+	reserved.Source = reinstatementSource
+	conflict.Attributes = map[string]string{"changed": "yes"}
+	var events []*pb.AccountingEvent
+	for _, e := range []Event{unhandled, dec[0], invalid, foreign, reserved, dec[1], conflict, dec[1], dec[2]} {
+		m, err := e.Proto()
+		requireSuccess(t, err)
+		events = append(events, m)
+	}
+	events = append(events, nil, &pb.AccountingEvent{})
+	want := []string{RejectedUnhandled, "", RejectedInvalid, RejectedUnhandled, RejectedInvalid, "", RejectedConflict, "", "", RejectedInvalid, RejectedInvalid}
+	for range 2 { // a repeated request gives the same outcomes
+		outcomes, err := Submit(ctx, c, events...)
+		requireSuccess(t, err)
+		if len(outcomes) != len(want) {
+			t.Fatal(len(outcomes))
+		}
+		for i, o := range outcomes {
+			if (o.Accepted == nil) == (o.Rejected == nil) || (o.Rejected == nil) != (want[i] == "") || o.Rejected != nil && o.Rejected.Reason != want[i] {
+				t.Errorf("event %d: want %q, got %+v", i, want[i], o)
+			}
+		}
+		if v := outcomes[2].Rejected.Violations; len(v) != 1 || v[0].Field != `amounts["price"].value` {
+			t.Error(v)
+		}
 	}
 	got, err := Trace(ctx, c, p.Entity, p.Book, "order:42")
-	if err != nil || len(got) > 0 {
-		t.Fatal(got, err)
+	requireSuccess(t, err)
+	if len(got) != 3 {
+		t.Fatal(got)
 	}
-	if _, err := postAll(ctx, c, append(jan, dec...)...); err != nil {
-		t.Fatal(err)
-	}
-	dec[1].Attributes = map[string]string{"changed": "yes"}
-	if _, err := postAll(ctx, c, dec...); err == nil {
-		t.Fatal("conflicting retry")
+	list, err := Quarantine(ctx, c, p.Entity, p.Book, "2026-12")
+	requireSuccess(t, err)
+	if len(list) != 1 {
+		t.Fatal(list)
 	}
 }
 

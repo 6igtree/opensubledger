@@ -13,7 +13,6 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type vector struct {
@@ -175,7 +174,8 @@ func TestCheckRejects(t *testing.T) {
 		"zero settlement":    {"settlements[0].amount", func(e *pb.AccountingEvent) { e.Settlements = []*pb.Settlement{settle("a", "0.00")} }},
 		"reverses a record":  {"references[0]", func(e *pb.AccountingEvent) { e.References = []*pb.Reference{document(3, nil)} }},
 		"short record hash":  {"references[0].document.sha256", func(e *pb.AccountingEvent) { e.References = []*pb.Reference{document(1, []byte{1})} }},
-		"empty period":       {"coverage.aggregate.period", func(e *pb.AccountingEvent) { e.Coverage = aggregate(e.OccurredAt, e.OccurredAt) }},
+		"empty period":       {"period", func(e *pb.AccountingEvent) { e.Period = &pb.Period{Start: e.OccurredAt, End: e.OccurredAt} }},
+		"no period":          {"", func(e *pb.AccountingEvent) { e.Coverage = aggregate() }},
 		"newer event":        {"", func(e *pb.AccountingEvent) { e.ProtoReflect().SetUnknown(newer) }},
 		"newer amount":       {`amounts["fare"]`, func(e *pb.AccountingEvent) { e.Amounts["fare"].ProtoReflect().SetUnknown(newer) }},
 		"newer list element": {"parties[1]", func(e *pb.AccountingEvent) { e.Parties[1].ProtoReflect().SetUnknown(newer) }},
@@ -210,9 +210,8 @@ func document(relation pb.Relation, hash []byte) *pb.Reference {
 	return &pb.Reference{Relation: relation, Target: &pb.Reference_Document{Document: &pb.RecordReference{RecordId: "r", Sha256: hash}}}
 }
 
-func aggregate(start, end *timestamppb.Timestamp) *pb.Coverage {
-	return &pb.Coverage{Covered: &pb.Coverage_Aggregate{Aggregate: &pb.Aggregate{
-		Scope: map[string]string{"a": "b"}, Count: 1, Total: "1", Period: &pb.Period{Start: start, End: end}}}}
+func aggregate() *pb.Coverage {
+	return &pb.Coverage{Covered: &pb.Coverage_Aggregate{Aggregate: &pb.Aggregate{Scope: map[string]string{"a": "b"}, Count: 1, Total: "1"}}}
 }
 
 // Whatever arrives, the package must not panic, and an event it accepts must

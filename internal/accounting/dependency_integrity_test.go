@@ -161,7 +161,7 @@ func TestReversalAcrossReinstatedBooks(t *testing.T) {
 		p.Book = b
 		requireSuccess(t, Apply(ctx, c, p))
 	}
-	_, err = Submit(ctx, c, read("original.json"), read("cancel-remaining.json"))
+	_, err = submitRaw(ctx, c, read("original.json"), read("cancel-remaining.json"))
 	requireSuccess(t, err)
 	x, err := DecodeEvent(read("restore.json"))
 	requireSuccess(t, err)
@@ -230,7 +230,7 @@ func TestOmittedReversalMultipleFields(t *testing.T) {
 		t.Fatal(v)
 	}
 	err = pgx.BeginFunc(ctx, c, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, "INSERT INTO accounting_events(entity,source,event_id,payload,raw) VALUES($1,$2,$3,$4,'')", x.Entity, x.Source, x.ID, x)
+		err := insertFact(ctx, tx, x)
 		if err != nil {
 			return err
 		}
@@ -259,11 +259,7 @@ func TestDismissEmptyConflict(t *testing.T) {
 	h := map[string]any{"reason": "COVERAGE_CONFLICT", "expected": []any{}, "conflicts": []any{map[string]string{"source": x.Source, "event_id": x.ID, "key": "project:789", "purpose": "service_revenue"}}}
 	x.ID = "fake"
 	err = pgx.BeginFunc(ctx, c, func(tx pgx.Tx) error {
-		raw, err := json.Marshal(x)
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec(ctx, "INSERT INTO accounting_events(entity,source,event_id,payload,raw) VALUES($1,$2,$3,$4,$5)", x.Entity, x.Source, x.ID, x, []byte(raw))
+		err := insertFact(ctx, tx, x)
 		if err != nil {
 			return err
 		}

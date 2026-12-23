@@ -151,15 +151,18 @@ func testTrace(t *testing.T, ctx context.Context, c *pgx.Conn) {
 	for _, f := range []string{"service.jsonl", "collection.jsonl"} {
 		raws, err := accounting.SplitEvents(read(f))
 		must(err)
-		_, err = accounting.Submit(ctx, c, raws...)
+		_, err = accounting.SubmitJSON(ctx, c, raws...)
 		must(err)
 	}
+	// The deposit precedes its capture in the sample; the worker resumes it.
+	_, err = accounting.ResumeDependencies(ctx, c)
+	must(err)
 	// A deposit the book cannot decide fails in the book and
 	// still appears in the history with its reason.
-	_, err = accounting.Submit(ctx, c, []byte(`{"schema":"opensubledger.accounting-event.v1","entity":"services","source":"bank","id":"stray",
-"type":"bank.deposit_confirmed","occurred_at":"2027-01-20T10:00:00+09:00","currency":"JPY","amounts":{"gross":{"value":"100"},"net":{"value":"100"},"fee":{"value":"0"}},
-"parties":[{"role":"processor","id":"psp:1"}],"coverage":{"items":["deposit:stray"]},
-"allocations":[{"item":"capture:unknown","amount":"100"}],"transaction_id":"order:42"}`))
+	_, err = accounting.SubmitJSON(ctx, c, []byte(`{"entity":"services","source":"bank","eventId":"stray",
+"type":"bank.deposit_confirmed","occurredAt":"2027-01-20T10:00:00+09:00","currency":"JPY","amounts":{"gross":{"value":"100"},"net":{"value":"100"},"fee":{"value":"0"}},
+"parties":[{"role":"processor","partyId":"psp:1"}],"coverage":{"items":{"keys":["deposit:stray"]}},
+"settlements":[{"itemKey":"capture:unknown","amount":"100"}],"transactionId":"order:42"}`))
 	must(err)
 	for _, tc := range []struct {
 		book  string

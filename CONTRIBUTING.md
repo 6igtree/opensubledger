@@ -48,8 +48,8 @@ Commit the generated code in `gen/`. Breaking changes are allowed while the pack
 - Keep one change per pull request and add a test that fails without it.
 - Keep accounting decisions in Go and invariants in the database. Do not duplicate the same logic in both.
 - Never weaken append-only records, balanced entries, duplicate protection or period locks.
-- Record a change to those rules or to the event schema as an [ADR](docs/adr).
-- Before the first stable release, change the schema directly. Do not add migrations or compatibility layers.
+- Record a change to those rules or to the event contract as an [ADR](docs/adr).
+- Before the first stable release, change the contract and the database schema directly. Do not add migrations or compatibility layers.
 - Update the Japanese document when behavior changes. Update the English one too if you can, or say in the pull request that you did not.
 
 By submitting a contribution, you agree to license it under the [Apache License 2.0](LICENSE).

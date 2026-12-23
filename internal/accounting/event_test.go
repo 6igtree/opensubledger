@@ -1,16 +1,20 @@
 package accounting
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/6igtree/opensubledger/internal/contract"
 )
 
-// Every sample in the repository is a valid v1 event, and every sample
+// Every sample in the repository meets the event contract, and every sample
 // policy parses. The logistics prototype keeps its own input format.
-func TestSchemaExamples(t *testing.T) {
+func TestExamplesMeetContract(t *testing.T) {
 	var files []string
 	for _, pattern := range []string{"accounting/*.json", "open-items/*.json", "payment-events/*.jsonl", "scenarios/*.jsonl", "*/patterns/events.jsonl"} {
 		m, err := filepath.Glob("../../examples/" + pattern)
@@ -41,42 +45,74 @@ func TestSchemaExamples(t *testing.T) {
 	}
 }
 
-func TestSchemaRejects(t *testing.T) {
-	const valid = `{"schema":"opensubledger.accounting-event.v1","entity":"demo","source":"s","id":"1","type":"t","occurred_at":"2026-12-01T00:00:00+09:00"`
+// Input problems are rejections that say where and why. The contract's own
+// rules are tested in internal/contract.
+func TestDecodeEventRejects(t *testing.T) {
+	const valid = `{"entity":"demo","source":"s","eventId":"1","type":"t","occurredAt":"2026-12-01T00:00:00+09:00"`
 	if _, err := DecodeEvent([]byte(valid + "}")); err != nil {
 		t.Fatal(err)
 	}
-	for _, tail := range []string{
-		`,"book":"primary"}`,                       // books are decided, not supplied
-		`,"date":"2026-12-01"}`,                    // the v1 contract has no accounting date
-		`,"currency":"JPY","amounts":{"a":20000}}`, // amounts are decimal strings
-		`,"amounts":{"a":{"value":"1"}}}`,          // amounts need a currency
-		`,"currency":"JPY","amounts":{"a":{"value":"1e3"}}}`,
-		`,"currency":"JPY","amounts":{"a":{"value":"1","tax_inclusion":"maybe"}}}`,
-		`,"currency":"JPY","amounts":{"a":{"value":"1"}},"taxes":[{"applies_to":"b","calculated_by":"x","status":"final"}]}`,
-		`,"currency":"JPY","amounts":{"a":{"value":"1"}},"taxes":[{"applies_to":"a","calculated_by":"x"}]}`,
-		`,"currency":"JPY","coverage":{"scope":{"a":"b"},"count":1,"total":"1"}}`,
-		`,"coverage":{"items":[]}}`,
-		`,"coverage":{"items":["a"],"scope":{"a":"b"}}}`,
-		`,"references":[{"relation":"corrects","type":"event","id":"x"}]}`,
-		`,"references":[{"relation":"corrects","type":"document","source":"s","id":"x"}]}`,
-		`,"parties":[{"role":"customer","id":"a"},{"role":"customer","id":"b"}]}`,
-		`,"currency":"JPY","allocations":[{"item":"a","amount":"0"}]}`,
-		`,"source_period":{"from":"2027-01-01T00:00:00Z","to":"2026-12-01T00:00:00Z"}}`,
-		`,"source_period":{"from":"2026-12-01T00:00:00.0000001Z","to":"2027-01-01T00:00:00Z"}}`, // beyond microseconds
-		`,"currency":"USD","amounts":{"a":{"value":"1"}}}`,
+	for tail, want := range map[string]string{
+		`,"book":"primary"}`: "book", // books are decided, not supplied
+		`,"currency":"JPY","amounts":{"a":{"value":20000}}}`:                                           "value", // amounts are decimal strings
+		`,"currency":"JPY","amounts":{"a":{"value":"1e3"}}}`:                                           `amounts["a"].value`,
+		`,"currency":"JPY","amounts":{"a":{"value":"0.5"}}}`:                                           `amounts["a"].value`, // JPY has no decimals
+		`,"currency":"USD","amounts":{"a":{"value":"1"}}}`:                                             "currency",
+		`,"currency":"JPY","settlements":[{"itemKey":"a","amount":"0.1"}]}`:                            "settlements[0].amount",
+		`,"currency":"JPY","settlements":[{"itemKey":"a","amount":"1"},{"itemKey":"a","amount":"2"}]}`: "settles the same item twice",
+		`,"entity":"other"}`: "duplicate",
+		`} {}`:               "unexpected",
+		``:                   "unexpected",
 	} {
-		if _, err := DecodeEvent([]byte(valid + tail)); err == nil {
-			t.Errorf("accepted %s", tail)
+		_, err := DecodeEvent([]byte(valid + tail))
+		if !errors.Is(err, ErrInvalidEvent) || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: want %q, got %v", tail, want, err)
 		}
 	}
-	for _, change := range []string{`"occurred_at":"2026-12-01T00:00:00"`, `"occurred_at":"2026-12-01"`, `"occurred_at":"2026-12-01T00:00:00.1234567+09:00"`, `"schema":"v0"`} {
-		doc := valid[:strings.Index(valid, `"occurred_at"`)] + change + "}"
-		if strings.HasPrefix(change, `"schema"`) {
-			doc = strings.Replace(valid, `"schema":"opensubledger.accounting-event.v1"`, change, 1) + "}"
+}
+
+// The core's Event and the contract's message carry the same information.
+func TestEventProtoRoundTrip(t *testing.T) {
+	full := Event{Entity: "demo", Source: "s", ID: "1", Type: "t", OccurredAt: "2026-12-01T00:00:00.123456Z",
+		SourcePeriod: &Interval{"2026-11-01T00:00:00Z", "2026-12-01T00:00:00Z"}, Currency: "JPY",
+		Amounts:       map[string]AmountFact{"a": {"1", "inclusive"}, "b": {"2", "exclusive"}, "c": {"3", "not_applicable"}, "d": {"4", ""}},
+		Taxes:         []Tax{{"a", "b", "10", "0.1", "code", "category", "billing", "provisional", "invoice:1"}},
+		Parties:       []PartyRole{{"customer", "c:1"}},
+		Coverage:      &Coverage{Items: []string{"i:1", "i:2"}},
+		Allocations:   []Allocation{{"adjustment/billing/x", "5"}, {"i:0", "6"}},
+		References:    []Reference{{"corrects", "event", "s", "0", ""}, {"relates_to", "external", "", "e", ""}, {"supports", "document", "", "d", "sha256:" + strings.Repeat("ab", 32)}},
+		Attributes:    map[string]string{"k": "v"},
+		Dimensions:    map[string]string{"d": "v"},
+		TransactionID: "tx"}
+	aggregate := full
+	aggregate.Coverage = &Coverage{Scope: map[string]string{"campaign": "w"}, Count: 10000, Total: "7"}
+	for _, e := range []Event{full, aggregate} {
+		v := reflect.ValueOf(e)
+		for i := range v.NumField() {
+			if v.Field(i).IsZero() {
+				t.Fatal("the test leaves out", v.Type().Field(i).Name)
+			}
 		}
-		if _, err := DecodeEvent([]byte(doc)); !errors.Is(err, ErrSchema) {
-			t.Errorf("%s: %v", change, err)
+		m, err := e.Proto()
+		requireSuccess(t, err)
+		if got := fromProto(m); !reflect.DeepEqual(got, e) {
+			t.Fatalf("message:\n got %+v\nwant %+v", got, e)
+		}
+		if problems, err := contract.Check(m); err != nil || len(problems) > 0 {
+			t.Fatal(problems, err)
+		}
+		fields := m.ProtoReflect().Descriptor().Fields()
+		for i := range fields.Len() {
+			if !m.ProtoReflect().Has(fields.Get(i)) {
+				t.Error("the core loses", fields.Get(i).Name())
+			}
+		}
+		raw, err := json.Marshal(e)
+		requireSuccess(t, err)
+		var stored Event
+		requireSuccess(t, json.Unmarshal(raw, &stored))
+		if !sameEvent(stored, e) {
+			t.Fatal("JSON changed the event")
 		}
 	}
 }

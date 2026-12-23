@@ -60,12 +60,10 @@ func connectAs(t *testing.T, ctx context.Context, base *pgx.Conn, role string) *
 	return c
 }
 
-// factSQL inserts a minimal fact for tests that write with SQL. The
-// database derives type, time and transaction from the payload and the
-// digest from the raw bytes.
+// factSQL inserts a minimal fact for tests that write with SQL.
 func factSQL(entity, source, id, typ, at string) string {
-	return fmt.Sprintf(`INSERT INTO accounting_events(entity,source,event_id,payload,raw) VALUES('%[1]s','%[2]s','%[3]s',
- jsonb_build_object('schema','opensubledger.accounting-event.v1','entity','%[1]s','source','%[2]s','id','%[3]s','type','%[4]s','occurred_at','%[5]s'),'')`,
+	return fmt.Sprintf(`INSERT INTO accounting_events(entity,source,event_id,normalization,normalized) VALUES('%[1]s','%[2]s','%[3]s',1,
+ convert_to(jsonb_build_object('entity','%[1]s','source','%[2]s','eventId','%[3]s','type','%[4]s','occurredAt','%[5]s')::text,'UTF8'))`,
 		entity, source, id, typ, at)
 }
 

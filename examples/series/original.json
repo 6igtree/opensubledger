@@ -1,19 +1,10 @@
 {
-  "schema": "opensubledger.accounting-event.v1",
   "entity": "series_demo",
   "source": "projects",
-  "id": "e3",
+  "eventId": "e3",
   "type": "consulting.accepted",
-  "occurred_at": "2026-12-16T10:00:00+09:00",
+  "occurredAt": "2026-12-16T10:00:00+09:00",
   "currency": "JPY",
-  "amounts": {
-    "fee": {
-      "value": "100000"
-    }
-  },
-  "coverage": {
-    "items": [
-      "project:789"
-    ]
-  }
+  "amounts": {"fee": {"value": "100000"}},
+  "coverage": {"items": {"keys": ["project:789"]}}
 }

@@ -1,13 +1,12 @@
 {
-  "schema": "opensubledger.accounting-event.v1",
   "entity": "example",
   "source": "bank",
-  "id": "deposit-fee",
+  "eventId": "deposit-fee",
   "type": "bank.received_with_fee",
-  "occurred_at": "2027-02-01T10:00:00+09:00",
+  "occurredAt": "2027-02-01T10:00:00+09:00",
   "currency": "JPY",
   "amounts": {"received": {"value": "7700"}, "applied": {"value": "8000"}, "fee": {"value": "300"}},
-  "parties": [{"role": "customer", "id": "buyer:1"}],
-  "coverage": {"items": ["deposit:2"]},
-  "allocations": [{"item": "order:1", "amount": "8000"}]
+  "parties": [{"role": "customer", "partyId": "buyer:1"}],
+  "coverage": {"items": {"keys": ["deposit:2"]}},
+  "settlements": [{"itemKey": "order:1", "amount": "8000"}]
 }

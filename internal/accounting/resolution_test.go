@@ -75,7 +75,7 @@ func TestLateResolution(t *testing.T) {
 	must(err)
 	s, err = Lookup(ctx, c, p.Entity, e.Source, e.ID)
 	must(err)
-	if len(only(t, s).Resolutions) != 2 || !reflect.DeepEqual(s.Event, e) {
+	if len(only(t, s).Resolutions) != 2 || !sameEvent(s.Event, e) {
 		t.Fatal(s)
 	}
 	pending, err = Unresolved(ctx, c, p.Entity, p.Book, "2027-01")

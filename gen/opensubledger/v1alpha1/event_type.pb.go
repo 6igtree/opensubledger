@@ -163,7 +163,9 @@ type EventType struct {
 	// The relation to an earlier event that every event of the type must have
 	// exactly once: RELATION_CORRECTS, RELATION_REVERSES or unspecified for
 	// none. Other relations are always allowed.
-	Origin        Relation `protobuf:"varint,9,opt,name=origin,proto3,enum=opensubledger.v1alpha1.Relation" json:"origin,omitempty"`
+	Origin Relation `protobuf:"varint,9,opt,name=origin,proto3,enum=opensubledger.v1alpha1.Relation" json:"origin,omitempty"`
+	// Whether events have a period. Aggregates always need one.
+	Period        Presence `protobuf:"varint,10,opt,name=period,proto3,enum=opensubledger.v1alpha1.Presence" json:"period,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -259,6 +261,13 @@ func (x *EventType) GetOrigin() Relation {
 		return x.Origin
 	}
 	return Relation_RELATION_UNSPECIFIED
+}
+
+func (x *EventType) GetPeriod() Presence {
+	if x != nil {
+		return x.Period
+	}
+	return Presence_PRESENCE_UNSPECIFIED
 }
 
 // Name declares an amount, party role or dimension.
@@ -402,7 +411,7 @@ var File_opensubledger_v1alpha1_event_type_proto protoreflect.FileDescriptor
 
 const file_opensubledger_v1alpha1_event_type_proto_rawDesc = "" +
 	"\n" +
-	"'opensubledger/v1alpha1/event_type.proto\x12\x16opensubledger.v1alpha1\x1a\x1bbuf/validate/validate.proto\x1a\"opensubledger/v1alpha1/event.proto\"\xd7\x04\n" +
+	"'opensubledger/v1alpha1/event_type.proto\x12\x16opensubledger.v1alpha1\x1a\x1bbuf/validate/validate.proto\x1a\"opensubledger/v1alpha1/event.proto\"\x9d\x05\n" +
 	"\tEventType\x12>\n" +
 	"\x04type\x18\x01 \x01(\tB*\xbaH'r%2#^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$R\x04type\x12,\n" +
 	"\vdescription\x18\x02 \x01(\tB\n" +
@@ -420,7 +429,10 @@ const file_opensubledger_v1alpha1_event_type_proto_rawDesc = "" +
 	"\xbaH\a\x82\x01\x04\x10\x01 \x00R\bcoverage\x12N\n" +
 	"\vsettlements\x18\b \x01(\x0e2 .opensubledger.v1alpha1.PresenceB\n" +
 	"\xbaH\a\x82\x01\x04\x10\x01 \x00R\vsettlements\x12F\n" +
-	"\x06origin\x18\t \x01(\x0e2 .opensubledger.v1alpha1.RelationB\f\xbaH\t\x82\x01\x06\x18\x00\x18\x02\x18\x03R\x06origin\"\x8e\x01\n" +
+	"\x06origin\x18\t \x01(\x0e2 .opensubledger.v1alpha1.RelationB\f\xbaH\t\x82\x01\x06\x18\x00\x18\x02\x18\x03R\x06origin\x12D\n" +
+	"\x06period\x18\n" +
+	" \x01(\x0e2 .opensubledger.v1alpha1.PresenceB\n" +
+	"\xbaH\a\x82\x01\x04\x10\x01 \x00R\x06period\"\x8e\x01\n" +
 	"\x04Name\x12>\n" +
 	"\x04name\x18\x01 \x01(\tB*\xbaH'r%2#^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$R\x04name\x12\x1a\n" +
 	"\brequired\x18\x02 \x01(\bR\brequired\x12*\n" +
@@ -471,11 +483,12 @@ var file_opensubledger_v1alpha1_event_type_proto_depIdxs = []int32{
 	0, // 4: opensubledger.v1alpha1.EventType.coverage:type_name -> opensubledger.v1alpha1.CoverageKind
 	1, // 5: opensubledger.v1alpha1.EventType.settlements:type_name -> opensubledger.v1alpha1.Presence
 	5, // 6: opensubledger.v1alpha1.EventType.origin:type_name -> opensubledger.v1alpha1.Relation
-	7, // [7:7] is the sub-list for method output_type
-	7, // [7:7] is the sub-list for method input_type
-	7, // [7:7] is the sub-list for extension type_name
-	7, // [7:7] is the sub-list for extension extendee
-	0, // [0:7] is the sub-list for field type_name
+	1, // 7: opensubledger.v1alpha1.EventType.period:type_name -> opensubledger.v1alpha1.Presence
+	8, // [8:8] is the sub-list for method output_type
+	8, // [8:8] is the sub-list for method input_type
+	8, // [8:8] is the sub-list for extension type_name
+	8, // [8:8] is the sub-list for extension extendee
+	0, // [0:8] is the sub-list for field type_name
 }
 
 func init() { file_opensubledger_v1alpha1_event_type_proto_init() }
