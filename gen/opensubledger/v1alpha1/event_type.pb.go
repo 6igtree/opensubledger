@@ -140,8 +140,9 @@ func (Presence) EnumDescriptor() ([]byte, []int) {
 // that its type does not declare, or without one it requires, is rejected on
 // receipt. Policies are checked against it when they are registered.
 //
-// Once registered, a type may only gain optional names and allowed values.
-// Anything else needs a new type, so events in queues stay valid.
+// Once registered, a type may only gain optional names and allowed values, and
+// its descriptions may change. Anything else needs a new type, so events in
+// queues stay valid. A list of allowed values cannot be added or dropped.
 type EventType struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Name of the type, for example "delivery.completed".
@@ -411,7 +412,7 @@ var File_opensubledger_v1alpha1_event_type_proto protoreflect.FileDescriptor
 
 const file_opensubledger_v1alpha1_event_type_proto_rawDesc = "" +
 	"\n" +
-	"'opensubledger/v1alpha1/event_type.proto\x12\x16opensubledger.v1alpha1\x1a\x1bbuf/validate/validate.proto\x1a\"opensubledger/v1alpha1/event.proto\"\x9d\x05\n" +
+	"'opensubledger/v1alpha1/event_type.proto\x12\x16opensubledger.v1alpha1\x1a\x1bbuf/validate/validate.proto\x1a\"opensubledger/v1alpha1/event.proto\"\x90\b\n" +
 	"\tEventType\x12>\n" +
 	"\x04type\x18\x01 \x01(\tB*\xbaH'r%2#^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$R\x04type\x12,\n" +
 	"\vdescription\x18\x02 \x01(\tB\n" +
@@ -432,7 +433,9 @@ const file_opensubledger_v1alpha1_event_type_proto_rawDesc = "" +
 	"\x06origin\x18\t \x01(\x0e2 .opensubledger.v1alpha1.RelationB\f\xbaH\t\x82\x01\x06\x18\x00\x18\x02\x18\x03R\x06origin\x12D\n" +
 	"\x06period\x18\n" +
 	" \x01(\x0e2 .opensubledger.v1alpha1.PresenceB\n" +
-	"\xbaH\a\x82\x01\x04\x10\x01 \x00R\x06period\"\x8e\x01\n" +
+	"\xbaH\a\x82\x01\x04\x10\x01 \x00R\x06period:\xf0\x02\xbaH\xec\x02\x1a\xec\x01\n" +
+	"\x17event_type.unique_names\x12(a name may be declared once in each list\x1a\xa6\x01this.amounts.map(n, n.name).unique() && this.attributes.map(n, n.name).unique() && this.party_roles.map(n, n.name).unique() && this.dimensions.map(n, n.name).unique()\x1a{\n" +
+	"\x1bevent_type.aggregate_period\x124a type with aggregate coverage must require a period\x1a&this.coverage != 3 || this.period == 3\"\x8e\x01\n" +
 	"\x04Name\x12>\n" +
 	"\x04name\x18\x01 \x01(\tB*\xbaH'r%2#^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$R\x04name\x12\x1a\n" +
 	"\brequired\x18\x02 \x01(\bR\brequired\x12*\n" +

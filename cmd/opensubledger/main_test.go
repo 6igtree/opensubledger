@@ -17,6 +17,17 @@ func TestOffline(t *testing.T) {
 	if err := run(context.Background(), []string{"rules", "validate", dir + "policy.yaml"}, &buf); err != nil {
 		t.Fatal(err)
 	}
+	const types = "../../examples/event-types.yaml"
+	for _, args := range [][]string{{"types", "validate", types}, {"rules", "validate", dir + "policy.yaml", types}} {
+		if err := run(context.Background(), args, &buf); err != nil {
+			t.Fatal(args, err)
+		}
+	}
+	for _, args := range [][]string{{"types"}, {"types", "x"}, {"types", "apply"}, {"types", "list", "x"}, {"types", "validate", types, "x"}} {
+		if err := run(context.Background(), args, &buf); err == nil || !strings.HasPrefix(err.Error(), "usage") {
+			t.Fatal("accepted", args, err)
+		}
+	}
 	buf.Reset()
 	if err := run(context.Background(), []string{"preview", dir + "policy.yaml", dir + "marketplace.json"}, &buf); err != nil {
 		t.Fatal(err)

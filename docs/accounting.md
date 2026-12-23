@@ -9,8 +9,9 @@
 ```sh
 docker compose up -d --build
 docker compose run --rm core init
-docker compose run --rm core rules validate examples/accounting/policy.yaml
+docker compose run --rm core rules validate examples/accounting/policy.yaml examples/event-types.yaml
 docker compose run --rm core preview examples/accounting/policy.yaml examples/accounting/marketplace.json
+docker compose run --rm core types apply examples/event-types.yaml
 docker compose run --rm core rules apply examples/accounting/policy.yaml
 docker compose run --rm core submit examples/accounting/delivery.json
 docker compose run --rm core submit examples/accounting/marketplace.json
@@ -22,24 +23,50 @@ docker compose run --rm core replay demo primary dispatch e1
 
 配送は売上20,000円と費用15,000円の2認識、代理回収は借方10,000円と貸方9,000円・1,000円の複合仕訳、コンサルティングは検収売上75,000円の1認識になります。show は記録済みの入力と帳簿ごとの処理状態・判断・認識・仕訳を返します。replay は記録時の方針版で再評価し保存結果と比較します。評価器の版が異なる判断は再現できないと報告します。どちらも書き込みません。
 
-自社の設定を使う場合、例えばホームディレクトリの accounting に policy.yaml と event.json を置き、読み取り専用でマウントします。設定ファイルをイメージに含める必要はありません。
+自社の設定を使う場合、例えばホームディレクトリの accounting に event-types.yaml、policy.yaml、event.json を置き、読み取り専用でマウントします。設定ファイルをイメージに含める必要はありません。
 
 ```sh
 docker compose run --rm -v "$HOME/accounting:/config:ro" core preview /config/policy.yaml /config/event.json
+docker compose run --rm -v "$HOME/accounting:/config:ro" core types apply /config/event-types.yaml
 docker compose run --rm -v "$HOME/accounting:/config:ro" core rules apply /config/policy.yaml
 docker compose run --rm -v "$HOME/accounting:/config:ro" core submit /config/event.json
 ```
 
 Go 1.26 以上の環境では `docker compose run --rm core` の部分を `go run ./cmd/opensubledger` に置き換えられます。validate と preview は Go 単体で動きます。DBを使う処理は、ロールごとの接続先を環境変数で指定します。`init` は OPENSUBLEDGER_ADMIN_URL（ロールを作成でき osl_owner になれる管理者）、`approve`・`reject`・`approve-reinstatement`・`reject-reinstatement`・`withdraw-reinstatement`・`dismiss-conflict` は OPENSUBLEDGER_APPROVER_URL（osl_approver）、その他は OPENSUBLEDGER_DATABASE_URL（osl_app）です。`init` は osl_owner・osl_app・osl_approver がなければログインなしで作成し、スキーマのすべてのオブジェクトを osl_owner の所有にします。ログインの付与は環境ごとに行います。Compose は [scripts/postgres-roles.sql](../scripts/postgres-roles.sql) で開発用のログインを作ります。
 
+## イベントの種類の登録
+
+送信するイベントの種類を、方針より先に登録します。種類には、使える金額・属性・取引先の役割・管理会計軸の名前と必須かどうか、対象範囲、消込、対象期間、訂正・取消の別を書きます。項目の説明は [EventType](../proto/opensubledger/v1alpha1/event_type.proto)、記入例は [examples/event-types.yaml](../examples/event-types.yaml) にあります。種類は全法人で共通です。
+
+```yaml
+- type: delivery.completed
+  description: A delivery was completed.
+  coverage: COVERAGE_KIND_ITEMS
+  settlements: PRESENCE_FORBIDDEN
+  period: PRESENCE_FORBIDDEN
+  amounts:
+    - {name: fare, required: true, description: Price charged to the customer.}
+    - {name: cost, description: Amount owed to the carrier.}
+  attributes:
+    - {name: cost_status, allowedValues: [finalized, pending]}
+  partyRoles:
+    - {name: customer}
+```
+
+- **受信時。** 宣言にない名前、必須項目の不足、許可していない値があるイベントを、理由を付けて拒否します。たとえば `fare` を `fair` と書き間違えると、その場で送信側に返ります。
+- **方針の登録時。** 未登録の種類や宣言にない名前を参照する方針を拒否します。問題はまとめて表示します。`rules validate POLICY.yaml EVENT_TYPES.yaml` を使うと、DB なしで同じ検査ができます。`preview` は種類を検査しません。
+- **登録後の変更。** 任意の名前と、許可する値の追加、説明の修正だけができます。それ以外は新しい種類として登録してください。キューに残っているイベントが無効になるのを防ぐためです。同じ内容の再登録は何も変えません。変更の履歴は改訂として残ります。
+
+登録済みの種類は `types list` で確認できます。
+
 ## 登録済みイベントと内容が異なる再送
 
 例として demo 法人の dispatch が e1 の運賃を20,000円から23,000円に変え、同じIDで再送した場合、その再送を拒否します。登録済みの原本・仕訳は残り、再送分は別表に保存されます。同じ入力に含まれる他のイベントは登録します。
 
-submit は1件ごとに登録を確定し、結果を入力順に返します。`accepted` は登録済みで、帳簿の保留や失敗もここに含みます。`rejected` は、同じ内容を再送しても成功しないものです。理由は `INVALID`（契約違反）、`UNHANDLED`（扱う帳簿がない）、`CONFLICT`（登録済みの内容と異なる）です。拒否が1件でもあれば終了コードは0以外です。通信エラーなどで結果を受け取れなかったときは、同じ入力を再送できます。登録済みのイベントには保存した結果を返します。
+submit は1件ごとに登録を確定し、結果を入力順に返します。`accepted` は登録済みで、帳簿の保留や失敗もここに含みます。`rejected` は、イベントか設定を直すまで、再送しても成功しないものです。理由は `INVALID`（契約違反、または登録した種類に合わない）、`UNKNOWN_TYPE`（種類が未登録）、`UNHANDLED`（扱う帳簿がない）、`CONFLICT`（登録済みの内容と異なる）です。拒否が1件でもあれば終了コードは0以外です。通信エラーなどで結果を受け取れなかったときは、同じ入力を再送できます。登録済みのイベントには保存した結果を返します。
 
 1. `docker compose run --rm core quarantine demo primary 2026-12` で、対象月末までの原本と再送、両者のハッシュ、受信時刻、却下履歴を確認します。原本と再送の発生日時（帳簿のタイムゾーン）と、帳簿が原本に記録した会計日のうち、最も早い日付で判定します。過去月も含め、同じ法人の全帳簿で影響を検査します。
-2. 上流と照合し、**再送が誤りだと確認できた場合のみ**、承認者が下記の DIGEST を該当行の `digest` に置き換えて実行します。原文ハッシュとは別の、正規化した内容から DB が計算した値です。
+2. 上流と照合し、**再送が誤りだと確認できた場合のみ**、承認者が下記の DIGEST を該当行の `digest` に置き換えて実行します。正規化した内容から DB が計算した値です。
 
    ```sh
    docker compose run --rm core dismiss-conflict demo dispatch e1 DIGEST reviewer1 "発行元の確定運賃20,000円を確認"
@@ -49,7 +76,7 @@ submit は1件ごとに登録を確定し、結果を入力順に返します。
 
 隔離した再送と原本の双方に帳簿の会計日基準を適用し、記録済み会計日も含めて最も早い月から未解決案件が締めを止めます。審査中に隔離・却下が発生した場合も、承認した内容から変わるため確定時に STALE となります。既存の確定月は変更しません。別IDによる認識範囲の重複（COVERAGE_CONFLICT）は従来どおり帳簿別の HELD です。
 
-対象は契約を満たす入力と登録済み原本との衝突です。同じ入力の中で同じキーの内容が異なる場合は、先のものを登録し、後のものを隔離します。開発用DBの既存スキーマは init で更新されないため、新規DBで検証してください。
+対象は契約と登録した種類を満たす入力と登録済み原本との衝突です。同じ入力の中で同じキーの内容が異なる場合は、先のものを登録し、後のものを隔離します。開発用DBの既存スキーマは init で更新されないため、新規DBで検証してください。
 
 ## 認識系列と金額の確認
 
@@ -106,6 +133,7 @@ docker compose run --rm core series demo primary billing adjust-1 sales
 [サンプル](../examples/series)では、100,000円の売上を全額取り消し、証憑を確認して80,000円で再認識します。新しいスキーマで初期化した検証用DBを使います。初回仕訳または訂正で未消込項目を扱う系列は対象外です。
 
 ```sh
+docker compose run --rm core types apply examples/event-types.yaml
 docker compose run --rm core rules apply examples/series/policy.yaml
 docker compose run --rm core submit examples/series/original.json
 docker compose run --rm core submit examples/series/cancel.json
@@ -180,6 +208,7 @@ docker compose run --rm core unresolved demo secondary 2026-12
 次の例では、売上より先に銀行入金と決済結果を登録します。初期化済みの検証用DBで、services 法人のサンプルを初めて登録する場合に試せます。
 
 ```sh
+docker compose run --rm core types apply examples/event-types.yaml
 docker compose run --rm core rules apply examples/payment-events/policy.yaml
 docker compose run --rm core submit examples/payment-events/collection.jsonl
 docker compose run --rm core unresolved services primary 2027-01
@@ -199,6 +228,7 @@ docker compose run --rm core trace services primary order:42
 [前受取引の例](../examples/payment-events/prepaid.jsonl)では12月に決済し、1月20日の役務提供時に10,000円を売上に振り替えます。初期化済みの新しい検証用DBで、対象イベントを送る前に予定を登録します。
 
 ```sh
+docker compose run --rm core types apply examples/event-types.yaml
 docker compose run --rm core rules apply examples/payment-events/policy.yaml
 docker compose run --rm core schedule-deferral services primary jan-43 2027-01-20 service service:43 10000
 docker compose run --rm core close-check services primary 2026-12

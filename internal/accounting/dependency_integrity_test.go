@@ -26,7 +26,7 @@ func TestAllocationDependencies(t *testing.T) {
 			e := paymentExample(t, "collection")[1]
 			service := paymentExample(t, "service")[0]
 			if mode == "audit" {
-				e.References = append(e.References, Reference{Relation: "corrects", Type: "event", Source: "audit", ID: "missing"})
+				e.References = append(e.References, Reference{Relation: "relates_to", Type: "event", Source: "audit", ID: "missing"})
 			} else {
 				e.OccurredAt = "2026-12-19T10:00:00+09:00"
 				service.OccurredAt = "2027-01-01T10:00:00+09:00"

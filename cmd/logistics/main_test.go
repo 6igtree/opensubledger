@@ -147,6 +147,11 @@ func testTrace(t *testing.T, ctx context.Context, c *pgx.Conn) {
 	must(accounting.Init(ctx, c))
 	p, err := accounting.Parse(read("policy.yaml"))
 	must(err)
+	data, err := os.ReadFile("../../examples/event-types.yaml")
+	must(err)
+	types, err := accounting.ParseEventTypes(data)
+	must(err)
+	must(accounting.ApplyEventTypes(ctx, c, types...))
 	must(accounting.Apply(ctx, c, p))
 	for _, f := range []string{"service.jsonl", "collection.jsonl"} {
 		raws, err := accounting.SplitEvents(read(f))

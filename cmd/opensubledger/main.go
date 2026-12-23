@@ -12,17 +12,21 @@ import (
 	"strconv"
 	"strings"
 
+	pb "github.com/6igtree/opensubledger/gen/opensubledger/v1alpha1"
 	"github.com/6igtree/opensubledger/internal/accounting"
 	"github.com/6igtree/opensubledger/internal/closing"
 	"github.com/jackc/pgx/v5"
 	"go.temporal.io/sdk/client"
 	temporallog "go.temporal.io/sdk/log"
+	"google.golang.org/protobuf/encoding/protojson"
 )
 
 const usage = `opensubledger init
 opensubledger parties apply DIRECTORY.yaml
 opensubledger party-code ENTITY PARTY ROLE SYSTEM
-opensubledger rules validate POLICY.yaml
+opensubledger rules validate POLICY.yaml [EVENT_TYPES.yaml]
+opensubledger types validate|apply EVENT_TYPES.yaml
+opensubledger types list
 opensubledger rules apply POLICY.yaml [--acknowledge PURPOSE[,PURPOSE...]]
 opensubledger preview POLICY.yaml EVENT.json
 opensubledger submit EVENTS.json|EVENTS.jsonl
@@ -55,7 +59,7 @@ opensubledger approve|reject RUN_ID REVIEWER`
 // arity lists the argument count of each command, including its name.
 var arity = map[string]int{
 	"request-reinstatement": 3, "reinstatement": 3, "approve-reinstatement": 5, "reject-reinstatement": 5, "withdraw-reinstatement": 6, "post-reinstatement": 3,
-	"resolve": 11, "series": 6, "quarantine": 4, "dismiss-conflict": 7, "init": 1, "parties": 3, "party-code": 5, "rules": 3, "preview": 3, "submit": 2, "show": 4, "replay": 5, "retry": 6, "backfill": 8, "backfill-status": 3,
+	"resolve": 11, "series": 6, "quarantine": 4, "dismiss-conflict": 7, "init": 1, "types": 3, "parties": 3, "party-code": 5, "rules": 3, "preview": 3, "submit": 2, "show": 4, "replay": 5, "retry": 6, "backfill": 8, "backfill-status": 3,
 	"schedule-deferral": 8, "deferrals": 3, "dismiss-deferral": 6, "close-check": 4,
 	"trace": 4, "held": 4, "unresolved": 4, "balances": 4, "journal": 4, "party-balances": 4, "close": 4, "review": 2, "approve": 3, "reject": 3,
 }
@@ -68,13 +72,22 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 	op := args[0]
 	n, ok := arity[op]
 	optional := op == "retry" && len(args) == n+1 || op == "rules" && len(args) == n+2 && args[1] == "apply" && args[3] == "--acknowledge"
-	if !ok || len(args) != n && !optional || op == "rules" && args[1] != "validate" && args[1] != "apply" || op == "parties" && args[1] != "apply" {
+	optional = optional || op == "rules" && len(args) == n+1 && args[1] == "validate" || op == "types" && len(args) == 2 && args[1] == "list"
+	if !ok || len(args) != n && !optional || op == "rules" && args[1] != "validate" && args[1] != "apply" || op == "parties" && args[1] != "apply" ||
+		op == "types" && len(args) == n && args[1] != "validate" && args[1] != "apply" {
 		return fmt.Errorf("usage: %s", usage)
 	}
 	out := json.NewEncoder(w)
 	out.SetIndent("", "  ")
 	// Offline commands need neither the database nor Temporal.
 	switch {
+	case op == "types" && args[1] == "validate":
+		types, err := readTypes(args[2])
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(w, "valid: %d event types\n", len(types))
+		return err
 	case op == "preview" || op == "rules":
 		path := args[2]
 		if op == "preview" {
@@ -100,6 +113,15 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 			return out.Encode(d)
 		}
 		if args[1] == "validate" {
+			if len(args) == n+1 {
+				types, err := readTypes(args[3])
+				if err != nil {
+					return err
+				}
+				if err := policy.CheckTypes(types); err != nil {
+					return err
+				}
+			}
 			_, err = fmt.Fprintf(w, "valid: %s/%s v%d (%d rules)\n", policy.Entity, policy.Book, policy.Version, len(policy.Rules))
 			return err
 		}
@@ -145,6 +167,25 @@ func execute(ctx context.Context, db accounting.DB, args []string, w io.Writer) 
 	switch args[0] {
 	case "init":
 		return nil, accounting.Init(ctx, db)
+	case "types":
+		if args[1] == "list" {
+			types, err := accounting.EventTypes(ctx, db)
+			if err != nil {
+				return nil, err
+			}
+			list := make([]json.RawMessage, len(types))
+			for i, t := range types {
+				if list[i], err = protojson.Marshal(t); err != nil {
+					return nil, err
+				}
+			}
+			return list, nil
+		}
+		types, err := readTypes(args[2])
+		if err != nil {
+			return nil, err
+		}
+		return nil, accounting.ApplyEventTypes(ctx, db, types...)
 	case "rules":
 		p, err := readPolicy(args[2])
 		if err != nil {
@@ -302,6 +343,14 @@ func submit(ctx context.Context, db accounting.DB, raws []json.RawMessage) (any,
 		err = fmt.Errorf("%d of %d events rejected", rejected, len(outcomes))
 	}
 	return outcomes, err
+}
+
+func readTypes(path string) ([]*pb.EventType, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return accounting.ParseEventTypes(data)
 }
 
 func readPolicy(path string) (accounting.Policy, error) {

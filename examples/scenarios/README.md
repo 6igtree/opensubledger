@@ -18,6 +18,7 @@
 ```sh
 docker compose up -d --build
 docker compose run --rm core init
+docker compose run --rm core types apply examples/event-types.yaml
 docker compose run --rm core rules apply examples/scenarios/policy.yaml
 docker compose run --rm core submit examples/scenarios/01-delivery.jsonl
 docker compose run --rm core submit examples/scenarios/03-marketplace.jsonl

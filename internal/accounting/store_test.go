@@ -36,6 +36,8 @@ func testDB(t *testing.T) (context.Context, *pgx.Conn, *pgx.Conn) {
 	must(Init(ctx, admin))
 	must(Init(ctx, admin))
 	c, c2 := connectAs(t, ctx, admin, RoleApp), connectAs(t, ctx, admin, RoleApp)
+	must(ApplyEventTypes(ctx, c, exampleTypes(t)...))
+	must(ApplyEventTypes(ctx, c, testTypes(t)...))
 	return ctx, c, c2
 }
 

@@ -7,6 +7,7 @@ After each `close` command, pause and follow the [review and approval steps](../
 ```sh
 docker compose up -d --build
 docker compose run --rm core init
+docker compose run --rm core types apply examples/event-types.yaml
 docker compose run --rm core rules apply examples/open-items/policy.yaml
 docker compose run --rm core submit examples/open-items/delivery.json
 docker compose run --rm core close example operations 2026-12
