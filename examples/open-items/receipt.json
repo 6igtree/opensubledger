@@ -9,5 +9,5 @@
   "amounts": {"amount": {"value": "12000"}},
   "parties": [{"role": "customer", "id": "buyer:1"}],
   "coverage": {"items": ["deposit:1"]},
-  "allocations": [{"item": "order:1", "purpose": "service", "amount": "12000"}]
+  "allocations": [{"item": "order:1", "amount": "12000"}]
 }

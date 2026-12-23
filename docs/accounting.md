@@ -79,7 +79,7 @@ docker compose run --rm core series demo primary billing adjust-1 sales
 `balances` の `open_items[].keys` にある `adjustment/発行元/イベントID` を配賦先に使います。たとえば発行元 product、ID extra の訂正で売掛金が2,000円増え、そのうち500円を回収した場合は次のように指定します。
 
 ```json
-{"allocations":[{"item":"adjustment/product/extra","purpose":"service","amount":"500"}]}
+{"allocations":[{"item":"adjustment/product/extra","amount":"500"}]}
 ```
 
 訂正分の未消込残高は1,500円になり、元の売掛金の残高は変わりません。このキーは消込専用で、Registry の認識対象は増えません。配賦先の訂正が未着なら依存待ちになります。
@@ -187,7 +187,7 @@ docker compose run --rm core trace services primary order:42
 
 最初の取込では2件とも WAITING_DEPENDENCY になります。売上が届くと、Worker が決済、銀行入金の順に処理します。trace で各イベントの `earlier_attempts` と最新の判断を確認できます。処理中は時間を置いて再照会してください。
 
-- 消込先の目的とキーが帳簿にそろうまで ALLOCATION_TARGET_PENDING、訂正・取消の原認識が未確定なら SERIES_ORIGIN_PENDING として待機します。Worker は該当ルールが必要とする全系列と消込先を確認します。系列操作を伴わない監査用の参照は待ちません。待機中に仕訳やキーの占有は発生せず、対象月以降の締めは止まります。入金の会計日が元の債権より早い場合や相手先が異なる場合は FAILED となります。
+- 方針が消し込む目的で、消込先のキーが帳簿にそろうまで ALLOCATION_TARGET_PENDING、訂正・取消の原認識が未確定なら SERIES_ORIGIN_PENDING として待機します。Worker は該当ルールが必要とする全系列と消込先を確認します。系列操作を伴わない監査用の参照は待ちません。待機中に仕訳やキーの占有は発生せず、対象月以降の締めは止まります。入金の会計日が元の債権より早い場合や相手先が異なる場合は FAILED となります。
 - Compose の worker は専用キュー `opensubledger-dependencies` で1つの Workflow を維持します。Activity は1回につき依存待ちと過去イベント取込からそれぞれ最大50件を取得し、法人ロック内で状態を再確認して1件ずつ確定します。処理対象がなければ15秒後に確認します。停止中に届いた分も再起動後にDBから取得します。開発構成では1つの Temporal 名前空間に1つの会計DBを接続してください。
 - 待機試行の登録から24時間を過ぎると DEPENDENCY_TIMEOUT、会計日の適用版が変わると DEPENDENCY_POLICY_CHANGED で HELD になります。担当者が原因を確認して retry してください。両条件が重なった場合も版変更を優先し、retry には有効な方針版の明示が必要です。誤送信の場合は理由付きで却下できます。
 - 締め後の遅延計上は手動で再試行します。承認後も依存先が未着の場合、retry は `late posting dependency pending` と待機理由を返し、CLOSED_PERIOD 保留と承認が残ります。Worker は自動計上しません。依存解決後に、引き続き有効な承認の操作IDと版を指定して retry してください。
@@ -233,6 +233,7 @@ CLIとWorkerは同じ版を使います。正式リリース前はDBの移行を
 - accounts は一意な code、表示名 name、種別 type（asset / liability / equity / revenue / expense）を持ちます。数字だけのコードは引用符で囲みます。
 - recognition は認識目的ごとの重複防止方式です。purpose は会計上の不変の識別子、name は変更できる表示名です。一度使った purpose は後の版から削除できず、`status: retired` で廃止します。廃止した目的は復活できず、ルールの対象にもできません。ある目的がこの版で新たに扱うイベント種別を、同じ namespace の他の目的（過去の版や廃止済みを含む）が扱っていると、同じ対象を二重に認識しうるため登録を止めます。新しい目的だけでなく、既存の目的にルールを足す場合も対象です。内容を確認したうえで `rules apply POLICY.yaml --acknowledge 目的` と指定すると登録でき、確認した重複は版と一緒に記録されます。この警告は設定変更時の安全策で、namespace や識別子が異なる二重計上までは検出しません。`coverage: item` はイベントの `coverage.items`（発行元をまたいで共有する明細キー）を、`coverage: scope` は `dimensions` の全値と `source_period` の月を登録します。登録後に方式・名前空間・次元は変更できません。
 - rules は id、event、purpose、任意の conditions、outcome、postings を持ちます。条件は attributes の文字列の完全一致です。同じ event と purpose に対する条件の重複は登録できません。`outcome: NO_POSTING_REQUIRED` は reason が必須で postings を持てません。
+- 消し込む明細には `item: settle` と `settles` を書きます。`settles` は、どの認識目的の未消込項目を消し込むかの一覧です。イベントは「どの対象への入金か」だけを持ち、認識目的は送りません。たとえば売掛金が配送の売上と請求の売上から生じるなら `settles: [sales, invoiced_sales]` とします。指定した目的に、同じ科目の未消込項目が1件だけ見つかれば消し込みます。同じ対象に2件以上あると、推測せずに FAILED とします。その場合は、目的を分けるか、科目を分けてください。廃止した目的も指定できます。訂正・取消のルールでは、そのルールの purpose だけを指定します。
 - イベントに消込先（`allocations`）があるのに、この帳簿では消し込まない場合は、該当するルールに `allocations: ignore` と書きます。たとえば、毎月の役務提供で前受金を取り崩す帳簿と、請求時に全額を売上にした帳簿を並行するときに、後者で使います。`NO_POSTING_REQUIRED` のルールにも、消込明細のない仕訳を作るルールにも指定できます。消込先の到着も待ちません。指定がなければ、消込先を黙って捨てないように FAILED とします。複数のルールが当てはまり、どれも消し込まない場合は、すべてに指定が必要です。`item: settle` の明細があるルールには指定できません。
 
   ```yaml

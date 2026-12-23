@@ -61,7 +61,7 @@ func TestSchemaRejects(t *testing.T) {
 		`,"references":[{"relation":"corrects","type":"event","id":"x"}]}`,
 		`,"references":[{"relation":"corrects","type":"document","source":"s","id":"x"}]}`,
 		`,"parties":[{"role":"customer","id":"a"},{"role":"customer","id":"b"}]}`,
-		`,"currency":"JPY","allocations":[{"item":"a","purpose":"p","amount":"0"}]}`,
+		`,"currency":"JPY","allocations":[{"item":"a","amount":"0"}]}`,
 		`,"source_period":{"from":"2027-01-01T00:00:00Z","to":"2026-12-01T00:00:00Z"}}`,
 		`,"source_period":{"from":"2026-12-01T00:00:00.0000001Z","to":"2027-01-01T00:00:00Z"}}`, // beyond microseconds
 		`,"currency":"USD","amounts":{"a":{"value":"1"}}}`,

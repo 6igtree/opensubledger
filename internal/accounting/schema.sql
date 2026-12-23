@@ -279,10 +279,10 @@ CREATE TABLE journal_lines (
 CREATE INDEX journal_lines_open_idx ON journal_lines(entity,book,account,party) WHERE item='open';
 CREATE TABLE allocations (
  entry_id bigint NOT NULL, line_no integer NOT NULL, ordinal integer NOT NULL,
- item text NOT NULL, purpose text NOT NULL,
+ item text NOT NULL,
  target_entry_id bigint NOT NULL, target_line_no integer NOT NULL,
  amount bigint NOT NULL CHECK (amount>0),
- PRIMARY KEY (entry_id,line_no,ordinal), UNIQUE (entry_id,line_no,item,purpose),
+ PRIMARY KEY (entry_id,line_no,ordinal), UNIQUE (entry_id,line_no,item),
  FOREIGN KEY (entry_id,line_no) REFERENCES journal_lines,
  FOREIGN KEY (target_entry_id,target_line_no) REFERENCES journal_lines
 );
@@ -731,6 +731,17 @@ CREATE FUNCTION osl_ignores_allocations(ent text,bk text,ver bigint,src text,eid
  AND coalesce(e.payload->'attributes','{}') @> coalesce(rule->'conditions','{}')
 $$;
 
+-- The purposes whose items the event settles in this policy version.
+CREATE FUNCTION osl_settles(ent text,bk text,ver bigint,src text,eid text) RETURNS SETOF text LANGUAGE sql STABLE AS $$
+ SELECT DISTINCT jsonb_array_elements_text(posting->'settles')
+ FROM accounting_events e JOIN accounting_policies p USING(entity)
+ CROSS JOIN jsonb_array_elements(p.definition->'rules') rule
+ CROSS JOIN jsonb_array_elements(rule->'postings') posting
+ WHERE (e.entity,e.source,e.event_id)=(ent,src,eid) AND (p.book,p.version)=(bk,ver)
+ AND rule->>'event'=e.event_type AND posting->>'item'='settle'
+ AND coalesce(e.payload->'attributes','{}') @> coalesce(rule->'conditions','{}')
+$$;
+
 -- Match either a live or a captured event against a specific book version.
 -- Read the original references from the immutable fact, as osl_check_recognition
 -- does, so even a direct writer cannot bypass ordering by omitting index rows.
@@ -788,7 +799,8 @@ CREATE VIEW osl_dependency_queue AS
    WHEN p.processed_at <= statement_timestamp()-interval '24 hours' THEN 'DEPENDENCY_TIMEOUT'
    WHEN (NOT EXISTS (
     SELECT FROM jsonb_array_elements(e.payload->'allocations') a WHERE NOT EXISTS (
-     SELECT FROM osl_allocation_keys c WHERE (c.entity,c.book,c.purpose,c.key)=(p.entity,p.book,a->>'purpose',a->>'item')))
+     SELECT FROM osl_allocation_keys c WHERE (c.entity,c.book,c.key)=(p.entity,p.book,a->>'item')
+     AND c.purpose IN (SELECT osl_settles(p.entity,p.book,p.policy_version,p.source,p.event_id))))
     OR osl_ignores_allocations(p.entity,p.book,p.policy_version,p.source,p.event_id))
    AND NOT EXISTS (
     SELECT FROM event_references r CROSS JOIN jsonb_array_elements_text(p.hold->'series_purposes') AS t(purpose)
@@ -959,8 +971,8 @@ BEGIN
   IF jsonb_array_length(settlements)<>1 OR NOT fact ? 'allocations' OR EXISTS (
    SELECT FROM jsonb_array_elements(fact->'allocations') WITH ORDINALITY f(part,n)
    FULL JOIN jsonb_array_elements(settlements#>'{0,allocations}') WITH ORDINALITY s(part,n) USING(n)
-   WHERE (f.part->>'item',f.part->>'purpose',(f.part->>'amount')::numeric)
-    IS DISTINCT FROM (s.part->>'item',s.part->>'purpose',(s.part->>'amount')::numeric)
+   WHERE (f.part->>'item',(f.part->>'amount')::numeric)
+    IS DISTINCT FROM (s.part->>'item',(s.part->>'amount')::numeric)
   ) THEN RAISE EXCEPTION 'settlement allocations differ from event'; END IF;
   IF EXISTS (
    SELECT FROM accounting_policies p
@@ -1126,7 +1138,7 @@ CREATE FUNCTION osl_recognition_json(rid bigint) RETURNS jsonb LANGUAGE sql STAB
   'amount',osl_amount(r.amount,r.currency),
   'lines',(SELECT jsonb_agg(jsonb_build_object('account',l.account,'side',l.side,'amount',osl_amount(l.amount,r.currency),
      'field',l.field,'party',l.party,'item',l.item,'dimensions',l.dimensions,
-     'allocations',(SELECT jsonb_agg(jsonb_build_object('item',a.item,'purpose',a.purpose,'amount',osl_amount(a.amount,r.currency))
+     'allocations',(SELECT jsonb_agg(jsonb_build_object('item',a.item,'amount',osl_amount(a.amount,r.currency))
        ORDER BY a.ordinal) FROM allocations a WHERE (a.entry_id,a.line_no)=(l.entry_id,l.line_no)))
      ORDER BY l.line_no) FROM journal_entries j JOIN journal_lines l ON l.entry_id=j.id WHERE j.recognition_id=r.id)))
  FROM accounting_recognitions r WHERE r.id=rid
@@ -1228,6 +1240,24 @@ BEGIN
 END $$;
 CREATE TRIGGER check_line BEFORE INSERT ON journal_lines FOR EACH ROW EXECUTE FUNCTION osl_check_line();
 
+-- The open lines that a key can mean for a settlement line: those of its
+-- account, recognized for a purpose that the line's posting settles. The
+-- policy version of the decision answers, so a direct writer cannot choose.
+CREATE FUNCTION osl_settlement_targets(entry bigint,line integer,item_key text)
+RETURNS TABLE(entry_id bigint,line_no integer) LANGUAGE sql STABLE AS $$
+ SELECT o.entry_id,o.line_no FROM journal_lines s
+ JOIN journal_entries j ON j.id=s.entry_id
+ JOIN accounting_recognitions r ON r.id=j.recognition_id
+ JOIN accounting_decisions d ON (d.entity,d.book,d.source,d.event_id)=(r.entity,r.book,r.source,r.event_id)
+ JOIN accounting_policies p ON (p.entity,p.book,p.version)=(d.entity,d.book,d.policy_version)
+ CROSS JOIN jsonb_array_elements(p.definition->'rules') rule
+ CROSS JOIN jsonb_array_elements_text(rule->'postings'->s.line_no->'settles') AS settles(purpose)
+ JOIN osl_allocation_keys c ON (c.entity,c.book,c.purpose,c.key)=(s.entity,s.book,settles.purpose,item_key)
+ JOIN journal_entries t ON t.recognition_id=c.recognition_id
+ JOIN journal_lines o ON o.entry_id=t.id AND o.item='open' AND o.account=s.account
+ WHERE (s.entry_id,s.line_no)=(entry,line) AND rule->>'id'=r.rule_id
+$$;
+
 -- An allocation settles an earlier open line of the same entity, book,
 -- account and party on the opposite side, never beyond its remainder.
 CREATE FUNCTION osl_check_allocation() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1246,14 +1276,15 @@ BEGIN
  IF s.item IS DISTINCT FROM 'settle' OR o.item IS DISTINCT FROM 'open'
     OR (o.entity,o.book,o.account,o.party) IS DISTINCT FROM (s.entity,s.book,s.account,s.party)
     OR o.side=s.side OR o_date>s_date
-    OR NOT EXISTS (SELECT FROM osl_allocation_keys c JOIN journal_entries j ON j.recognition_id=c.recognition_id
-       WHERE (c.entity,c.book,c.purpose,c.key)=(s.entity,s.book,NEW.purpose,NEW.item) AND j.id=o.entry_id) THEN
-  RAISE EXCEPTION 'allocation target %/% does not match the settlement line', NEW.item, NEW.purpose;
+    OR (SELECT count(*) FROM osl_settlement_targets(NEW.entry_id,NEW.line_no,NEW.item))<>1
+    OR NOT EXISTS (SELECT FROM osl_settlement_targets(NEW.entry_id,NEW.line_no,NEW.item) t
+       WHERE (t.entry_id,t.line_no)=(NEW.target_entry_id,NEW.target_line_no)) THEN
+  RAISE EXCEPTION 'allocation target % does not match the settlement line', NEW.item;
  END IF;
  available := o.amount - coalesce((SELECT sum(amount) FROM allocations
   WHERE (target_entry_id,target_line_no)=(NEW.target_entry_id,NEW.target_line_no)),0);
  IF NEW.amount > available THEN
-  RAISE EXCEPTION 'allocation exceeds the remainder of %/%', NEW.item, NEW.purpose;
+  RAISE EXCEPTION 'allocation exceeds the remainder of %', NEW.item;
  END IF;
  RETURN NEW;
 END $$;

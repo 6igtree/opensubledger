@@ -35,12 +35,12 @@ rules:
     purpose: collection
     postings:
       - {account: bank, side: debit, amount: amount}
-      - {account: ar, side: credit, amount: amount, item: settle, party: customer}
+      - {account: ar, side: credit, amount: amount, item: settle, settles: [service], party: customer}
   - id: payout
     event: bank.paid
     purpose: payment
     postings:
-      - {account: ap, side: debit, amount: amount, item: settle, party: supplier}
+      - {account: ap, side: debit, amount: amount, item: settle, settles: [outsourcing], party: supplier}
       - {account: bank, side: credit, amount: amount}
 
   - id: receipt-with-fee
@@ -49,11 +49,11 @@ rules:
     postings:
       - {account: bank, side: debit, amount: received}
       - {account: bank_fee, side: debit, amount: fee}
-      - {account: ar, side: credit, amount: applied, item: settle, party: customer}
+      - {account: ar, side: credit, amount: applied, item: settle, settles: [service], party: customer}
   - id: excess-receipt
     event: bank.received_with_excess
     purpose: collection
     postings:
       - {account: bank, side: debit, amount: received}
-      - {account: ar, side: credit, amount: applied, item: settle, party: customer}
+      - {account: ar, side: credit, amount: applied, item: settle, settles: [service], party: customer}
       - {account: deposit, side: credit, amount: excess, item: open, party: customer}

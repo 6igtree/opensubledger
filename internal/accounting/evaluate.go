@@ -207,16 +207,22 @@ func (p Policy) evaluateAt(e Event, date string, remaining balanceLookup) (Decis
 	return out, nil
 }
 
-// settles reports whether the decision consumes the event's allocations.
-func (d Decision) settles() bool {
+// settles returns the purposes whose open items the decision settles, or
+// nil if it does not consume the event's allocations.
+func (p Policy) settles(d Decision) []string {
 	for _, r := range d.Recognitions {
-		for _, l := range r.Lines {
-			if l.Item == "settle" {
-				return true
+		for _, rule := range p.Rules {
+			if rule.ID != r.Rule {
+				continue
+			}
+			for _, l := range rule.Postings {
+				if l.Item == "settle" {
+					return l.Settles
+				}
 			}
 		}
 	}
-	return false
+	return nil
 }
 
 // cover derives registry keys from the event's declared coverage. Scope keys
@@ -289,7 +295,7 @@ func allocate(cur money.Currency, parts []Allocation) ([]Allocation, money.Amoun
 			sum, err = money.Add(sum, n)
 		}
 		if err != nil {
-			return nil, sum, fmt.Errorf("invalid allocation for %s/%s: %w", a.Item, a.Purpose, err)
+			return nil, sum, fmt.Errorf("invalid allocation for %s: %w", a.Item, err)
 		}
 		normalized[i].Amount = n.String()
 	}

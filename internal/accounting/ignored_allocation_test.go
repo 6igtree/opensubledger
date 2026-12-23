@@ -46,7 +46,7 @@ const (
     event: subscription.month_earned
     purpose: service
     postings:
-      - {account: deferred, side: debit, amount: earned, item: settle, party: customer}
+      - {account: deferred, side: debit, amount: earned, item: settle, settles: [billing], party: customer}
       - {account: revenue, side: credit, amount: earned}
 `
 	skipMonth = `  - id: month
@@ -83,7 +83,7 @@ func annualEvents() (invoice Event, months []Event) {
 		m.ID, m.Type = fmt.Sprintf("month-%d", i+1), "subscription.month_earned"
 		m.OccurredAt = fmt.Sprintf("%d-%02d-20T00:00:00+09:00", year, month)
 		m.Amounts, m.Coverage = amounts("earned", earned), &Coverage{Items: []string{fmt.Sprintf("invoice:1:%d", i+1)}}
-		m.Allocations = []Allocation{{Item: "invoice:1", Purpose: "billing", Amount: earned}}
+		m.Allocations = []Allocation{{Item: "invoice:1", Amount: earned}}
 		months = append(months, m)
 	}
 	return invoice, months
@@ -216,7 +216,7 @@ func TestIgnoredAllocationInWaitingSeries(t *testing.T) {
 	reduce := months[0]
 	reduce.ID, reduce.Type, reduce.OccurredAt, reduce.Coverage = "reduce", "subscription.reduced", "2026-12-25T00:00:00+09:00", nil
 	reduce.Amounts = amounts("reduction", "333")
-	reduce.Allocations = []Allocation{{Item: "elsewhere", Purpose: "billing", Amount: "333"}}
+	reduce.Allocations = []Allocation{{Item: "elsewhere", Amount: "333"}}
 	reduce.References = []Reference{{Relation: "corrects", Type: "event", Source: "billing", ID: months[0].ID}}
 	reduce.Attributes = map[string]string{"reason_code": "short_service"}
 	s, err := post(ctx, c, reduce)

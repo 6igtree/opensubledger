@@ -20,7 +20,7 @@ func TestAdjustmentOpenItem(t *testing.T) {
 	const key = "adjustment/product/extra"
 	capture := paymentExample(t, "collection")[1]
 	capture.Amounts = amounts("gross", "500")
-	capture.Allocations = []Allocation{{key, "service", "500"}}
+	capture.Allocations = []Allocation{{key, "500"}}
 	submit := func(e Event, want string) {
 		t.Helper()
 		s, err := post(ctx, c, e)
@@ -63,7 +63,7 @@ func TestAdjustmentOpenItem(t *testing.T) {
 		e.ID = []string{"a", "b"}[i]
 		e.Coverage = &Coverage{Items: []string{"capture:" + e.ID}}
 		e.Amounts = amounts("gross", "1000")
-		e.Allocations = []Allocation{{key, "service", "1000"}}
+		e.Allocations = []Allocation{{key, "1000"}}
 		go func() {
 			s, err := post(ctx, db, e)
 			if err != nil || len(s.Books) != 1 {
@@ -115,7 +115,7 @@ func TestAdjustmentRefund(t *testing.T) {
 		Rule{ID: "discount", Event: "fee.adjust", Purpose: "service", Series: &SeriesOperation{"adjust", "service", "fee", "decrease"},
 			Postings: []Posting{{Account: "revenue", Side: "debit", Amount: "fee"}, {Account: "refund", Side: "credit", Amount: "fee", Party: "customer", Item: "open"}}},
 		Rule{ID: "refund", Event: "refund.paid", Purpose: "refund_payment",
-			Postings: []Posting{{Account: "refund", Side: "debit", Amount: "fee", Party: "customer", Item: "settle"}, {Account: "bank", Side: "credit", Amount: "fee"}}})
+			Postings: []Posting{{Account: "refund", Side: "debit", Amount: "fee", Party: "customer", Item: "settle", Settles: []string{"service"}}, {Account: "bank", Side: "credit", Amount: "fee"}}})
 	requireSuccess(t, Apply(ctx, c, p))
 	origin := paymentExample(t, "service")[0]
 	capture := paymentExample(t, "collection")[1]
@@ -126,7 +126,7 @@ func TestAdjustmentRefund(t *testing.T) {
 	refund.OccurredAt = "2027-02-01T00:00:00+09:00"
 	refund.References = nil
 	refund.Coverage = &Coverage{Items: []string{"refund:1"}}
-	refund.Allocations = []Allocation{{"adjustment/product/discount", "service", "2000"}}
+	refund.Allocations = []Allocation{{"adjustment/product/discount", "2000"}}
 	subs, err := postAll(ctx, c, origin, capture, refund, discount)
 	requireSuccess(t, err)
 	for _, s := range subs {

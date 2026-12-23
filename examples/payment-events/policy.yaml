@@ -39,14 +39,14 @@ rules:
     conditions: {terms: postpaid}
     postings:
       - {account: psp, side: debit, amount: gross, item: open, party: processor}
-      - {account: ar, side: credit, amount: gross, item: settle, party: customer}
+      - {account: ar, side: credit, amount: gross, item: settle, settles: [service], party: customer}
   - id: deposit
     event: bank.deposit_confirmed
     purpose: settlement
     postings:
       - {account: bank, side: debit, amount: net}
       - {account: fee, side: debit, amount: fee}
-      - {account: psp, side: credit, amount: gross, item: settle, party: processor}
+      - {account: psp, side: credit, amount: gross, item: settle, settles: [capture], party: processor}
   - id: advance-received
     event: payment.captured
     purpose: capture
@@ -59,5 +59,5 @@ rules:
     purpose: service
     conditions: {terms: prepaid}
     postings:
-      - {account: advance, side: debit, amount: price, item: settle, party: customer}
+      - {account: advance, side: debit, amount: price, item: settle, settles: [capture], party: customer}
       - {account: revenue, side: credit, amount: price}

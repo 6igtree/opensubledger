@@ -59,19 +59,18 @@
       ]
     },
     "allocations": {
-      "description": "Settlement by purpose and initial item key or adjustment/<source>/<id>.",
+      "description": "Settlement by initial item key or adjustment/<source>/<id>. Each book's policy decides the purposes.",
       "type": "array",
       "minItems": 1,
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["item", "purpose", "amount"],
+        "required": ["item", "amount"],
         "properties": {
           "item": { "oneOf": [
             { "$ref": "#/$defs/token" },
             { "type": "string", "pattern": "^adjustment/[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}/[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$" }
           ] },
-          "purpose": { "$ref": "#/$defs/token" },
           "amount": { "$ref": "#/$defs/decimal" }
         }
       }

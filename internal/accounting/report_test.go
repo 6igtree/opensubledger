@@ -30,7 +30,7 @@ func TestAllocationAmounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, a := range [][]Allocation{nil, {{"a", "b", "0"}}, {{"a", "b", "11999"}}, {{"a", "b", "12001"}}, {{"a", "b", "10000"}, {"a", "b", "2000"}}, {{"a", "b", "12000.5"}}} {
+	for _, a := range [][]Allocation{nil, {{"a", "0"}}, {{"a", "11999"}}, {{"a", "12001"}}, {{"a", "10000"}, {"a", "2000"}}, {{"a", "12000.5"}}} {
 		e.Allocations = a
 		if _, err := p.Evaluate(e); err == nil {
 			t.Fatal(a)
@@ -81,10 +81,8 @@ func TestMonthEnd(t *testing.T) {
 	mustPost(payment)
 	for n, change := range []func(*Event){
 		func(e *Event) { e.Parties[0].ID = "other" },
-		func(e *Event) { e.Allocations[0].Purpose = "outsourcing" },
-
 		func(e *Event) {
-			e.Allocations = []Allocation{{"order:1", "service", "11000"}, {"missing", "service", "1000"}}
+			e.Allocations = []Allocation{{"order:1", "11000"}, {"missing", "1000"}}
 		},
 	} {
 		bad := read("receipt")
@@ -93,7 +91,7 @@ func TestMonthEnd(t *testing.T) {
 		bad.Coverage = &Coverage{Items: []string{"deposit:" + bad.ID}}
 		s, err := post(ctx, c, bad)
 		want := StatusFailed
-		if n == 2 {
+		if n == 1 {
 			want = StatusWaiting
 		}
 		if b := only(t, s); err != nil || b.Status != want || b.Decision != nil {
@@ -133,7 +131,7 @@ func TestMonthEnd(t *testing.T) {
 	must(JournalCSV(ctx, c, p.Entity, p.Book, "2027-01", &before))
 	failed, err := Held(ctx, c, p.Entity, p.Book, "2027-01")
 	must(err)
-	if len(failed) != 4 {
+	if len(failed) != 3 {
 		t.Fatal(failed)
 	}
 	for _, s := range failed {
@@ -163,7 +161,7 @@ func TestMonthEnd(t *testing.T) {
 	final.Coverage = &Coverage{Items: []string{"deposit:final"}}
 	final.ID = "final"
 	final.OccurredAt = "2027-02-02T10:00:00+09:00"
-	final.Allocations = []Allocation{{"order:1", "service", "8000"}, {"order:2", "service", "4000"}}
+	final.Allocations = []Allocation{{"order:1", "8000"}, {"order:2", "4000"}}
 	mustPost(final)
 	mustPost(final)
 	if _, err := Replay(ctx, c, final.Entity, p.Book, final.Source, final.ID); err != nil {

@@ -36,6 +36,6 @@ The public contract is a [JSON Schema](../../spec/accounting-event.v1.schema.jso
 | Amounts | Named amounts in one currency per event. Values are decimal strings and may be marked as including, excluding or outside tax. Omitted means unknown. Do not send a made-up zero for a notice without an amount. |
 | Tax | Optional `taxes` with references, taxable amount, rate, code, who calculated it, status and evidence. The core checks references and format and never calculates tax. |
 | Parties and attributes | `parties` with roles, `dimensions` for management accounting and business-specific `attributes`. The transaction ID is optional correlation data. |
-| Relations and evidence | `references` hold a relation (`supports`, `corrects`, `reverses`, `relates_to`), the target type and ID, and an optional hash. `allocations` hold the item key, purpose and amount to settle. |
+| Relations and evidence | `references` hold a relation (`supports`, `corrects`, `reverses`, `relates_to`), the target type and ID, and an optional hash. `allocations` hold the item key and amount to settle. |
 
 The receiver adds the time received and the hash of the original. The input never contains the choice of book, accounting date, recognition method, accounts, journals or ERP posting results.

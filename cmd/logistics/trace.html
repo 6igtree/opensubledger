@@ -41,7 +41,7 @@ aside{margin-top:10px;border-left:3px solid #7092a3;padding-left:12px}summary{cu
 {{range .Recognitions}}{{$rule:=.Rule}}{{range .Lines}}<tr><td>{{$rule}}</td><td>{{.Account}}</td><td>{{if .Party}}{{index $.Names .Party}} <small>{{.Party}}</small>{{else}}—{{end}}</td><td>{{.Field}}</td><td>{{if eq .Side "debit"}}{{yen .Amount}}{{else}}—{{end}}</td><td>{{if eq .Side "credit"}}{{yen .Amount}}{{else}}—{{end}}</td></tr>{{end}}{{end}}
 </tbody></table></div>
 {{end}}{{end}}
-{{if .Event.Allocations}}<details><summary>消込先を確認</summary>{{range .Event.Allocations}}<small>{{.Item}} · {{.Purpose}}　{{yen .Amount}}</small>{{end}}</details>{{end}}
+{{if .Event.Allocations}}<details><summary>消込先を確認</summary>{{range .Event.Allocations}}<small>{{.Item}}　{{yen .Amount}}</small>{{end}}</details>{{end}}
 </article>
 {{else}}<p>該当する履歴がありません。取引IDと取込状況を確認してください。</p>{{end}}
 {{end}}

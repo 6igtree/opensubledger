@@ -25,14 +25,14 @@ docker compose run --rm -T core journal example operations 2027-01 > january.csv
 
 ## How matching works
 
-A policy line with `item: open` opens a balance. The `party` field names a role in the event's `parties`, such as `customer`. A line with `item: settle` consumes the event's explicit allocations. Each allocation identifies the coverage key (`item`) and purpose of the original recognition. The original and settling lines must use the same entity, book, account and party, opposite sides and a valid date order.
+A policy line with `item: open` opens a balance. The `party` field names a role in the event's `parties`, such as `customer`. A line with `item: settle` consumes the event's explicit allocations. Each allocation identifies the coverage key (`item`) of the original recognition. The line's `settles` lists the purposes it may close, so the sender does not need to know them. The original and settling lines must use the same entity, book, account and party, opposite sides and a valid date order.
 
 Only one settlement line per event is supported. One payment can cover multiple items. Give each payment its own coverage key and list each target once. Allocations must be positive and sum to the settlement line. For example, to distribute JPY 12,000 across two existing items:
 
 ```json
 [
-  {"item":"order:1","purpose":"service","amount":"8000"},
-  {"item":"order:2","purpose":"service","amount":"4000"}
+  {"item":"order:1","amount":"8000"},
+  {"item":"order:2","amount":"4000"}
 ]
 ```
 

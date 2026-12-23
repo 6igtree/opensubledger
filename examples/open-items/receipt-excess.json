@@ -9,5 +9,5 @@
   "amounts": {"received": {"value": "8500"}, "applied": {"value": "8000"}, "excess": {"value": "500"}},
   "parties": [{"role": "customer", "id": "buyer:1"}],
   "coverage": {"items": ["deposit:2"]},
-  "allocations": [{"item": "order:1", "purpose": "service", "amount": "8000"}]
+  "allocations": [{"item": "order:1", "amount": "8000"}]
 }
