@@ -11,8 +11,9 @@ option go_package = "github.com/6igtree/opensubledger/gen/opensubledger/v1alpha1
 // that its type does not declare, or without one it requires, is rejected on
 // receipt. Policies are checked against it when they are registered.
 //
-// Once registered, a type may only gain optional names and allowed values.
-// Anything else needs a new type, so events in queues stay valid.
+// Once registered, a type may only gain optional names and allowed values, and
+// its descriptions may change. Anything else needs a new type, so events in
+// queues stay valid. A list of allowed values cannot be added or dropped.
 message EventType {
   // Name of the type, for example "delivery.completed".
   string type = 1 [(buf.validate.field).string.pattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$"];
@@ -54,6 +55,17 @@ message EventType {
     defined_only: true
     not_in: [0]
   }];
+
+  option (buf.validate.message).cel = {
+    id: "event_type.unique_names"
+    message: "a name may be declared once in each list"
+    expression: "this.amounts.map(n, n.name).unique() && this.attributes.map(n, n.name).unique() && this.party_roles.map(n, n.name).unique() && this.dimensions.map(n, n.name).unique()"
+  };
+  option (buf.validate.message).cel = {
+    id: "event_type.aggregate_period"
+    message: "a type with aggregate coverage must require a period"
+    expression: "this.coverage != 3 || this.period == 3"
+  };
 }
 
 // Name declares an amount, party role or dimension.

@@ -1,0 +1,195 @@
+# The event types of all samples. Register them before the policies:
+#   opensubledger types apply examples/event-types.yaml
+# The fields are those of EventType in proto/opensubledger/v1alpha1/event_type.proto.
+- type: delivery.completed
+  description: A delivery was completed. Its fare and cost can be recognized.
+  coverage: COVERAGE_KIND_ITEMS
+  settlements: PRESENCE_FORBIDDEN
+  period: PRESENCE_FORBIDDEN
+  amounts:
+    - {name: fare, required: true, description: Price charged to the customer.}
+    - {name: cost, description: "Amount owed to the carrier, if known."}
+    - {name: payroll_input, description: Input to payroll. Not a cost of the delivery.}
+  attributes:
+    - {name: fare_status, description: Whether the fare can still change., allowedValues: [finalized, pending]}
+    - {name: cost_status, description: Whether the cost can still change., allowedValues: [finalized, pending]}
+    - {name: pattern, description: "How the delivery was staffed, in the pattern demo."}
+    - {name: customer_name, description: Name to show in the pattern demo.}
+    - {name: driver, description: Driver to show in the pattern demo.}
+    - {name: route, description: Route to show in the pattern demo.}
+  partyRoles:
+    - {name: customer, description: Who pays the fare.}
+    - {name: supplier, description: The carrier to pay.}
+- type: transaction.recognized
+  description: A marketplace sold goods for a merchant.
+  coverage: COVERAGE_KIND_ITEMS
+  settlements: PRESENCE_FORBIDDEN
+  period: PRESENCE_FORBIDDEN
+  amounts:
+    - {name: gross, required: true, description: Amount the buyer paid.}
+    - {name: merchant_net, required: true, description: Amount owed to the merchant.}
+    - {name: commission, required: true, description: Fee the marketplace keeps.}
+  attributes:
+    - {name: model, required: true, description: Whether the marketplace acts as agent or principal., allowedValues: [agency, principal]}
+    - {name: channel, description: "Sales channel, in the pattern demo."}
+    - {name: merchant, description: Merchant name to show in the pattern demo.}
+    - {name: product, description: Product name to show in the pattern demo.}
+  partyRoles:
+    - {name: processor, description: Payment provider that collects from the buyer.}
+    - {name: seller, description: The merchant.}
+- type: marketplace.order_settled
+  description: "A marketplace order was settled between buyer, merchant and marketplace."
+  coverage: COVERAGE_KIND_ITEMS
+  settlements: PRESENCE_FORBIDDEN
+  period: PRESENCE_FORBIDDEN
+  amounts:
+    - {name: gross, required: true, description: Amount the buyer paid.}
+    - {name: merchant_net, required: true, description: Amount owed to the merchant.}
+    - {name: commission, required: true, description: Fee the marketplace keeps.}
+  partyRoles:
+    - {name: customer, description: The buyer.}
+    - {name: processor, required: true, description: Payment provider that collects from the buyer.}
+    - {name: seller, required: true, description: The merchant.}
+- type: consulting.accepted
+  description: The client accepted consulting work.
+  coverage: COVERAGE_KIND_ITEMS
+  settlements: PRESENCE_FORBIDDEN
+  period: PRESENCE_OPTIONAL
+  amounts:
+    - {name: fee, required: true, description: Fee for the accepted work.}
+- type: fee.reverse
+  description: Consulting work was cancelled in full.
+  coverage: COVERAGE_KIND_NONE
+  settlements: PRESENCE_FORBIDDEN
+  period: PRESENCE_FORBIDDEN
+  origin: RELATION_REVERSES
+  amounts:
+    - {name: fee, description: What is left of the fee. Leave out to reverse the remainder.}
+- type: fee.reinstate
+  description: A fee reversed in full is recognized again after review.
+  coverage: COVERAGE_KIND_NONE
+  settlements: PRESENCE_FORBIDDEN
+  period: PRESENCE_FORBIDDEN
+  origin: RELATION_CORRECTS
+  amounts:
+    - {name: fee, required: true, description: Fee to recognize again.}
+  attributes:
+    - {name: reason_code, required: true, description: Why the fee is recognized again.}
+- type: service.completed
+  description: A service was provided to a customer.
+  coverage: COVERAGE_KIND_ITEMS
+  settlements: PRESENCE_OPTIONAL
+  period: PRESENCE_FORBIDDEN
+  amounts:
+    - {name: price, required: true, description: Price of the service.}
+  attributes:
+    - {name: terms, required: true, description: Whether the customer pays before or after., allowedValues: [prepaid, postpaid]}
+  partyRoles:
+    - {name: customer, required: true, description: Who received the service.}
+- type: payment.captured
+  description: A payment provider captured a payment.
+  coverage: COVERAGE_KIND_ITEMS
+  settlements: PRESENCE_OPTIONAL
+  period: PRESENCE_FORBIDDEN
+  amounts:
+    - {name: gross, required: true, description: Captured amount.}
+  attributes:
+    - {name: terms, required: true, description: Whether the customer pays before or after the service., allowedValues: [prepaid, postpaid]}
+  partyRoles:
+    - {name: customer, required: true, description: Who paid.}
+    - {name: processor, required: true, description: Payment provider that holds the money.}
+- type: payment.failed
+  description: A payment attempt failed.
+  coverage: COVERAGE_KIND_NONE
+  settlements: PRESENCE_FORBIDDEN
+  period: PRESENCE_FORBIDDEN
+  attributes:
+    - {name: failure_code, description: The provider's reason.}
+- type: payment.retry_exhausted
+  description: No further payment attempts will be made.
+  coverage: COVERAGE_KIND_NONE
+  settlements: PRESENCE_FORBIDDEN
+  period: PRESENCE_FORBIDDEN
+- type: bank.deposit_confirmed
+  description: A payment provider paid out captured payments to the bank.
+  coverage: COVERAGE_KIND_ITEMS
+  settlements: PRESENCE_REQUIRED
+  period: PRESENCE_FORBIDDEN
+  amounts:
+    - {name: gross, required: true, description: Captured amount.}
+    - {name: fee, required: true, description: Fee the provider kept.}
+    - {name: net, required: true, description: Amount received.}
+  partyRoles:
+    - {name: processor, required: true, description: Payment provider that paid out.}
+- type: bank.received
+  description: A customer paid by bank transfer.
+  coverage: COVERAGE_KIND_ITEMS
+  settlements: PRESENCE_REQUIRED
+  period: PRESENCE_FORBIDDEN
+  amounts:
+    - {name: amount, required: true, description: Amount received.}
+  partyRoles:
+    - {name: customer, required: true, description: Who paid.}
+- type: bank.received_with_fee
+  description: "A customer paid, less a transfer fee that we bear."
+  coverage: COVERAGE_KIND_ITEMS
+  settlements: PRESENCE_REQUIRED
+  period: PRESENCE_FORBIDDEN
+  amounts:
+    - {name: received, required: true, description: Amount received.}
+    - {name: fee, required: true, description: Transfer fee.}
+    - {name: applied, required: true, description: "Amount settled, the sum of both."}
+  partyRoles:
+    - {name: customer, required: true, description: Who paid.}
+- type: bank.received_with_excess
+  description: A customer paid more than was due.
+  coverage: COVERAGE_KIND_ITEMS
+  settlements: PRESENCE_REQUIRED
+  period: PRESENCE_FORBIDDEN
+  amounts:
+    - {name: received, required: true, description: Amount received.}
+    - {name: applied, required: true, description: Amount settled.}
+    - {name: excess, required: true, description: Amount held for the customer.}
+  partyRoles:
+    - {name: customer, required: true, description: Who paid.}
+- type: bank.paid
+  description: We paid a supplier by bank transfer.
+  coverage: COVERAGE_KIND_ITEMS
+  settlements: PRESENCE_REQUIRED
+  period: PRESENCE_FORBIDDEN
+  amounts:
+    - {name: amount, required: true, description: Amount paid.}
+  partyRoles:
+    - {name: supplier, required: true, description: Who was paid.}
+- type: campaign.rebate_confirmed
+  description: The rebates of a campaign were confirmed for a period.
+  coverage: COVERAGE_KIND_AGGREGATE
+  settlements: PRESENCE_FORBIDDEN
+  period: PRESENCE_REQUIRED
+  amounts:
+    - {name: total, required: true, description: Sum of the rebates.}
+  partyRoles:
+    - {name: beneficiary, required: true, description: Who receives the rebates.}
+- type: sales.amount_reduced
+  description: The price of a completed sale was reduced.
+  coverage: COVERAGE_KIND_NONE
+  settlements: PRESENCE_OPTIONAL
+  period: PRESENCE_FORBIDDEN
+  origin: RELATION_CORRECTS
+  amounts:
+    - {name: reduction, required: true, description: Amount of the reduction.}
+  attributes:
+    - {name: reason_code, description: Why the price was reduced.}
+  partyRoles:
+    - {name: customer, required: true, description: Whose debt is reduced.}
+- type: sales.invoiced
+  description: A sale was invoiced with tax calculated elsewhere.
+  coverage: COVERAGE_KIND_ITEMS
+  settlements: PRESENCE_FORBIDDEN
+  period: PRESENCE_FORBIDDEN
+  amounts:
+    - {name: gross, required: true, description: Amount including tax.}
+    - {name: net, required: true, description: Amount without tax.}
+    - {name: consumption_tax, required: true, description: Tax.}
+  partyRoles:
+    - {name: customer, required: true, description: Who was invoiced.}

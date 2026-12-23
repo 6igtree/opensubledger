@@ -6,15 +6,18 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
+	pb "github.com/6igtree/opensubledger/gen/opensubledger/v1alpha1"
 	"github.com/6igtree/opensubledger/internal/contract"
 )
 
-// Every sample in the repository meets the event contract, and every sample
+// Every sample event meets the contract and its registered type, and every sample
 // policy parses. The logistics prototype keeps its own input format.
 func TestExamplesMeetContract(t *testing.T) {
+	types := exampleTypes(t)
 	var files []string
 	for _, pattern := range []string{"accounting/*.json", "open-items/*.json", "payment-events/*.jsonl", "scenarios/*.jsonl", "*/patterns/events.jsonl"} {
 		m, err := filepath.Glob("../../examples/" + pattern)
@@ -28,8 +31,21 @@ func TestExamplesMeetContract(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := DecodeEvents(data); err != nil {
+		events, err := DecodeEvents(data)
+		if err != nil {
 			t.Errorf("%s: %v", f, err)
+		}
+		for _, e := range events {
+			i := slices.IndexFunc(types, func(x *pb.EventType) bool { return x.GetType() == e.Type })
+			if i < 0 {
+				t.Errorf("%s: %s is not in event-types.yaml", f, e.Type)
+				continue
+			}
+			m, err := e.Proto()
+			requireSuccess(t, err)
+			for _, v := range contract.CheckAgainst(types[i], m) {
+				t.Errorf("%s: %s: %+v", f, e.ID, v)
+			}
 		}
 	}
 	policies, _ := filepath.Glob("../../examples/*/policy.yaml")
@@ -39,7 +55,11 @@ func TestExamplesMeetContract(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := Parse(data); err != nil {
+		p, err := Parse(data)
+		if err == nil {
+			err = p.CheckTypes(types)
+		}
+		if err != nil {
 			t.Errorf("%s: %v", f, err)
 		}
 	}

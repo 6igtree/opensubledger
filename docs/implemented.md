@@ -9,6 +9,7 @@
 ## Phase 1 — Accounting Core
 
 - 会計イベントの契約を Protobuf の [AccountingEvent](../proto/opensubledger/v1alpha1/event.proto) で公開し、実行時も同じ規則で検証する。正規化した内容とハッシュを保存し、1件ごとに登録を確定する。帳簿・会計日・科目を入力から外し、10進文字列の金額、税内訳、取引先の役割、対象範囲、消込先、関係・証憑参照を表現する。[8つのユースケース](../examples/scenarios/README.md)を同じ契約と同じ評価器で検証する。
+- イベントの種類の登録。使える名前と必須項目を種類ごとに宣言し、受信時と方針の登録時に照合する。登録後は広げる変更だけを認める。
 - Money 型。通貨ごとの精度、精度超過・桁あふれ・通貨混在の拒否。実行はJPYのみ。
 - 帳簿別の Accounting Decision と処理状態（COMPLETED・HELD）を分離し、方針版・評価器版・判断理由・期待仕訳を保存する。
 - Accounting Recognition と Registry。目的ごとに item（明細キー）または scope（次元と月）の一方式を定め、方式の変更を拒否する。重複・部分重複は全体を保留し、未認識のキーを消費しない。

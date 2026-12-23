@@ -197,12 +197,21 @@ func checkPurposes(prior []Policy, p Policy) ([]Overlap, error) {
 	return overlaps, nil
 }
 
-// Apply registers a policy version. A version in which purposes gain
+// Apply registers a policy version. Its rules must fit the registered event
+// types. A version in which purposes gain
 // overlaps is refused with an OverlapError unless acknowledge names exactly
 // those purposes; the acknowledged overlaps are stored with the version.
 func Apply(ctx context.Context, db DB, p Policy, acknowledge ...string) error {
 	if err := p.Validate(); err != nil {
 		return err
+	}
+	// Types only widen, so what the policy needs cannot disappear later.
+	types, err := EventTypes(ctx, db)
+	if err != nil {
+		return err
+	}
+	if err := p.CheckTypes(types); err != nil {
+		return fmt.Errorf("the policy does not fit the registered event types:\n%w", err)
 	}
 	return writeTx(ctx, db, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "INSERT INTO accounting_entities VALUES($1) ON CONFLICT DO NOTHING", p.Entity); err != nil {

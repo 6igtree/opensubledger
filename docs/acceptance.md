@@ -27,6 +27,7 @@
 - [認識目的の試験](../internal/accounting/purpose_test.go)は、使用済みの目的の削除・方式変更・廃止後の復活・廃止した目的へのルールを拒否し、表示名の変更を許すこと、目的の改名にあたる新しい目的や、ルールのなかった目的へのルールの追加は、重複を名指しで確認するまで登録できず確認内容が記録されること、DB が廃止済みの目的での認識を拒否することを確認する。
 - [帳簿ごとの処理の試験](../internal/accounting/processing_test.go)は、同じイベントで一方の帳簿が FAILED、他方が COMPLETED になり、方針の修正と再試行（版の明示、操作IDの冪等性）で失敗した帳簿だけが確定すること、確定済みの判断の再試行・操作IDの使い回し・直接SQLでの試行の追記を拒否すること、コミット時の検査に違反した帳簿だけが失敗することを確認する。
 - [イベントの試験](../internal/accounting/event_test.go)は全サンプルの適合、帳簿の混入や金額の精度超過などの拒否、契約とコアの間で項目が落ちないことを確認する。形式の規則は[契約の試験](../internal/contract/contract_test.go)で確認する。
+- [イベントの種類の試験](../internal/accounting/event_types_test.go)は、同時の変更、互換性のない変更の一括拒否、改訂の追記、種類に合わない方針の拒否を確認する。照合の規則は[契約側の試験](../internal/contract/event_type_test.go)で確認する。
 
 ## [受信キーの衝突](../internal/accounting/quarantine_test.go)
 

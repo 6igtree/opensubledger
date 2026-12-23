@@ -13,7 +13,8 @@ import (
 )
 
 // Rejection says why an event was not registered. Sending the same event
-// again cannot succeed, unlike after any other error of Submit.
+// again cannot succeed until someone changes the event or the configuration,
+// unlike after any other error of Submit.
 type Rejection struct {
 	Reason     string               `json:"reason"`
 	Message    string               `json:"message"`
@@ -22,9 +23,10 @@ type Rejection struct {
 
 // Reasons are the names of RejectionReason in the contract.
 const (
-	RejectedInvalid   = "INVALID"
-	RejectedUnhandled = "UNHANDLED"
-	RejectedConflict  = "CONFLICT"
+	RejectedInvalid     = "INVALID"
+	RejectedUnknownType = "UNKNOWN_TYPE"
+	RejectedUnhandled   = "UNHANDLED"
+	RejectedConflict    = "CONFLICT"
 )
 
 func (r *Rejection) Error() string {
@@ -48,6 +50,7 @@ func (r *Rejection) Is(target error) bool {
 
 var (
 	ErrInvalidEvent     error = &Rejection{Reason: RejectedInvalid}
+	ErrUnknownType      error = &Rejection{Reason: RejectedUnknownType}
 	ErrUnhandledEvent   error = &Rejection{Reason: RejectedUnhandled}
 	ErrConflictingEvent error = &Rejection{Reason: RejectedConflict}
 )
@@ -154,6 +157,10 @@ func register(ctx context.Context, tx pgx.Tx, e Event) (s Submission, conflict b
 	}
 	if !known {
 		return s, false, &Rejection{Reason: RejectedUnhandled, Message: fmt.Sprintf("unknown entity %q: apply a policy first", e.Entity)}
+	}
+	// Types only widen, so what was registered under one still fits it.
+	if err := checkType(ctx, tx, e); err != nil {
+		return s, false, err
 	}
 	if _, err := tx.Exec(ctx, "SELECT osl_lock_entity($1)", e.Entity); err != nil {
 		return s, false, err

@@ -36,6 +36,21 @@ CREATE FUNCTION osl_amount(minor numeric, cur text) RETURNS text LANGUAGE sql ST
  SELECT round(minor / 10::numeric ^ exponent, exponent)::text FROM currencies WHERE code=cur
 $$;
 
+-- What events of each type contain, shared by all entities. A change adds a
+-- revision; that it only widens the type is checked in Go.
+CREATE TABLE event_types (
+ type text NOT NULL, revision integer NOT NULL CHECK (revision>0), definition jsonb NOT NULL,
+ applied_at timestamptz NOT NULL DEFAULT now(), applied_by text NOT NULL DEFAULT session_user,
+ PRIMARY KEY (type,revision), CHECK (definition->>'type'=type)
+);
+CREATE FUNCTION osl_check_event_type() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF NEW.revision IS DISTINCT FROM (SELECT coalesce(max(revision),0)+1 FROM event_types WHERE type=NEW.type) THEN
+  RAISE EXCEPTION 'event type revisions must be appended in order' USING ERRCODE='unique_violation';
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER check_event_type BEFORE INSERT ON event_types FOR EACH ROW EXECUTE FUNCTION osl_check_event_type();
 CREATE TABLE accounting_entities (entity text PRIMARY KEY);
 CREATE TABLE accounting_books (
  entity text NOT NULL REFERENCES accounting_entities, book text NOT NULL,
@@ -513,7 +528,7 @@ END $$;
 DO $$
 DECLARE t text;
 BEGIN
- FOREACH t IN ARRAY ARRAY['deferrals','deferral_dismissals','backfill_requests','backfill_targets','event_resolutions','reinstatement_requests','reinstatement_reviews','reinstatement_withdrawals','currencies','accounting_entities','accounting_books','accounting_policies',
+ FOREACH t IN ARRAY ARRAY['deferrals','deferral_dismissals','backfill_requests','backfill_targets','event_resolutions','reinstatement_requests','reinstatement_reviews','reinstatement_withdrawals','currencies','event_types','accounting_entities','accounting_books','accounting_policies',
   'event_quarantine','quarantine_dismissals','accounting_events','event_references','event_processing','accounting_closes','accounting_decisions',
   'accounting_recognitions','recognition_coverage','journal_entries','journal_lines','allocations',
   'accounting_snapshots','close_reviews','close_approvals','close_results','counterparties','counterparty_roles','counterparty_refs'] LOOP
@@ -1573,7 +1588,7 @@ BEGIN
  EXECUTE 'REVOKE EXECUTE ON FUNCTION osl_dismiss_deferral(text,text,text,text,text) FROM PUBLIC';
  EXECUTE 'GRANT EXECUTE ON FUNCTION osl_dismiss_deferral(text,text,text,text,text) TO osl_approver';
  EXECUTE 'GRANT INSERT(entity,book,schedule_id,due_date,purpose,item,amount) ON deferrals TO osl_app';
- EXECUTE 'GRANT INSERT ON backfill_requests, reinstatement_requests, event_quarantine, accounting_entities, accounting_books, accounting_policies, accounting_events, event_references,
+ EXECUTE 'GRANT INSERT ON backfill_requests, reinstatement_requests, event_quarantine, event_types, accounting_entities, accounting_books, accounting_policies, accounting_events, event_references,
   event_processing, accounting_decisions, accounting_recognitions, recognition_coverage, journal_entries, journal_lines,
   allocations, counterparties, counterparty_roles, counterparty_refs TO osl_app';
  EXECUTE 'GRANT SELECT ON close_reviews, close_approvals, close_results TO osl_approver';

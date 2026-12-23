@@ -27,7 +27,7 @@ One transaction can have many business events. One input can produce several rec
 
 ## Accounting event contract
 
-The public contract is the Protobuf message [AccountingEvent](../../proto/opensubledger/v1alpha1/event.proto). See [ADR 0011 (日本語)](../adr/0011-event-contract.md). The core checks the rules in the contract, then what the contract cannot express: whether it supports the currency and whether amounts fit its precision. JSON follows the [Protobuf JSON mapping](https://protobuf.dev/programming-guides/json/).
+The public contract is the Protobuf message [AccountingEvent](../../proto/opensubledger/v1alpha1/event.proto). See [ADR 0011 (日本語)](../adr/0011-event-contract.md). The core checks the rules in the contract, then what the contract cannot express: whether it supports the currency and whether amounts fit its precision. Each event type is registered with the names it may use, and events that do not fit are rejected. JSON follows the [Protobuf JSON mapping](https://protobuf.dev/programming-guides/json/).
 
 | Area | Facts and limits |
 |---|---|

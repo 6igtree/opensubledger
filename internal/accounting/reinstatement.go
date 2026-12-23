@@ -91,6 +91,9 @@ func RequestReinstatement(ctx context.Context, db DB, bookName string, raw json.
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
+		if err := checkType(ctx, tx, e); err != nil {
+			return err
+		}
 		books, err := loadBooks(ctx, tx, e.Entity)
 		if err != nil {
 			return err

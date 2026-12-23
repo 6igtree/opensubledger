@@ -29,7 +29,7 @@ type Violation struct {
 }
 
 var validator = sync.OnceValues(func() (protovalidate.Validator, error) {
-	return protovalidate.New(protovalidate.WithMessages(&pb.AccountingEvent{}))
+	return protovalidate.New(protovalidate.WithMessages(&pb.AccountingEvent{}, &pb.EventType{}))
 })
 
 // Check returns every way the event breaks the contract, or none. The error
@@ -41,12 +41,16 @@ func Check(e *pb.AccountingEvent) ([]Violation, error) {
 	if e == nil {
 		e = &pb.AccountingEvent{}
 	}
-	violations := unknownFields(nil, "", e.ProtoReflect())
+	return checkMessage(e)
+}
+
+func checkMessage(m proto.Message) ([]Violation, error) {
+	violations := unknownFields(nil, "", m.ProtoReflect())
 	v, err := validator()
 	if err != nil {
 		return nil, fmt.Errorf("load the contract rules: %w", err)
 	}
-	if err := v.Validate(e); err != nil {
+	if err := v.Validate(m); err != nil {
 		invalid, ok := errors.AsType[*protovalidate.ValidationError](err)
 		if !ok {
 			return nil, fmt.Errorf("check the contract rules: %w", err)

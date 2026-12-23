@@ -52,7 +52,7 @@ PSPの返金資金決済と事業者からの回収は別の消込。デモの s
 
 ## 会計イベントの契約
 
-公開仕様は Protobuf の [AccountingEvent](proto/opensubledger/v1alpha1/event.proto)（[ADR 0011](docs/adr/0011-event-contract.md)）。コアは受信時に契約の規則を検査し、続けて契約で表せない通貨の対応と金額の精度を検査する。JSON で書くときは [Protobuf の JSON 表現](https://protobuf.dev/programming-guides/json/)に従う。[8つのユースケース](examples/scenarios/README.md)を同じ契約で表現している。
+公開仕様は Protobuf の [AccountingEvent](proto/opensubledger/v1alpha1/event.proto)（[ADR 0011](docs/adr/0011-event-contract.md)）。コアは受信時に契約の規則を検査し、続けて契約で表せない通貨の対応と金額の精度、[登録した種類](docs/accounting.md#イベントの種類の登録)との一致を検査する。JSON で書くときは [Protobuf の JSON 表現](https://protobuf.dev/programming-guides/json/)に従う。[8つのユースケース](examples/scenarios/README.md)を同じ契約で表現している。
 
 | 領域 | 公開する事実と境界 |
 |---|---|

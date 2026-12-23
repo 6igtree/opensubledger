@@ -17,6 +17,7 @@ count_closes() {
 }
 docker compose up -d --wait db temporal worker
 core init
+core types apply examples/event-types.yaml
 core rules apply examples/accounting/policy.yaml
 core submit examples/accounting/delivery.json >/dev/null
 docker compose stop worker

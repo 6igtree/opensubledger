@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	pb "github.com/6igtree/opensubledger/gen/opensubledger/v1alpha1"
+	"github.com/6igtree/opensubledger/internal/contract"
 )
 
 func paymentExample(t *testing.T, name string) []Event {
@@ -135,20 +136,23 @@ func TestSubmitOutcomes(t *testing.T) {
 	p := paymentPolicy(t)
 	requireSuccess(t, Apply(ctx, c, p))
 	dec := paymentExample(t, "service")
-	unhandled, invalid, foreign, reserved, conflict := dec[0], dec[0], dec[0], dec[0], dec[1]
-	unhandled.ID, unhandled.Type = "u", "missing.rule"
+	unhandled, unknown, undeclared, invalid, foreign, reserved, conflict := event(t, "consulting"), dec[0], dec[1], dec[0], dec[0], dec[0], dec[1]
+	unhandled.Entity = p.Entity
+	unknown.ID, unknown.Type = "x", "missing.type"
+	// Not a conflict with dec[1]: it can never be a valid event of its type.
+	undeclared.Attributes = map[string]string{"changed": "yes"}
 	invalid.ID, invalid.Amounts = "i", amounts("price", "0.5")
 	foreign.Entity = "unknown"
 	reserved.Source = reinstatementSource
-	conflict.Attributes = map[string]string{"changed": "yes"}
+	conflict.Attributes = map[string]string{"failure_code": "expired"}
 	var events []*pb.AccountingEvent
-	for _, e := range []Event{unhandled, dec[0], invalid, foreign, reserved, dec[1], conflict, dec[1], dec[2]} {
+	for _, e := range []Event{unhandled, dec[0], invalid, foreign, reserved, dec[1], conflict, dec[1], dec[2], unknown, undeclared} {
 		m, err := e.Proto()
 		requireSuccess(t, err)
 		events = append(events, m)
 	}
 	events = append(events, nil, &pb.AccountingEvent{})
-	want := []string{RejectedUnhandled, "", RejectedInvalid, RejectedUnhandled, RejectedInvalid, "", RejectedConflict, "", "", RejectedInvalid, RejectedInvalid}
+	want := []string{RejectedUnhandled, "", RejectedInvalid, RejectedUnhandled, RejectedInvalid, "", RejectedConflict, "", "", RejectedUnknownType, RejectedInvalid, RejectedInvalid, RejectedInvalid}
 	for range 2 { // a repeated request gives the same outcomes
 		outcomes, err := Submit(ctx, c, events...)
 		requireSuccess(t, err)
@@ -161,6 +165,9 @@ func TestSubmitOutcomes(t *testing.T) {
 			}
 		}
 		if v := outcomes[2].Rejected.Violations; len(v) != 1 || v[0].Field != `amounts["price"].value` {
+			t.Error(v)
+		}
+		if v := outcomes[10].Rejected.Violations; len(v) != 1 || v[0].Rule != contract.RuleTypeUndeclared {
 			t.Error(v)
 		}
 	}

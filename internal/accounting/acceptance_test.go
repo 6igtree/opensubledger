@@ -326,7 +326,11 @@ func TestAcceptanceAppendOnlyHistory(t *testing.T) {
 		e := original
 		if i != 0 {
 			e.ID, e.Coverage = step.id, &Coverage{Items: []string{"op:" + step.id}}
-			e.References = []Reference{{Relation: "corrects", Type: "event", Source: original.Source, ID: original.ID}}
+			relation := "relates_to"
+			if i == 1 || i == 2 {
+				relation = "corrects"
+			}
+			e.References = []Reference{{Relation: relation, Type: "event", Source: original.Source, ID: original.ID}}
 			e.Amounts = amounts("fee", step.amount)
 			if i == 1 || i == 2 {
 				e.Type = "amount.reduced"

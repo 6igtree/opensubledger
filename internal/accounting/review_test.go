@@ -16,7 +16,7 @@ func TestQuarantineEarlierSourcePeriod(t *testing.T) {
 	if err := Apply(ctx, c, p); err != nil {
 		t.Fatal(err)
 	}
-	e := event(t, "delivery")
+	e := event(t, "consulting")
 	e.OccurredAt = "2027-01-10T11:00:00+09:00"
 	e.SourcePeriod = &Interval{"2027-01-01T00:00:00+09:00", "2027-02-01T00:00:00+09:00"}
 	if _, err := post(ctx, c, e); err != nil {
@@ -75,7 +75,7 @@ func TestRetryHistoryStopsAtAttempt(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := event(t, "delivery")
-	delete(e.Amounts, "fare")
+	delete(e.Amounts, "cost")
 	if _, err := post(ctx, c, e); err != nil {
 		t.Fatal(err)
 	}

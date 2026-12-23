@@ -41,6 +41,7 @@ Preview evaluates the policy without writing to the ledger. To store the policy,
 
 ```sh
 docker compose run --rm core init
+docker compose run --rm core types apply examples/event-types.yaml
 docker compose run --rm core rules apply examples/accounting/policy.yaml
 docker compose run --rm core submit examples/accounting/delivery.json
 docker compose run --rm core show demo dispatch e1
@@ -83,6 +84,7 @@ Use a fresh demo book for the strict policy. It is an alternative to the open it
 
 ```sh
 docker compose run --rm core parties apply examples/open-items/parties.yaml
+docker compose run --rm core types apply examples/event-types.yaml
 docker compose run --rm core rules apply examples/open-items/strict.yaml
 docker compose run --rm core submit examples/open-items/delivery.json
 docker compose run --rm core submit examples/open-items/payment.json
@@ -129,7 +131,8 @@ These examples omit tax and assume specific contractual terms. They illustrate p
 - `accounts` have a unique `code`, a `name`, and a `type`: asset, liability, equity, revenue or expense. Quote codes made only of digits.
 - `recognition` sets how each `purpose` avoids double counting. `coverage: item` registers the keys in the event's `coverage.items`. `coverage: scope` registers all values of its dimensions plus the month of the event's `period`. Neither can change after registration.
 - A used `purpose` cannot be deleted. Retire it with `status: retired`.
-- `rules` match an event type and exact string values in `attributes`. `outcome: NO_POSTING_REQUIRED` needs a `reason` and has no postings.
+- Register event types before policies with `types apply`. A type declares the names its events may use, and later changes may only add optional names and allowed values. See the [sample types](../../examples/event-types.yaml). A policy that uses an undeclared name is refused. `rules validate POLICY.yaml EVENT_TYPES.yaml` checks this without a database.
+- `rules` match a registered event type and exact string values in `attributes`. `outcome: NO_POSTING_REQUIRED` needs a `reason` and has no postings.
 - A settlement line has `item: settle` and `settles`, the purposes whose open items it closes, for example `settles: [sales, invoiced_sales]`. Events name only the objects a payment is for. If an object has more than one open item among those purposes on the account, the book fails instead of guessing.
 - When an event carries `settlements` that this book does not settle, state `allocations: ignore` in the matching rules, with or without postings. Otherwise the book fails instead of silently dropping them. A rule with an `item: settle` line cannot use it.
 - In `postings`, `amount` names an entry in the event's `amounts`, and `party` names a role in its `parties`. There are no formulas and no custom code.
