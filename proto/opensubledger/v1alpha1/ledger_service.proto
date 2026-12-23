@@ -1,0 +1,206 @@
+syntax = "proto3";
+
+package opensubledger.v1alpha1;
+
+import "buf/validate/validate.proto";
+import "opensubledger/v1alpha1/event.proto";
+import "opensubledger/v1alpha1/result.proto";
+
+option go_package = "github.com/6igtree/opensubledger/gen/opensubledger/v1alpha1;opensubledgerv1alpha1";
+
+// LedgerService reads events and books. Callers need the reader permission
+// for the entity.
+//
+// Lists return at most page_size elements. To get the next page, repeat the
+// request with next_page_token. Pages neither repeat nor skip elements that
+// existed when the first page was read.
+service LedgerService {
+  // GetEvent returns an event and its results.
+  rpc GetEvent(GetEventRequest) returns (GetEventResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // ListEvents lists events in the order they were received.
+  rpc ListEvents(ListEventsRequest) returns (ListEventsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // ListJournalEntries lists the entries of a month in posting order.
+  rpc ListJournalEntries(ListJournalEntriesRequest) returns (ListJournalEntriesResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // GetBalances returns account balances at the end of a month.
+  rpc GetBalances(GetBalancesRequest) returns (GetBalancesResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // ListOpenItems lists amounts not yet settled at the end of a month.
+  rpc ListOpenItems(ListOpenItemsRequest) returns (ListOpenItemsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+}
+
+// GetEventRequest identifies an event.
+message GetEventRequest {
+  // Legal entity.
+  string entity = 1 [(buf.validate.field).string.min_len = 1];
+  // The event.
+  EventReference event = 2 [(buf.validate.field).required = true];
+}
+
+// GetEventResponse returns the event.
+message GetEventResponse {
+  // The event and its results.
+  EventRecord record = 1;
+}
+
+// ListEventsRequest selects events. All given conditions must hold.
+message ListEventsRequest {
+  // Legal entity.
+  string entity = 1 [(buf.validate.field).string.min_len = 1];
+  // Only events this book handles. Required with statuses or a month.
+  string book = 2;
+  // Only events with this transaction ID.
+  string transaction_id = 3;
+  // Only events in one of these states in the book.
+  repeated BookStatus statuses = 4 [(buf.validate.field).repeated.items.enum = {
+    defined_only: true
+    not_in: [0]
+  }];
+  // Only accounting dates up to the end of this month, YYYY-MM. With all
+  // statuses but DECIDED, this lists what blocks closing the month.
+  string through_month = 5 [
+    (buf.validate.field).ignore = IGNORE_IF_ZERO_VALUE,
+    (buf.validate.field).string.pattern = "^[0-9]{4}-(0[1-9]|1[0-2])$"
+  ];
+  // Most elements to return. 0 means 100.
+  int32 page_size = 6 [(buf.validate.field).int32 = {
+    gte: 0
+    lte: 1000
+  }];
+  // Token from the previous page.
+  string page_token = 7;
+
+  option (buf.validate.message).cel = {
+    id: "list_events.book"
+    message: "statuses and through_month need a book"
+    expression: "this.book != '' || (this.statuses.size() == 0 && this.through_month == '')"
+  };
+}
+
+// ListEventsResponse is one page.
+message ListEventsResponse {
+  // The events.
+  repeated EventRecord records = 1;
+  // Empty on the last page.
+  string next_page_token = 2;
+}
+
+// BookMonth selects a month of a book.
+message BookMonth {
+  // Legal entity.
+  string entity = 1 [(buf.validate.field).string.min_len = 1];
+  // Book of the entity.
+  string book = 2 [(buf.validate.field).string.min_len = 1];
+  // Month as YYYY-MM.
+  string month = 3 [(buf.validate.field).string.pattern = "^[0-9]{4}-(0[1-9]|1[0-2])$"];
+}
+
+// ListJournalEntriesRequest selects entries by accounting date.
+message ListJournalEntriesRequest {
+  // The book and month.
+  BookMonth month = 1 [(buf.validate.field).required = true];
+  // Most elements to return. 0 means 100.
+  int32 page_size = 2 [(buf.validate.field).int32 = {
+    gte: 0
+    lte: 1000
+  }];
+  // Token from the previous page.
+  string page_token = 3;
+}
+
+// ListJournalEntriesResponse is one page.
+message ListJournalEntriesResponse {
+  // The entries.
+  repeated PostedEntry entries = 1;
+  // Whether the month is closed, so that the entries are final.
+  bool closed = 2;
+  // Empty on the last page.
+  string next_page_token = 3;
+}
+
+// PostedEntry is an entry with where it came from.
+message PostedEntry {
+  // Accounting date as YYYY-MM-DD.
+  string accounting_date = 1;
+  // Event that caused the entry.
+  EventReference event = 2;
+  // The entry.
+  JournalEntry entry = 3;
+}
+
+// GetBalancesRequest selects a month end.
+message GetBalancesRequest {
+  // The book and month.
+  BookMonth month = 1 [(buf.validate.field).required = true];
+}
+
+// GetBalancesResponse has one balance per account with postings.
+message GetBalancesResponse {
+  // ISO 4217 code of the book.
+  string currency = 1;
+  // Whether the month is closed, so that the balances are final.
+  bool closed = 2;
+  // Balances by account code.
+  repeated Balance balances = 3;
+}
+
+// Balance holds an account's totals to date.
+message Balance {
+  // Account code.
+  string account = 1;
+  // Sum of debits.
+  string debit = 2;
+  // Sum of credits.
+  string credit = 3;
+}
+
+// ListOpenItemsRequest selects open items at a month end.
+message ListOpenItemsRequest {
+  // The book and month.
+  BookMonth month = 1 [(buf.validate.field).required = true];
+  // Only items of this party.
+  string party_id = 2;
+  // Only items of this account.
+  string account = 3;
+  // Most elements to return. 0 means 100.
+  int32 page_size = 4 [(buf.validate.field).int32 = {
+    gte: 0
+    lte: 1000
+  }];
+  // Token from the previous page.
+  string page_token = 5;
+}
+
+// ListOpenItemsResponse is one page.
+message ListOpenItemsResponse {
+  // The items.
+  repeated OpenItem items = 1;
+  // Empty on the last page.
+  string next_page_token = 2;
+}
+
+// OpenItem is an amount not fully settled.
+message OpenItem {
+  // How a Settlement refers to the item. Any one of them works.
+  repeated Settlement settle_with = 1;
+  // Event that opened the item.
+  EventReference event = 2;
+  // Account code.
+  string account = 3;
+  // Counterparty.
+  string party_id = 4;
+  // Side of the original amount.
+  Side side = 5;
+  // Amount at first.
+  string original = 6;
+  // Amount left.
+  string remaining = 7;
+}

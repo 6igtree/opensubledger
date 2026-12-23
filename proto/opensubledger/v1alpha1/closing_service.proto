@@ -1,0 +1,186 @@
+syntax = "proto3";
+
+package opensubledger.v1alpha1;
+
+import "buf/validate/validate.proto";
+import "google/protobuf/timestamp.proto";
+import "opensubledger/v1alpha1/ledger_service.proto";
+import "opensubledger/v1alpha1/result.proto";
+
+option go_package = "github.com/6igtree/opensubledger/gen/opensubledger/v1alpha1;opensubledgerv1alpha1";
+
+// ClosingService closes months. Callers need the closer permission.
+service ClosingService {
+  // CheckClose reports what blocks closing a month and changes nothing.
+  rpc CheckClose(CheckCloseRequest) returns (CheckCloseResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // RequestClose starts a close, or returns the one in progress. The review
+  // follows within seconds. Fails with FAILED_PRECONDITION if the month is
+  // blocked, already closed or not the next one.
+  rpc RequestClose(RequestCloseRequest) returns (RequestCloseResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  // GetClose returns a close. Use it to follow a request to its result.
+  rpc GetClose(GetCloseRequest) returns (GetCloseResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+}
+
+// ApprovalService decides on closes. Its approver permission is separate, so
+// that no service both sends events and approves the books.
+service ApprovalService {
+  // DecideClose approves or rejects a close. The month closes only if
+  // nothing changed since the review. Repeating a decision is allowed,
+  // changing it is not.
+  rpc DecideClose(DecideCloseRequest) returns (DecideCloseResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+}
+
+// CheckCloseRequest selects a month.
+message CheckCloseRequest {
+  // The book and month.
+  BookMonth month = 1 [(buf.validate.field).required = true];
+}
+
+// CheckCloseResponse tells whether the month could be closed now.
+message CheckCloseResponse {
+  // Whether nothing blocks the close.
+  bool ready = 1;
+  // What blocks it, by reason.
+  repeated Blocker blockers = 2;
+}
+
+// Blocker is one reason a month cannot be closed.
+message Blocker {
+  // The reason. The code is stable, for example "UNRESOLVED_EVENTS".
+  Explanation reason = 1;
+  // How many items it concerns.
+  int64 count = 2;
+}
+
+// RequestCloseRequest selects the month to close.
+message RequestCloseRequest {
+  // The book and month.
+  BookMonth month = 1 [(buf.validate.field).required = true];
+}
+
+// RequestCloseResponse returns the close.
+message RequestCloseResponse {
+  // The close.
+  Close close = 1;
+}
+
+// GetCloseRequest identifies a close.
+message GetCloseRequest {
+  // Identifier from RequestClose.
+  string close_id = 1 [(buf.validate.field).string.min_len = 1];
+}
+
+// GetCloseResponse returns the close.
+message GetCloseResponse {
+  // The close.
+  Close close = 1;
+}
+
+// DecideCloseRequest is an approver's decision.
+message DecideCloseRequest {
+  // The close.
+  string close_id = 1 [(buf.validate.field).string.min_len = 1];
+  // Digest of the review the approver saw. Fails with ABORTED if it is not
+  // the current one.
+  bytes review_sha256 = 2 [(buf.validate.field).bytes.len = 32];
+  // The person who decided. The calling service has authenticated them.
+  string approver = 3 [(buf.validate.field).string.pattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$"];
+  // The decision.
+  Decision decision = 4 [(buf.validate.field).enum = {
+    defined_only: true
+    not_in: [0]
+  }];
+  // Reason, required to reject.
+  string comment = 5 [(buf.validate.field).string.max_len = 2000];
+
+  option (buf.validate.message).cel = {
+    id: "decide_close.comment"
+    message: "a rejection needs a comment"
+    expression: "this.decision != 2 || this.comment != ''"
+  };
+}
+
+// Decision is what an approver decided.
+enum Decision {
+  // Not allowed.
+  DECISION_UNSPECIFIED = 0;
+  // Close the month.
+  DECISION_APPROVE = 1;
+  // Do not close it.
+  DECISION_REJECT = 2;
+}
+
+// DecideCloseResponse returns the close after the decision was stored.
+message DecideCloseResponse {
+  // The close.
+  Close close = 1;
+}
+
+// Close is one attempt to close a month.
+message Close {
+  // Identifier of the attempt.
+  string close_id = 1;
+  // The book and month.
+  BookMonth month = 2;
+  // Current state.
+  CloseState state = 3;
+  // What the approver decides on. Missing while preparing.
+  CloseReview review = 4;
+  // The service that requested the close.
+  string requested_by = 5;
+  // The person who decided.
+  string approver = 6;
+  // When they decided.
+  google.protobuf.Timestamp decided_at = 7;
+  // When an undecided close expires.
+  google.protobuf.Timestamp expires_at = 8;
+  // Why the close ended without closing the month.
+  Explanation explanation = 9;
+}
+
+// CloseState is the state of a close.
+enum CloseState {
+  // Never returned.
+  CLOSE_STATE_UNSPECIFIED = 0;
+  // The month is being checked.
+  CLOSE_STATE_PREPARING = 1;
+  // Waits for an approver.
+  CLOSE_STATE_IN_REVIEW = 2;
+  // Approved, and being checked once more.
+  CLOSE_STATE_APPROVED = 3;
+  // The month is closed.
+  CLOSE_STATE_CLOSED = 4;
+  // An approver rejected it.
+  CLOSE_STATE_REJECTED = 5;
+  // The book changed after the review. Request a new close.
+  CLOSE_STATE_STALE = 6;
+  // Nobody decided in time. Request a new close.
+  CLOSE_STATE_EXPIRED = 7;
+  // The month could not be prepared. See the explanation.
+  CLOSE_STATE_FAILED = 8;
+}
+
+// CloseReview summarizes the month under review.
+message CloseReview {
+  // SHA-256 of everything under review: decisions, balances, open items and
+  // the journal export.
+  bytes sha256 = 1;
+  // ISO 4217 code of the book.
+  string currency = 2;
+  // Debits posted in the month.
+  string debit = 3;
+  // Credits posted in the month.
+  string credit = 4;
+  // Decisions up to the end of the month.
+  int64 decision_count = 5;
+  // Open items at the end of the month.
+  int64 open_item_count = 6;
+}

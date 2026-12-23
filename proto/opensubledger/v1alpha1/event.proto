@@ -1,0 +1,317 @@
+// The accounting event is the contract between business services and
+// OpenSubledger. The same message is sent over gRPC and through queues.
+//
+// v1alpha1 may change without notice. See docs/adr/0011-event-contract.md.
+syntax = "proto3";
+
+package opensubledger.v1alpha1;
+
+import "buf/validate/validate.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/6igtree/opensubledger/gen/opensubledger/v1alpha1;opensubledgerv1alpha1";
+
+// AccountingEvent is one economic fact, such as a completed delivery. It
+// never names a book, account, purpose or accounting date: each book decides
+// those from its own policy.
+//
+// A server rejects events with fields it does not know. Upgrade servers
+// before senders.
+message AccountingEvent {
+  // Legal entity that owns the fact.
+  string entity = 1 [(buf.validate.field).string.pattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$"];
+  // Issuing system. entity, source and event_id identify the fact forever.
+  string source = 2 [(buf.validate.field).string.pattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$"];
+  // Identifier the source gives the fact. Resend a fact with the same one.
+  string event_id = 3 [(buf.validate.field).string.pattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$"];
+  // Registered event type, for example "delivery.completed".
+  string type = 4 [(buf.validate.field).string.pattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$"];
+  // When the fact happened, with at most microsecond precision. Not when it
+  // was sent. A book turns it into a date in its own time zone.
+  google.protobuf.Timestamp occurred_at = 5 [
+    (buf.validate.field).required = true,
+    (buf.validate.field).cel = {
+      id: "occurred_at.microseconds"
+      message: "must not be more precise than microseconds"
+      expression: "string(this).matches('^[^.]*([.][0-9]{1,6})?Z$')"
+    }
+  ];
+
+  // ISO 4217 code of every amount in the event.
+  string currency = 6 [
+    (buf.validate.field).ignore = IGNORE_IF_ZERO_VALUE,
+    (buf.validate.field).string.pattern = "^[A-Z]{3}$"
+  ];
+  // Amounts by name, for example "fare". The event type defines the names.
+  // Leave out what is unknown. Never send a made-up zero.
+  map<string, Amount> amounts = 7 [
+    (buf.validate.field).map.max_pairs = 64,
+    (buf.validate.field).map.keys.string.pattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$"
+  ];
+  // Tax breakdowns calculated by the sender.
+  repeated Tax taxes = 8 [(buf.validate.field).repeated.max_items = 64];
+
+  // Who took part, at most one per role.
+  repeated Party parties = 9 [(buf.validate.field).repeated.max_items = 32];
+  // What the fact is about. It keeps one object from being recognized twice.
+  Coverage coverage = 10;
+  // Open items that this fact settles, for example the deliveries a payment
+  // is for.
+  repeated Settlement settlements = 11 [(buf.validate.field).repeated.max_items = 1000];
+  // Related events, documents and external records.
+  repeated Reference references = 12 [(buf.validate.field).repeated.max_items = 100];
+
+  // Business facts that policies may match. The event type defines the names.
+  map<string, string> attributes = 13 [
+    (buf.validate.field).map.max_pairs = 64,
+    (buf.validate.field).map.keys.string.pattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$",
+    (buf.validate.field).map.values.string = {
+      min_len: 1
+      max_len: 256
+    }
+  ];
+  // Management accounting dimensions, copied to journal lines.
+  map<string, string> dimensions = 14 [
+    (buf.validate.field).map.max_pairs = 32,
+    (buf.validate.field).map.keys.string.pattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$",
+    (buf.validate.field).map.values.string.pattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$"
+  ];
+  // Groups related events for people to follow. It never affects accounting.
+  string transaction_id = 15 [
+    (buf.validate.field).ignore = IGNORE_IF_ZERO_VALUE,
+    (buf.validate.field).string.pattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$"
+  ];
+
+  option (buf.validate.message).cel = {
+    id: "event.currency"
+    message: "amounts, settlements and an aggregate total need a currency"
+    expression: "this.currency != '' || (this.amounts.size() == 0 && this.settlements.size() == 0 && !has(this.coverage.aggregate))"
+  };
+  option (buf.validate.message).cel = {
+    id: "event.party_roles"
+    message: "each party role may appear once"
+    expression: "this.parties.map(p, p.role).unique()"
+  };
+  option (buf.validate.message).cel = {
+    id: "event.tax_amounts"
+    message: "taxes must refer to amounts of the event"
+    expression: "this.taxes.all(t, t.applies_to in this.amounts && (t.tax_amount == '' || t.tax_amount in this.amounts))"
+  };
+}
+
+// Amount is a non-negative decimal in the event's currency.
+message Amount {
+  // Plain decimal digits, for example "20000" or "12.50". Never a float.
+  string value = 1 [
+    (buf.validate.field).string.pattern = "^(0|[1-9][0-9]*)([.][0-9]+)?$",
+    (buf.validate.field).string.max_len = 40
+  ];
+  // Whether the amount contains tax. Leave unspecified if unknown.
+  TaxInclusion tax_inclusion = 2 [(buf.validate.field).enum.defined_only = true];
+}
+
+// TaxInclusion says whether an amount contains tax.
+enum TaxInclusion {
+  // Unknown to the sender.
+  TAX_INCLUSION_UNSPECIFIED = 0;
+  // Tax is included.
+  TAX_INCLUSION_INCLUSIVE = 1;
+  // Tax is not included.
+  TAX_INCLUSION_EXCLUSIVE = 2;
+  // Tax does not apply, for example to a bank transfer.
+  TAX_INCLUSION_NOT_APPLICABLE = 3;
+}
+
+// Tax is a breakdown calculated elsewhere. OpenSubledger checks references
+// and formats, never rates or arithmetic.
+message Tax {
+  // Name of the amount this breakdown describes.
+  string applies_to = 1 [(buf.validate.field).string.min_len = 1];
+  // Name of the amount that holds the tax. A confirmed zero tax refers to a
+  // zero amount. Empty means the tax is not given.
+  string tax_amount = 2;
+  // Amount the rate applies to.
+  string taxable_base = 3 [
+    (buf.validate.field).ignore = IGNORE_IF_ZERO_VALUE,
+    (buf.validate.field).string.pattern = "^(0|[1-9][0-9]*)([.][0-9]+)?$",
+    (buf.validate.field).string.max_len = 40
+  ];
+  // Rate as a decimal fraction, for example "0.10".
+  string rate = 4 [
+    (buf.validate.field).ignore = IGNORE_IF_ZERO_VALUE,
+    (buf.validate.field).string.pattern = "^(0|[1-9][0-9]*)([.][0-9]+)?$",
+    (buf.validate.field).string.max_len = 40
+  ];
+  // Tax code of the calculating system.
+  string code = 5 [(buf.validate.field).string.max_len = 128];
+  // Tax category of the calculating system.
+  string category = 6 [(buf.validate.field).string.max_len = 128];
+  // System that calculated the tax.
+  string calculated_by = 7 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 128
+  }];
+  // Whether the calculation may still change.
+  TaxStatus status = 8 [(buf.validate.field).enum = {
+    defined_only: true
+    not_in: [0]
+  }];
+  // Identifier of the evidence, for example an invoice.
+  string evidence = 9 [(buf.validate.field).string.max_len = 128];
+}
+
+// TaxStatus says whether a tax calculation is final.
+enum TaxStatus {
+  // Not allowed in an event.
+  TAX_STATUS_UNSPECIFIED = 0;
+  // Final.
+  TAX_STATUS_FINAL = 1;
+  // May still change.
+  TAX_STATUS_PROVISIONAL = 2;
+}
+
+// Party is a counterparty in a role.
+message Party {
+  // Role that policies refer to, for example "customer".
+  string role = 1 [(buf.validate.field).string.pattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$"];
+  // Identifier of the party, stable across events and sources.
+  string party_id = 2 [(buf.validate.field).string.pattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$"];
+}
+
+// Coverage names what an event is about: single objects, or everything in a
+// scope for a period.
+message Coverage {
+  // How the covered objects are given.
+  oneof covered {
+    option (buf.validate.oneof).required = true;
+    // Single objects.
+    Items items = 1;
+    // Everything in a scope for a period, sent as one total.
+    Aggregate aggregate = 2;
+  }
+}
+
+// Items lists objects by keys that all sources share.
+message Items {
+  // Stable keys, for example "delivery:1001".
+  repeated string keys = 1 [
+    (buf.validate.field).repeated = {
+      min_items: 1
+      max_items: 1000
+      unique: true
+    },
+    (buf.validate.field).repeated.items.string.pattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$"
+  ];
+}
+
+// Aggregate is a total over many objects, with figures to check it by.
+message Aggregate {
+  // Values that identify the scope, for example campaign_id.
+  map<string, string> scope = 1 [
+    (buf.validate.field).map = {
+      min_pairs: 1
+      max_pairs: 32
+    },
+    (buf.validate.field).map.keys.string.pattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$",
+    (buf.validate.field).map.values.string.pattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$"
+  ];
+  // Period the total covers.
+  Period period = 2 [(buf.validate.field).required = true];
+  // Number of objects in the total.
+  int64 count = 3 [(buf.validate.field).int64.gt = 0];
+  // Sum of the objects, in the event's currency.
+  string total = 4 [
+    (buf.validate.field).string.pattern = "^(0|[1-9][0-9]*)([.][0-9]+)?$",
+    (buf.validate.field).string.max_len = 40
+  ];
+}
+
+// Period is a half-open interval.
+message Period {
+  // First instant of the period.
+  google.protobuf.Timestamp start = 1 [(buf.validate.field).required = true];
+  // First instant after the period.
+  google.protobuf.Timestamp end = 2 [(buf.validate.field).required = true];
+
+  option (buf.validate.message).cel = {
+    id: "period.order"
+    message: "start must be before end"
+    expression: "this.start < this.end"
+  };
+}
+
+// Settlement applies part of the event's money to an open item. The book's
+// policy decides which account of the item it settles.
+message Settlement {
+  // What opened the item.
+  oneof target {
+    option (buf.validate.oneof).required = true;
+    // Key of an object in the coverage of an earlier event.
+    string item_key = 1 [(buf.validate.field).string.pattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$"];
+    // An event that adjusted an earlier one and opened an item of its own.
+    EventReference adjustment = 2;
+  }
+  // Amount to settle, in the event's currency.
+  string amount = 3 [
+    (buf.validate.field).string.pattern = "^(0[.][0-9]*[1-9][0-9]*|[1-9][0-9]*([.][0-9]+)?)$",
+    (buf.validate.field).string.max_len = 40
+  ];
+}
+
+// Reference links the event to another record.
+message Reference {
+  // How the event relates to the target.
+  Relation relation = 1 [(buf.validate.field).enum = {
+    defined_only: true
+    not_in: [0]
+  }];
+  // The target.
+  oneof target {
+    option (buf.validate.oneof).required = true;
+    // Another accounting event of the same entity.
+    EventReference event = 2;
+    // A document, such as an invoice.
+    RecordReference document = 3;
+    // A record in another system.
+    RecordReference external = 4;
+  }
+
+  option (buf.validate.message).cel = {
+    id: "reference.correction_target"
+    message: "corrects and reverses must refer to an event"
+    expression: "!(this.relation in [2, 3]) || has(this.event)"
+  };
+}
+
+// Relation is the meaning of a reference.
+enum Relation {
+  // Not allowed in an event.
+  RELATION_UNSPECIFIED = 0;
+  // The target is evidence for the event.
+  RELATION_SUPPORTS = 1;
+  // The event changes the amount of the target.
+  RELATION_CORRECTS = 2;
+  // The event cancels all that is left of the target.
+  RELATION_REVERSES = 3;
+  // Related without affecting accounting.
+  RELATION_RELATES_TO = 4;
+}
+
+// EventReference identifies an event of the same entity.
+message EventReference {
+  // Source of the event.
+  string source = 1 [(buf.validate.field).string.pattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$"];
+  // Identifier within the source.
+  string event_id = 2 [(buf.validate.field).string.pattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$"];
+}
+
+// RecordReference identifies a record outside OpenSubledger.
+message RecordReference {
+  // Identifier of the record.
+  string record_id = 1 [(buf.validate.field).string.pattern = "^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$"];
+  // SHA-256 of the record's content, to detect later changes. 32 bytes.
+  bytes sha256 = 2 [
+    (buf.validate.field).ignore = IGNORE_IF_ZERO_VALUE,
+    (buf.validate.field).bytes.len = 32
+  ];
+}
