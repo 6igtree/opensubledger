@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"strings"
 	"testing"
 
@@ -32,6 +33,63 @@ func TestOffline(t *testing.T) {
 		err := run(context.Background(), args, &buf)
 		if err == nil || !strings.HasPrefix(err.Error(), "usage") && len(args) != 3 {
 			t.Fatal("accepted", args, err)
+		}
+	}
+}
+
+func TestPreviewTable(t *testing.T) {
+	const dir = "../../examples/accounting/"
+	args := []string{"preview", dir + "policy.yaml", dir + "delivery.json", "--format", "table"}
+	var buf bytes.Buffer
+	if err := run(t.Context(), args, &buf); err != nil {
+		t.Fatal(err)
+	}
+	// The delivery has two recognitions with two lines each.
+	const want = `account  side    amount
+ar       debit   20000
+revenue  credit  20000
+expense  debit   15000
+ap       credit  15000
+`
+	if buf.String() != want {
+		t.Fatalf("preview table:\n%s\nwant:\n%s", buf.String(), want)
+	}
+	r, w := io.Pipe()
+	r.Close()
+	defer w.Close()
+	if err := run(t.Context(), args, w); err != io.ErrClosedPipe {
+		t.Fatalf("write error = %v", err)
+	}
+}
+
+func TestPreviewWithoutPostings(t *testing.T) {
+	const dir = "../../examples/scenarios/"
+	args := []string{"preview", "--format", "table", dir + "policy.yaml", dir + "04-payment-failed.jsonl"}
+	var buf bytes.Buffer
+	if err := run(t.Context(), args, &buf); err != nil {
+		t.Fatal(err)
+	}
+	if buf.String() != "account  side  amount\n" {
+		t.Fatalf("expected just a header, got %q", buf.String())
+	}
+}
+
+func TestPreviewFormat(t *testing.T) {
+	const dir = "../../examples/accounting/"
+	args := []string{"preview", dir + "policy.yaml", dir + "marketplace.json"}
+	var implicit, explicit bytes.Buffer
+	if err := run(t.Context(), args, &implicit); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(t.Context(), append(args, "--format", "json"), &explicit); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(implicit.Bytes(), explicit.Bytes()) {
+		t.Fatal("--format json changed the default output")
+	}
+	for _, flags := range [][]string{{"--format"}, {"--format", "csv"}, {"--format", "table", "--format", "json"}} {
+		if err := run(t.Context(), append(args, flags...), io.Discard); err == nil || !strings.HasPrefix(err.Error(), "usage") {
+			t.Fatalf("flags %q: expected a usage error, got %v", flags, err)
 		}
 	}
 }
