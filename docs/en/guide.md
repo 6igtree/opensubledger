@@ -19,6 +19,8 @@ In the commands below, `docker compose run --rm core` can be replaced with `go r
 
 `init` creates missing roles without a login and gives `osl_owner` ownership of the schema. Grant logins per environment. Compose creates development logins with [postgres-roles.sql](../../scripts/postgres-roles.sql).
 
+`preview` prints the full decision as JSON by default. Append `--format table` after the event file to list the account, side and amount of each journal line. If no posting is required, only the column headings appear.
+
 To use your own files, mount them read-only. They do not need to be in the image.
 
 ```sh

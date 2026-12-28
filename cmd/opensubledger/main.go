@@ -9,8 +9,10 @@ import (
 	"log"
 	"log/slog"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
+	"text/tabwriter"
 
 	"github.com/6igtree/opensubledger/internal/accounting"
 	"github.com/6igtree/opensubledger/internal/closing"
@@ -24,7 +26,7 @@ opensubledger parties apply DIRECTORY.yaml
 opensubledger party-code ENTITY PARTY ROLE SYSTEM
 opensubledger rules validate POLICY.yaml
 opensubledger rules apply POLICY.yaml [--acknowledge PURPOSE[,PURPOSE...]]
-opensubledger preview POLICY.yaml EVENT.json
+opensubledger preview POLICY.yaml EVENT.json [--format json|table]
 opensubledger submit EVENTS.json|EVENTS.jsonl
 opensubledger quarantine ENTITY BOOK YYYY-MM
 opensubledger resolve ENTITY BOOK SOURCE EVENT_ID ATTEMPT OPERATION_ID DATE|dismiss VERSION REVIEWER REASON
@@ -67,6 +69,16 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 	}
 	op := args[0]
 	n, ok := arity[op]
+	table := false
+	if op == "preview" {
+		if i := slices.Index(args, "--format"); i >= 0 {
+			if len(args) != n+2 || i+1 == len(args) || args[i+1] != "json" && args[i+1] != "table" {
+				return fmt.Errorf("usage: %s", usage)
+			}
+			table = args[i+1] == "table"
+			args = slices.Concat(args[:i], args[i+2:])
+		}
+	}
 	optional := op == "retry" && len(args) == n+1 || op == "rules" && len(args) == n+2 && args[1] == "apply" && args[3] == "--acknowledge"
 	if !ok || len(args) != n && !optional || op == "rules" && args[1] != "validate" && args[1] != "apply" || op == "parties" && args[1] != "apply" {
 		return fmt.Errorf("usage: %s", usage)
@@ -96,6 +108,9 @@ func run(ctx context.Context, args []string, w io.Writer) error {
 			d, err := policy.Evaluate(e)
 			if err != nil {
 				return err
+			}
+			if table {
+				return writePreviewTable(w, d)
 			}
 			return out.Encode(d)
 		}
@@ -302,6 +317,17 @@ func submit(ctx context.Context, db accounting.DB, raws []json.RawMessage) (any,
 		err = fmt.Errorf("%d of %d events rejected", rejected, len(outcomes))
 	}
 	return outcomes, err
+}
+
+func writePreviewTable(w io.Writer, d accounting.Decision) error {
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "account\tside\tamount")
+	for _, r := range d.Recognitions {
+		for _, line := range r.Lines {
+			fmt.Fprintf(tw, "%s\t%s\t%s\n", line.Account, line.Side, line.Amount)
+		}
+	}
+	return tw.Flush()
 }
 
 func readPolicy(path string) (accounting.Policy, error) {
